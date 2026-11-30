@@ -7,6 +7,7 @@ import { usePluginWorkspaceStore, type PluginPanelState, type PluginWorkspaceTab
 import { filePaneId, pluginPaneId, sessionPaneId } from './paneIds';
 import { Effect, EffectState } from '@tauri-apps/api/window';
 import { useRuntimeCapabilitiesStore } from '../stores/runtimeCapabilitiesStore';
+import { supportsNativeGlass } from './windowGlass';
 import { readTextBuffer, writeTextBuffer, setTextBufferLocked, waitForTextSave, type TextEditBuffer } from './fileEditBuffer';
 
 export type DetachTarget =
@@ -169,9 +170,11 @@ export function openDetachedWindow(
             title: target.kind === 'terminal' ? target.title : target.kind === 'file' ? target.name : target.pluginId,
             width: options?.width ?? 980, height: options?.height ?? 660,
             minWidth: 480, minHeight: 320, decorations: false, dragDropEnabled: false, visible: false,
-            ...(useRuntimeCapabilitiesStore.getState().capabilities.platform === 'macos' ? {
+            ...(supportsNativeGlass(useRuntimeCapabilitiesStore.getState().capabilities.platform) ? {
               transparent: true,
-              shadow: true,
+              shadow: false,
+            } : {}),
+            ...(useRuntimeCapabilitiesStore.getState().capabilities.platform === 'macos' ? {
               windowEffects: { effects: [Effect.Sidebar], state: EffectState.Active, radius: 14 },
             } : {}),
           });

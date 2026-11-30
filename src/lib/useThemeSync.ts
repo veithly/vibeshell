@@ -2,6 +2,7 @@ import { useEffect } from 'react';
 import { useCustomTheme } from './useCustomTheme';
 import { useSettingsStore, themes, isLightTheme, normalizeTerminalBackgroundOpacity, normalizeWindowMaterialOpacity } from '../stores/settingsStore';
 import { useRuntimeCapabilitiesStore } from '../stores/runtimeCapabilitiesStore';
+import { applyWindowGlass, configureWindowGlass, FALLBACK_GLASS, supportsNativeGlass } from './windowGlass';
 
 /**
  * Applies the selected theme to the document root and keeps a `system` theme
@@ -14,10 +15,46 @@ export function useThemeSync(): void {
   const updateAppearanceSettings = useSettingsStore((state) => state.updateAppearanceSettings);
   const platform = useRuntimeCapabilitiesStore((state) => state.capabilities.platform);
   const loadRuntimeCapabilities = useRuntimeCapabilitiesStore((state) => state.load);
+  const windowControls = useRuntimeCapabilitiesStore((state) => state.capabilities.windowControls);
 
   useEffect(() => {
-    document.documentElement.dataset.nativeGlass = String(platform === 'macos' && '__TAURI_INTERNALS__' in window);
+    if (!supportsNativeGlass(platform) || !('__TAURI_INTERNALS__' in window)) {
+      applyWindowGlass(FALLBACK_GLASS);
+      return;
+    }
+    let cancelled = false;
+    void configureWindowGlass().then(status => {
+      if (!cancelled) applyWindowGlass(status);
+    });
+    return () => { cancelled = true; };
   }, [platform]);
+
+  // Shared by the primary window and detached panes. Keep the CSS clip in
+  // lockstep with native maximize/fullscreen, including restored geometry.
+  useEffect(() => {
+    if (!windowControls || !('__TAURI_INTERNALS__' in window)) return;
+    let cancelled = false;
+    let stop: (() => void) | undefined;
+    let generation = 0;
+    void import('@tauri-apps/api/window').then(async ({ getCurrentWindow }) => {
+      const native = getCurrentWindow();
+      const sync = async () => {
+        const current = ++generation;
+        const fullscreen = await native.isFullscreen();
+        // On macOS isMaximized probes AppKit's standard frame; only the
+        // fullscreen transition changes our native corner geometry.
+        const maximized = platform === 'macos' ? false : await native.isMaximized();
+        if (!cancelled && current === generation) {
+          document.documentElement.dataset.windowFullscreen = String(fullscreen || maximized);
+        }
+      };
+      const unlisten = await native.onResized(() => { void sync().catch(console.error); });
+      if (cancelled) { unlisten(); return; }
+      stop = unlisten;
+      await sync();
+    }).catch(console.error);
+    return () => { cancelled = true; stop?.(); };
+  }, [windowControls, platform]);
 
   useEffect(() => {
     const opacity = normalizeTerminalBackgroundOpacity(settings.appearance.terminalBackgroundOpacity);
@@ -72,21 +109,27 @@ export function useThemeSync(): void {
     root.style.setProperty('--tokyo-fg-dark', currentTheme.colors.fgDark);
     root.style.setProperty('--tokyo-comment', currentTheme.colors.fgDark);
     root.style.setProperty('--tokyo-selection', currentTheme.colors.bgHl);
-    root.style.setProperty('--tokyo-blue', currentTheme.colors.accent);
-    root.style.setProperty('--tokyo-on-accent', currentTheme.colors.onAccent);
+    const scheme = isLightTheme(currentTheme.name) ? 'light' : 'dark';
+    // The interface uses neutral ink; the terminal and syntax palette remain
+    // independent so command output and highlighted code retain meaning.
+    const ink = scheme === 'light' ? 'rgb(24, 24, 24)' : 'rgb(245, 245, 245)';
+    const onInk = scheme === 'light' ? 'rgb(245, 245, 245)' : 'rgb(24, 24, 24)';
+    root.style.setProperty('--tokyo-blue', ink);
+    root.style.setProperty('--tokyo-on-accent', onInk);
+    root.style.setProperty('--vibe-syntax-accent', currentTheme.colors.accent);
+    root.style.setProperty('--vibe-syntax-cyan', currentTheme.colors.cyan);
     root.style.setProperty('--tokyo-red', currentTheme.colors.red);
     root.style.setProperty('--tokyo-green', currentTheme.colors.green);
     root.style.setProperty('--tokyo-yellow', currentTheme.colors.yellow);
     root.style.setProperty('--tokyo-magenta', currentTheme.colors.magenta);
-    root.style.setProperty('--tokyo-cyan', currentTheme.colors.cyan);
+    root.style.setProperty('--tokyo-cyan', ink);
     root.style.setProperty('--tokyo-orange', currentTheme.colors.orange);
     root.dataset.theme = currentTheme.name;
-    const scheme = isLightTheme(currentTheme.name) ? 'light' : 'dark';
     root.dataset.appearance = scheme;
     root.style.colorScheme = scheme;
     // Match explicit themes, but release the native override in system mode;
     // otherwise WKWebView's prefers-color-scheme stops following macOS.
-    if (platform === 'macos' && '__TAURI_INTERNALS__' in window) {
+    if (supportsNativeGlass(platform) && '__TAURI_INTERNALS__' in window) {
       const nativeTheme = settings.appearance.themeMode === 'system' ? null : scheme;
       void import('@tauri-apps/api/window').then(({ getCurrentWindow }) => getCurrentWindow().setTheme(nativeTheme)).catch(console.error);
     }

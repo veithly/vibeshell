@@ -18,6 +18,43 @@ pub fn workspace_save_handler_ready(window: tauri::Window) -> Result<(), String>
     Ok(())
 }
 
+/// Initialize (or query) the material of this workspace. Detached windows
+/// call it before becoming visible, and the main window queries startup's
+/// result so the frontend only exposes native translucency if it succeeded.
+#[tauri::command]
+pub(crate) async fn workspace_configure_native_glass(
+    window: tauri::WebviewWindow,
+) -> Result<crate::platform::NativeGlassStatus, String> {
+    if !is_glass_window(window.label()) {
+        return Err("Only a workspace window can initialize its window material".into());
+    }
+    let current = window.clone();
+    let (send, receive) = tokio::sync::oneshot::channel();
+    window
+        .run_on_main_thread(move || {
+            let _ = send.send(crate::platform::configure_native_glass_window(&current));
+        })
+        .map_err(|error| error.to_string())?;
+    receive.await.map_err(|error| error.to_string())
+}
+
+fn is_glass_window(label: &str) -> bool {
+    label == "main" || (label.starts_with("detach-") && label.len() > "detach-".len())
+}
+
+#[cfg(test)]
+mod glass_tests {
+    use super::is_glass_window;
+
+    #[test]
+    fn native_glass_command_accepts_only_workspace_windows() {
+        assert!(is_glass_window("main"));
+        assert!(!is_glass_window("detach-"));
+        assert!(!is_glass_window("settings"));
+        assert!(is_glass_window("detach-418d030c-a10b-4da4"));
+    }
+}
+
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct WorkspacePointerState {

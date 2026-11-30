@@ -42,6 +42,29 @@ describe('WorkspaceToolbar', () => {
     fireEvent.keyDown(document, { key: 'Escape' });
     expect(screen.queryByRole('menu')).not.toBeInTheDocument();
     expect(onSelect).not.toHaveBeenCalled();
+    expect(trigger).toHaveFocus();
+  });
+
+  it('navigates enabled menu rows with arrows and Home/End', () => {
+    render(
+      <WorkspaceToolbar label="More actions" items={[
+        { id: 'first', label: 'First', icon: <span />, onSelect: vi.fn() },
+        { id: 'disabled', label: 'Disabled', icon: <span />, disabled: true, onSelect: vi.fn() },
+        { id: 'last', label: 'Last', icon: <span />, onSelect: vi.fn() },
+      ]} />
+    );
+    fireEvent.click(screen.getByRole('button', { name: 'More actions' }));
+    const first = screen.getByRole('menuitem', { name: 'First' });
+    const last = screen.getByRole('menuitem', { name: 'Last' });
+    expect(first).toHaveFocus();
+    fireEvent.keyDown(first, { key: 'ArrowDown' });
+    expect(last).toHaveFocus();
+    fireEvent.keyDown(last, { key: 'ArrowDown' });
+    expect(first).toHaveFocus();
+    fireEvent.keyDown(first, { key: 'End' });
+    expect(last).toHaveFocus();
+    fireEvent.keyDown(last, { key: 'Home' });
+    expect(first).toHaveFocus();
   });
 
   it('closes when a pointerdown lands outside the menu', () => {
@@ -89,5 +112,20 @@ describe('WorkspaceToolbar', () => {
 
     rerender(<WorkspaceToolbar label="More actions" items={[]} anyPressed={true} />);
     expect(screen.getByRole('button', { name: 'More actions' })).toHaveClass('is-active');
+  });
+
+  it('separates the container terminal action from the Docker management plugin', () => {
+    const openDocker = vi.fn();
+    const openTerminal = vi.fn();
+    render(<WorkspaceToolbar label="More actions" items={[
+      { id: 'plugin-docker-containers', label: 'Docker containers', icon: <span />, onSelect: openDocker },
+      { id: 'container-terminal', label: 'Container terminal', icon: <span />, onSelect: openTerminal, separatorBefore: true },
+    ]} />);
+    fireEvent.click(screen.getByRole('button', { name: 'More actions' }));
+    expect(screen.getAllByRole('menuitem', { name: 'Docker containers' })).toHaveLength(1);
+    expect(screen.getByRole('separator')).toBeInTheDocument();
+    fireEvent.click(screen.getByRole('menuitem', { name: 'Container terminal' }));
+    expect(openTerminal).toHaveBeenCalledOnce();
+    expect(openDocker).not.toHaveBeenCalled();
   });
 });

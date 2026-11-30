@@ -6,6 +6,8 @@ import { getCurrentWindow } from '@tauri-apps/api/window';
 import { useThemeSync } from '../../lib/useThemeSync';
 import { Terminal } from '../Terminal';
 import { PluginWorkspaceView } from '../PluginPanel/PluginWorkspaceView';
+import { PluginIcon } from '../PluginIcon';
+import { localizedPluginName } from '../../plugins/pluginUtils';
 import { usePluginStore } from '../../stores/pluginStore';
 import { useFileWorkspaceStore } from '../../stores/fileWorkspaceStore';
 import { usePluginWorkspaceStore } from '../../stores/pluginWorkspaceStore';
@@ -15,6 +17,7 @@ import { captureWindowGeometry, restoreWindowGeometry, trackWindowGeometry } fro
 import { dragNativeWindow, requestDock } from '../../lib/nativeDock';
 import { setTextBufferLocked, waitForTextSave } from '../../lib/fileEditBuffer';
 import { withDeadline } from '../../lib/deadline';
+import { applyWindowGlass, configureWindowGlass } from '../../lib/windowGlass';
 
 const FileWorkspace = lazy(() => import('../FileWorkspace').then((module) => ({ default: module.FileWorkspace })));
 type Handoff = NonNullable<ReturnType<typeof readHandoff>>;
@@ -23,6 +26,8 @@ function bootstrapWindow(): Promise<Handoff> {
   if (bootstrap) return bootstrap;
   bootstrap = (async () => {
     const native = getCurrentWindow();
+    // Initialize this window's own native backing and clip before showing it.
+    applyWindowGlass(await configureWindowGlass());
     const handoff = readHandoff(native.label);
     if (!handoff) throw new Error('Window content handoff is missing');
     hydrateTransfer(handoff.snapshot);
@@ -62,7 +67,8 @@ export function DetachedWindow({ target }: { target: DetachTarget }) {
   const catalog = usePluginStore((state) => state.plugins);
   const file = target.kind === 'file' ? files.find((tab) => tab.path === target.path && tab.sessionId === target.sessionId) : null;
   const plugin = target.kind === 'plugin' ? plugins.find((tab) => tab.pluginId === target.pluginId && tab.sessionId === target.sessionId) : null;
-  const title = target.kind === 'terminal' ? target.title : target.kind === 'file' ? target.name : `${target.pluginId} · ${target.serverName}`;
+  const pluginRecord = target.kind === 'plugin' ? catalog.find(item => item.manifest.id === target.pluginId) : undefined;
+  const title = target.kind === 'terminal' ? target.title : target.kind === 'file' ? target.name : `${pluginRecord ? localizedPluginName(t, pluginRecord) : target.pluginId} · ${target.serverName}`;
 
   const merge = useCallback(async (point?: { x: number; y: number }) => {
     if (merging.current || quitting.current) return;
@@ -141,6 +147,7 @@ export function DetachedWindow({ target }: { target: DetachTarget }) {
         }} onDoubleClick={(event) => {
           if (!(event.target as Element).closest('button')) void expand();
         }}>
+        {target.kind === 'plugin' && <PluginIcon pluginId={target.pluginId} name={pluginRecord?.manifest.icon} className="h-4 w-4 flex-shrink-0" />}
         <span className="min-w-0 flex-1 truncate text-xs" title={title}>{file?.dirty ? '● ' : ''}{title}</span>
         <button type="button" className="icon-button" aria-label={t('workspaceLayout.mergeBack')} title={t('workspaceLayout.mergeBack')} disabled={!ready || transferring} onClick={() => void merge()}><ArrowDownLeft className="h-4 w-4" /></button>
         <button type="button" className="icon-button" aria-label={t('workspaceLayout.minimize')} onClick={() => void getCurrentWindow().minimize()}><Minus className="h-3.5 w-3.5" /></button>

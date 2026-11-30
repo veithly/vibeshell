@@ -1,6 +1,5 @@
 import { useCallback, useEffect, useState } from 'react';
 import { useTranslation } from 'react-i18next';
-import { HardDrive } from 'lucide-react';
 import { cn } from '../../lib/utils';
 import type { PluginRecord } from '../../plugins/types';
 import { parseDelimited } from './parse';
@@ -84,7 +83,7 @@ export function DiskDashboard({ plugin, sessionId }: { plugin: PluginRecord; ses
   return (
     <div className="flex h-full min-h-0 flex-col">
       <DashboardHeader
-        icon={<HardDrive className="h-4 w-4 text-tokyo-cyan" />}
+        pluginId="disk-usage"
         title={t('plugins.disk.title')}
         tabs={[
           { id: 'filesystems', label: t('plugins.disk.filesystems') },
@@ -102,9 +101,9 @@ export function DiskDashboard({ plugin, sessionId }: { plugin: PluginRecord; ses
           loading && filesystems === null ? (
             <CenterNotice text={t('plugins.disk.loading')} loading />
           ) : (
-            <div className="space-y-2 p-2">
+            <div className="glass-data-list">
               {(filesystems ?? []).map((row) => (
-                <div key={`${row.filesystem}-${row.mount}`} className="rounded-lg border border-tokyo-bg-hl bg-tokyo-bg px-3 py-2.5">
+                <div key={`${row.filesystem}-${row.mount}`} className="glass-data-row px-3 py-3">
                   <div className="flex items-baseline gap-2">
                     <span className="min-w-0 flex-1 truncate font-mono text-xs text-tokyo-fg" title={row.filesystem}>
                       {row.mount}

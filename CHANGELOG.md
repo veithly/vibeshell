@@ -1,5 +1,29 @@
 # Changelog
 
+## 1.2.1 — 2026-11-30
+
+### Cross-platform glass workspace and plugin identity
+
+- Use a consistent translucent material for the plugin catalog, dashboards, settings, menus, controls and split workspaces, with monochrome UI accents and independent terminal/code colors.
+- Initialize native Windows Acrylic/Blur for main and detached windows when supported; use an in-app glass material on Linux, mobile and unsupported compositor configurations.
+- Clip native window and WebView boundaries together. Disable rectangular window shadows, apply DPI-aware Windows regions, and mask the macOS AppKit frame/content layers; remove rounded clipping when fullscreen or maximized as appropriate.
+- Give all twelve built-in plugins distinct monochrome glyphs in menus, catalogs, tabs and dashboards. Distinguish the container-terminal action from Docker management, preserving independent child sessions.
+- Check production Windows/macOS window configuration, native material capability negotiation, plugin identity and menu grouping. Native appearance remains subject to OS compositor support and accessibility preferences.
+
+### macOS native glass compatibility
+
+On macOS 26 and newer, window backgrounds use the native Liquid Glass
+material instead of the legacy sidebar vibrancy surface, which could appear
+opaque even with transparent CSS. The legacy material is explicitly removed
+after the new material is installed, including in detached workspaces; older
+macOS versions retain their existing native fallback. The default terminal
+color mask is now 60% to let the background show through while keeping glyphs
+fully opaque. Existing saved appearance preferences remain respected.
+
+The native drop shadow is disabled on undecorated macOS glass windows,
+including detached panes, to avoid a sharp dark outline projecting beyond
+the rounded upper corners.
+
 ## 1.2.0 — 2026-11-18
 
 ### Container sessions, outbound routing and Gateway preferences

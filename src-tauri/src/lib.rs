@@ -235,7 +235,31 @@ pub fn run() {
     builder
         .plugin(tauri_plugin_shell::init())
         .plugin(tauri_plugin_fs::init())
+        .on_window_event(|window, event| {
+            if window.label() != "main" && !window.label().starts_with("detach-") {
+                return;
+            }
+            if matches!(event, tauri::WindowEvent::Destroyed) {
+                platform::forget_window(window);
+            }
+            #[cfg(target_os = "macos")]
+            if matches!(
+                event,
+                tauri::WindowEvent::Resized(_) | tauri::WindowEvent::ScaleFactorChanged { .. }
+            ) {
+                platform::update_macos_shape(window);
+            }
+            #[cfg(target_os = "windows")]
+            if matches!(
+                event,
+                tauri::WindowEvent::Resized(_) | tauri::WindowEvent::ScaleFactorChanged { .. }
+            ) {
+                platform::update_windows_shape(window);
+            }
+        })
         .setup(|app| {
+            platform::configure_native_glass(app);
+
             #[cfg(not(any(target_os = "android", target_os = "ios")))]
             commands::local_files::install_workspace_menu(app)?;
             if let Ok(cwd) = std::env::current_dir() {
@@ -422,6 +446,7 @@ pub fn run() {
             commands::history::agent_activity_list,
             open_devtools,
             commands::workspace_window::workspace_pointer_state,
+            commands::workspace_window::workspace_configure_native_glass,
             commands::workspace_window::workspace_exit,
             commands::workspace_window::workspace_save_handler_ready,
             open_external_url,

@@ -48,6 +48,7 @@ import { AgentApprovalDialog } from './components/AgentApprovalDialog';
 import { WorkspaceChangesPanel } from './components/WorkspaceChangesPanel';
 import { isPluginCompatible, localizedPluginName } from './plugins/pluginUtils';
 import { WorkspaceToolbar } from './components/WorkspaceToolbar';
+import { PluginIcon } from './components/PluginIcon';
 import { ContainerPanel } from './components/ContainerPanel';
 import { FingerprintVerificationDialog, FingerprintManagerDialog } from './components/FingerprintDialog';
 import { SnippetManagerDialog } from './components/SnippetManager/SnippetManagerDialog';
@@ -969,10 +970,16 @@ function App() {
                     label={t('common.more')}
                     anyPressed={isWorkspaceChangesOpen || isPluginDockOpen}
                     items={[
-                      { id: 'containers', label: 'Docker containers', icon: <Blocks className="h-4 w-4" />, disabled: !activeSession || activeSession.sessionType !== 'ssh' || activeSession.state !== 'connected' || !!activeSession.container, onSelect: () => { if (activeSession) setContainerParentId(activeSession.id); } },
                       ...(activeSession ? plugins.filter((p) => p.manifest.id !== 'server-performance' && isPluginCompatible(p, activeSession.sessionType)).map((p) => ({
-                        id: `plugin-${p.manifest.id}`, label: localizedPluginName(t, p), icon: <Blocks className="h-4 w-4" />, onSelect: () => handleOpenPluginTab(p.manifest.id),
+                        id: `plugin-${p.manifest.id}`, label: localizedPluginName(t, p), icon: <PluginIcon pluginId={p.manifest.id} name={p.manifest.icon} className="h-4 w-4" />, onSelect: () => handleOpenPluginTab(p.manifest.id),
                       })) : []),
+                      ...(activeSession?.sessionType === 'ssh' && activeSession.state === 'connected' && !activeSession.container ? [{
+                        id: 'container-terminal',
+                        label: t('sidebar.containerTerminal'),
+                        icon: <TerminalIcon className="h-4 w-4" />,
+                        onSelect: () => setContainerParentId(activeSession.id),
+                        separatorBefore: true,
+                      }] : []),
                       ...(runtimeCapabilities.backgroundTunnels ? [{
                         id: 'tunnels',
                         label: t('sidebar.tunnels'),
@@ -1098,6 +1105,17 @@ function App() {
                                 title={paneTitle}
                                 draggable
                                 className={cn('vibe-mosaic-pane--plugin', activePluginTabId === tab?.id && 'mosaic-window-active')}
+                                renderToolbar={({ title, toolbarControls }) => (
+                                  <div className="plugin-mosaic-toolbar flex h-full min-w-0 flex-1 items-center">
+                                    <div className="mosaic-window-title" title={title}>
+                                      <PluginIcon pluginId={tab?.pluginId} name={plugin?.manifest.icon} className="h-4 w-4 flex-shrink-0" />
+                                      <span className="min-w-0 truncate">{title}</span>
+                                    </div>
+                                    <div className="mosaic-window-controls" onMouseDown={event => event.stopPropagation()}>
+                                      {toolbarControls}
+                                    </div>
+                                  </div>
+                                )}
                                 toolbarControls={canRemoveTerminalPane ? [
                                   <button
                                     key="close"

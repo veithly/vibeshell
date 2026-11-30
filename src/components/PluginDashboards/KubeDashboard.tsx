@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useState } from 'react';
 import { useTranslation } from 'react-i18next';
-import { Boxes, FileText } from 'lucide-react';
+import { FileText } from 'lucide-react';
 import { cn } from '../../lib/utils';
 import type { PluginRecord } from '../../plugins/types';
 import { usePluginAction } from './usePluginAction';
@@ -95,7 +95,7 @@ export function KubeDashboard({ plugin, sessionId }: { plugin: PluginRecord; ses
   return (
     <div className="flex h-full min-h-0 flex-col">
       <DashboardHeader
-        icon={<Boxes className="h-4 w-4 text-tokyo-cyan" />}
+        pluginId="kubernetes-pods"
         title={t('plugins.kube.title')}
         tabs={[
           { id: 'pods', label: t('plugins.kube.pods') },
@@ -116,7 +116,7 @@ export function KubeDashboard({ plugin, sessionId }: { plugin: PluginRecord; ses
         ) : (rows ?? []).length === 0 ? (
           <CenterNotice text={t('common.noData')} />
         ) : (
-          <div className="m-2 overflow-x-auto rounded-lg border border-tokyo-bg-hl">
+          <div className="glass-data-grid overflow-x-auto">
             <table className="w-full border-separate border-spacing-0 text-left text-xs">
               <thead className="bg-tokyo-bg-dark text-tokyo-comment">
                 <tr>
