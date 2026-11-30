@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState, type ReactNode } from 'react';
+import { Fragment, useEffect, useRef, useState, type ReactNode } from 'react';
 import { Check, FolderOpen, MoreHorizontal } from 'lucide-react';
 import { cn } from '../../lib/utils';
 import { focusMenuItem, handleMenuNavigation } from '../../lib/menuNavigation';
@@ -9,6 +9,7 @@ export interface MobileWorkspaceMenuItem {
   icon: ReactNode;
   disabled?: boolean;
   pressed?: boolean;
+  separatorBefore?: boolean;
   onSelect: () => void;
 }
 
@@ -93,9 +94,10 @@ export function MobileWorkspaceActions({
           className="glass-menu glass-menu-popover absolute right-0 top-full z-50 mt-2 w-60"
           onKeyDown={handleMenuNavigation}
         >
-          {menuItems.map((item) => (
+          {menuItems.map((item, index) => (
+            <Fragment key={item.id}>
+            {item.separatorBefore && index > 0 && <div role="separator" className="glass-menu-separator" />}
             <button
-              key={item.id}
               role="menuitem"
               className={cn('glass-menu-item mobile-glass-menu-item', item.pressed && 'bg-tokyo-selection')}
               disabled={item.disabled}
@@ -106,6 +108,7 @@ export function MobileWorkspaceActions({
               <span className="glass-menu-label">{item.label}</span>
               {item.pressed && <Check className="glass-menu-check" aria-hidden="true" />}
             </button>
+            </Fragment>
           ))}
         </div>
       )}

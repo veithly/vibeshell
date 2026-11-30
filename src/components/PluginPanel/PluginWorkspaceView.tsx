@@ -27,7 +27,7 @@ export function PluginWorkspaceView({ tab, plugin, onClose }: PluginWorkspaceVie
   return (
     <div className="glass-workspace glass-form plugin-workspace flex h-full min-h-0 flex-col">
       <header className="glass-toolbar flex h-10 flex-shrink-0 items-center gap-2 border-b border-tokyo-bg-hl px-3">
-        <PluginIcon name={plugin?.manifest.icon ?? 'plug'} className="h-4 w-4 flex-shrink-0" />
+        <PluginIcon pluginId={tab.pluginId} name={plugin?.manifest.icon} className="h-4 w-4 flex-shrink-0" />
         <h2 className="min-w-0 flex-1 truncate text-sm font-semibold text-tokyo-fg">
           {pluginName}
           <span className="ml-2 font-normal text-tokyo-comment">{tab.serverName}</span>

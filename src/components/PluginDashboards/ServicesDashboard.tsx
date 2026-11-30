@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import { useTranslation } from 'react-i18next';
-import { Play, RotateCw, Settings2, Square } from 'lucide-react';
+import { Play, RotateCw, Square } from 'lucide-react';
 import { cn } from '../../lib/utils';
 import type { PluginRecord } from '../../plugins/types';
 import { usePluginAction } from './usePluginAction';
@@ -104,7 +104,7 @@ export function ServicesDashboard({ plugin, sessionId }: { plugin: PluginRecord;
   return (
     <div className="flex h-full min-h-0 flex-col">
       <DashboardHeader
-        icon={<Settings2 className="h-4 w-4 text-tokyo-cyan" />}
+        pluginId="systemd-services"
         title={t('plugins.services.title')}
         badge={`${activeCount}/${services.length}`}
         onRefresh={() => load()}

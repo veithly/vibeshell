@@ -30,10 +30,6 @@ export const TitleBar = memo(function TitleBar({
   const loadRuntimeCapabilities = useRuntimeCapabilitiesStore((state) => state.load);
 
   useEffect(() => {
-    document.documentElement.dataset.windowFullscreen = String(isFullscreen || isMaximized);
-  }, [isFullscreen, isMaximized]);
-
-  useEffect(() => {
     void loadRuntimeCapabilities();
   }, [loadRuntimeCapabilities]);
 

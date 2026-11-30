@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react';
+import { Fragment, useEffect, useRef, useState } from 'react';
 import { Check, MoreHorizontal } from 'lucide-react';
 import { cn } from '../../lib/utils';
 import { focusMenuItem, handleMenuNavigation } from '../../lib/menuNavigation';
@@ -75,9 +75,10 @@ export function WorkspaceToolbar({ label, items, anyPressed = false }: Workspace
           className="glass-menu glass-menu-popover absolute right-0 top-full z-50 mt-2 w-60"
           onKeyDown={handleMenuNavigation}
         >
-          {items.map((item) => (
+          {items.map((item, index) => (
+            <Fragment key={item.id}>
+            {item.separatorBefore && index > 0 && <div role="separator" className="glass-menu-separator" />}
             <button
-              key={item.id}
               type="button"
               role="menuitem"
               className={cn(
@@ -93,6 +94,7 @@ export function WorkspaceToolbar({ label, items, anyPressed = false }: Workspace
               <span className="glass-menu-label">{item.label}</span>
               {item.pressed && <Check className="glass-menu-check" aria-hidden="true" />}
             </button>
+            </Fragment>
           ))}
         </div>
       )}

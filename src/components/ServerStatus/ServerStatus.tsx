@@ -9,7 +9,6 @@ import {
   Server,
   ChevronDown,
   ChevronUp,
-  Activity,
   AlertCircle,
   Loader2,
   GripHorizontal,
@@ -17,6 +16,7 @@ import {
 } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
 import { cn, formatFileSize } from '../../lib/utils';
+import { PluginIcon } from '../PluginIcon';
 import { safeInvoke } from '../../lib/tauri';
 
 // =============================================================================
@@ -453,7 +453,7 @@ export function ServerStatus({
               <ChevronDown className="w-4 h-4 text-tokyo-comment" />
             )}
           </button>
-          <Activity className="w-4 h-4 text-tokyo-cyan" />
+          <PluginIcon pluginId="server-performance" className="w-4 h-4 text-tokyo-fg" />
           <span className="shrink-0 text-sm font-medium text-tokyo-fg">{title ?? t('sidebar.performance')}</span>
           {isLoading && <Loader2 className="w-4 h-4 text-tokyo-blue animate-spin ml-2" />}
           {(sessionName || status) && !isCollapsed && (

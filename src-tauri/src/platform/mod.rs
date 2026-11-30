@@ -1,11 +1,15 @@
 mod app_data;
 mod capabilities;
 
-#[cfg(target_os = "macos")]
 mod native_glass;
 
 #[cfg(target_os = "macos")]
-pub(crate) use native_glass::{configure_native_glass, configure_native_glass_window};
+pub(crate) use native_glass::update_macos_shape;
+#[cfg(target_os = "windows")]
+pub(crate) use native_glass::update_windows_shape;
+pub(crate) use native_glass::{
+    configure_native_glass, configure_native_glass_window, forget_window, NativeGlassStatus,
+};
 
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 pub(crate) use app_data::{copy_legacy_app_data, APP_BUNDLE_IDENTIFIER};

@@ -2,6 +2,7 @@ import { createContext, useContext, type ReactNode } from 'react';
 import { useTranslation } from 'react-i18next';
 import { AlertTriangle, Loader2, RefreshCw, X } from 'lucide-react';
 import { cn } from '../../lib/utils';
+import { PluginIcon } from '../PluginIcon';
 
 export function ErrorBanner({ message, onDismiss }: { message: string | null; onDismiss?: () => void }) {
   if (!message) return null;
@@ -53,7 +54,7 @@ export interface DashboardTab {
 export const DashboardToolbarActionContext = createContext<ReactNode>(null);
 
 export function DashboardHeader({
-  icon,
+  pluginId,
   title,
   badge,
   tabs,
@@ -63,7 +64,7 @@ export function DashboardHeader({
   refreshing,
   extra,
 }: {
-  icon: ReactNode;
+  pluginId: string;
   title: string;
   badge?: string | null;
   tabs?: DashboardTab[];
@@ -77,7 +78,7 @@ export function DashboardHeader({
   return (
     <div className="dashboard-header glass-toolbar flex flex-wrap items-center gap-3 border-b border-tokyo-bg-hl px-3 py-2">
       <div className="flex items-center gap-2">
-        {icon}
+        <PluginIcon pluginId={pluginId} className="h-4 w-4 flex-shrink-0 text-tokyo-fg" />
         <span className="text-sm font-semibold text-tokyo-fg">{title}</span>
         {badge && (
           <span className="rounded border border-tokyo-bg-hl bg-tokyo-bg-dark px-1.5 py-0.5 text-[10px] text-tokyo-comment">

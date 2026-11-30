@@ -98,6 +98,7 @@
     overflow: hidden;
   }
 
+  :root[data-rounded-window='true'],
   :root[data-native-glass='true'],
   :root[data-native-glass='true'] body {
     background: transparent;
@@ -199,16 +200,10 @@
     padding-right: var(--safe-area-right);
     padding-left: var(--safe-area-left);
     overflow: hidden;
-    /* Platforms without native translucency use an unadorned solid fallback. */
+    /* The shared material layer supplies either native or in-app glass. */
     background: var(--tokyo-bg);
   }
 
-  :root[data-native-glass='true'] .app-shell {
-    background: transparent;
-    border-radius: 14px;
-  }
-
-  :root[data-window-fullscreen='true'] .app-shell { border-radius: 0; }
 
   .responsive-dialog-layer {
     box-sizing: border-box;

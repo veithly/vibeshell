@@ -178,8 +178,10 @@ const fixtureInvoke = async (cmd: string, payload?: unknown): Promise<any> => {
     return nativeInvoke(cmd, { ...args, options: { ...options, url: `scripts/readme-demo/${options.url}&scene=panes` } });
   }
   switch (cmd) {
+    case 'workspace_configure_native_glass':
+      return nativeCapture ? nativeInvoke(cmd, payload) : { nativeGlass: false, roundedWindow: false };
     case 'get_runtime_capabilities': return capabilities;
-    case 'get_app_version': return '1.2.0';
+    case 'get_app_version': return '1.2.1';
     case 'get_servers': return servers;
     case 'get_groups': return [{ id: 'demo-staging', name: 'Staging', color: 'blue' }, { id: 'demo-data', name: 'Data', color: 'green' }, { id: 'demo-platform', name: 'Platform', color: 'purple' }];
     case 'load_settings': return settings;

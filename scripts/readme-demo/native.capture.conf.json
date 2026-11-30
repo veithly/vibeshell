@@ -22,7 +22,7 @@
         "devtools": true,
         "dragDropEnabled": false,
         "transparent": true,
-        "shadow": true,
+        "shadow": false,
         "visible": false,
         "windowEffects": {
           "effects": ["sidebar"],

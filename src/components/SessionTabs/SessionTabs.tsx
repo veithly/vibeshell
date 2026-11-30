@@ -322,7 +322,7 @@ const PluginTabChip = memo(function PluginTabChip({
       tabIndex={0}
       title={label}
     >
-      <PluginIcon name={iconName} className="h-3.5 w-3.5 flex-shrink-0" />
+      <PluginIcon pluginId={tab.pluginId} name={iconName} className="h-3.5 w-3.5 flex-shrink-0" />
       <span className="min-w-0 flex-1 truncate text-sm font-medium">{label}</span>
       <button
         className={cn(

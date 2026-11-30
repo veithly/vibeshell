@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useState } from 'react';
 import { useTranslation } from 'react-i18next';
-import { KeyRound, RefreshCw, Search, Trash2 } from 'lucide-react';
+import { RefreshCw, Search, Trash2 } from 'lucide-react';
 import { cn } from '../../lib/utils';
 import type { PluginRecord } from '../../plugins/types';
 import { parseLines, parseRedisInfo, parseRedisKeyspace } from './parse';
@@ -99,7 +99,7 @@ export function RedisConsole({ plugin, sessionId }: { plugin: PluginRecord; sess
   return (
     <div className="flex h-full min-h-0 flex-col">
       <DashboardHeader
-        icon={<KeyRound className="h-4 w-4 text-tokyo-red" />}
+        pluginId="redis-inspector"
         title="Redis"
         badge={version ? `v${version}` : null}
         onRefresh={() => void loadOverview()}

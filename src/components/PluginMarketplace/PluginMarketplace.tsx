@@ -236,7 +236,7 @@ export function PluginMarketplace() {
                   >
                     <div className="plugin-catalog-identity flex min-w-0 items-start gap-3">
                       <div className="plugin-catalog-icon flex h-10 w-10 flex-shrink-0 items-center justify-center text-tokyo-cyan">
-                        <PluginIcon name={plugin.manifest.icon} className="h-5 w-5" />
+                        <PluginIcon pluginId={pluginId} name={plugin.manifest.icon} className="h-5 w-5" />
                       </div>
                       <div className="min-w-0 flex-1">
                         <div className="flex items-center gap-2">

@@ -67,12 +67,26 @@
     "resizePerformance": "Resize performance panel",
     "performanceRefresh": "Performance refresh interval",
     "tunnels": "Tunnels",
+    "containerTerminal": "Container terminal",
     "snippets": "Snippets",
     "settings": "Settings"
   },
   "updates": {
     "availableTitle": "Update available",
     "availableMessage": "VibeShell {{version}} is available. Open Settings > About to download it."
+  },
+  "containerTerminal": {
+    "refresh": "Refresh containers",
+    "close": "Close container terminal panel",
+    "description": "Open a separate terminal inside a running container. Closing the terminal leaves the container and host session running.",
+    "user": "Container user (optional)",
+    "workdir": "Working directory (optional)",
+    "shell": "Shell",
+    "loading": "Loading containers…",
+    "running": "Running ({{count}})",
+    "empty": "No running containers.",
+    "stopped": "Stopped / other ({{count}})",
+    "notStarted": "Not started automatically"
   },
   "session": {
     "sessions": "Workspace tabs",
@@ -305,7 +319,7 @@
     "terminalBackgroundOpacity": "Terminal color mask",
     "terminalBackgroundOpacityDesc": "Changes only the terminal background, never text opacity. Lower values reveal more of the frosted-glass window; 60% balances translucency with readability.",
     "windowMaterialOpacity": "Window material tint",
-    "windowMaterialOpacityDesc": "Neutral tint over native frosted glass on toolbars and panels. Lower is more translucent; 100% is solid. macOS reveals the real desktop; other platforms use a solid fallback.",
+    "windowMaterialOpacityDesc": "Neutral tint on glass toolbars and panels. Lower is more translucent; 100% is solid. Native macOS and Windows materials reveal the desktop when supported; other environments use in-app frosted layers.",
     "themeModeDesc": "Choose a theme manually or follow the system light/dark mode automatically.",
     "themeModeManual": "Manual",
     "themeModeSystem": "Follow system (auto switch)",

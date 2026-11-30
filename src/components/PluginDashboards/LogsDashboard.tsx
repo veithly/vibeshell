@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
-import { FileText, RefreshCw, Search } from 'lucide-react';
+import { RefreshCw, Search } from 'lucide-react';
 import { cn } from '../../lib/utils';
 import type { PluginRecord } from '../../plugins/types';
 import { usePluginAction } from './usePluginAction';
@@ -74,7 +74,7 @@ export function LogsDashboard({ plugin, sessionId }: { plugin: PluginRecord; ses
   return (
     <div className="flex h-full min-h-0 flex-col">
       <DashboardHeader
-        icon={<FileText className="h-4 w-4 text-tokyo-cyan" />}
+        pluginId="system-logs"
         title={t('plugins.logs.title')}
         onRefresh={() => void load()}
         refreshing={runningAction !== null}

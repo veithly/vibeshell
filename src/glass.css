@@ -1,5 +1,5 @@
 /* The window is one continuous native material, not a stack of cards.
-   AppKit supplies the actual behind-window blur on macOS. The web layer
+   AppKit/DWM supply behind-window blur when available. The web layer
    supplies tonal depth, hairlines and control states; only floating surfaces
    need their own backdrop filter. Never reduce the opacity of text. */
 :root {
@@ -24,7 +24,19 @@
     inset 0 1px 0 var(--vibe-glint);
   --vibe-control-radius: 8px;
   --vibe-float-radius: 16px;
+  --vibe-window-radius: 0px;
 }
+
+/* The entire WebView, including body-portaled menus and dialogs, shares the
+   native outer shape. Clipping just app-shell leaves rectangular portal
+   backgrounds at the corners. Native hosts also suppress OS frame borders. */
+:root[data-rounded-window='true']:not([data-window-fullscreen='true']) {
+  --vibe-window-radius: 14px;
+}
+:root[data-rounded-window='true']:not([data-window-fullscreen='true']) body {
+  clip-path: inset(0 round var(--vibe-window-radius));
+}
+.app-shell { border-radius: var(--vibe-window-radius); }
 
 :root[data-appearance='dark'] {
   --vibe-menu-tint: color-mix(in srgb, var(--tokyo-bg-dark) 88%, transparent);
@@ -56,8 +68,20 @@
   box-shadow: inset 0 1px 0 var(--vibe-glint);
 }
 
-/* Non-native hosts retain an honest themed backing, not a fake wallpaper. */
-:root:not([data-native-glass='true']) .app-shell { background: var(--tokyo-bg); }
+/* All hosts use the same translucent controls and layers. Without a native
+   compositor effect, a restrained local tonal material provides depth
+   behind those layers; it never claims to show another app or wallpaper. */
+:root:not([data-native-glass='true']) body {
+  background:
+    radial-gradient(ellipse at 5% 0%, color-mix(in srgb, var(--tokyo-fg) 9%, transparent), transparent 65%),
+    radial-gradient(ellipse at 100% 100%, color-mix(in srgb, var(--tokyo-bg-dark) 85%, transparent), transparent 70%),
+    var(--tokyo-bg);
+}
+:root:not([data-native-glass='true']) .app-shell { background: transparent; }
+
+@media (prefers-reduced-transparency: reduce), (forced-colors: active) {
+  :root:not([data-native-glass='true']) body { background: var(--tokyo-bg); }
+}
 
 .session-tabbar .session-tab-item {
   background: transparent;
@@ -309,8 +333,9 @@
   background: var(--tokyo-blue);
 }
 .vibeshell-mosaic .vibe-mosaic-pane--plugin .mosaic-window-title::before {
-  background: var(--tokyo-magenta);
+  display: none;
 }
+.plugin-mosaic-toolbar .mosaic-window-title { flex: 1; }
 
 .vibeshell-mosaic .mosaic-window > .mosaic-window-toolbar .mosaic-window-controls {
   display: flex;
