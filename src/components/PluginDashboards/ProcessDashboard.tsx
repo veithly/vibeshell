@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
-import { Cpu, Info, Trash2 } from 'lucide-react';
+import { Info, Trash2 } from 'lucide-react';
 import type { PluginRecord } from '../../plugins/types';
 import { parseDelimited } from './parse';
 import { usePluginAction } from './usePluginAction';
@@ -64,7 +64,7 @@ export function ProcessDashboard({ plugin, sessionId }: { plugin: PluginRecord; 
   return (
     <div className="flex h-full min-h-0 flex-col">
       <DashboardHeader
-        icon={<Cpu className="h-4 w-4 text-tokyo-cyan" />}
+        pluginId="process-explorer"
         title={t('plugins.process.title')}
         tabs={[
           { id: 'cpu', label: t('plugins.process.byCpu') },

@@ -67,12 +67,26 @@
     "resizePerformance": "调整性能面板高度",
     "performanceRefresh": "性能刷新间隔",
     "tunnels": "隧道",
+    "containerTerminal": "容器终端",
     "snippets": "命令片段",
     "settings": "设置"
   },
   "updates": {
     "availableTitle": "发现新版本",
     "availableMessage": "VibeShell {{version}} 已发布。打开 设置 > 关于 即可下载更新。"
+  },
+  "containerTerminal": {
+    "refresh": "刷新容器列表",
+    "close": "关闭容器终端面板",
+    "description": "在运行中的容器内打开独立终端。关闭终端不会停止容器或断开宿主机连接。",
+    "user": "容器用户（可选）",
+    "workdir": "工作目录（可选）",
+    "shell": "Shell",
+    "loading": "正在加载容器…",
+    "running": "运行中（{{count}}）",
+    "empty": "没有正在运行的容器。",
+    "stopped": "已停止 / 其他（{{count}}）",
+    "notStarted": "不会自动启动"
   },
   "session": {
     "sessions": "工作区标签页",
@@ -305,7 +319,7 @@
     "terminalBackgroundOpacity": "终端底色遮罩",
     "terminalBackgroundOpacityDesc": "只调整终端底色，不影响文字清晰度。降低数值可更明显地看到窗后的毛玻璃；60% 平衡通透与可读性。",
     "windowMaterialOpacity": "窗体底色浓度",
-    "windowMaterialOpacityDesc": "控制顶栏和面板覆盖在原生毛玻璃上的中性底色。数值越低越通透，100% 为实色。macOS 透出真实桌面；其他平台使用实色背景。",
+    "windowMaterialOpacityDesc": "控制玻璃顶栏和面板的中性底色。数值越低越通透，100% 为实色。支持原生材质的 macOS 和 Windows 可透出桌面；其他环境使用应用内磨砂玻璃层。",
     "themeModeDesc": "可手动选择主题，或跟随系统的日夜模式自动切换。",
     "themeModeManual": "手动选择",
     "themeModeSystem": "跟随系统（自动切换）",

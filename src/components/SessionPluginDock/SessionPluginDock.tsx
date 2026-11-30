@@ -75,7 +75,7 @@ export function SessionPluginDock({
                 className="flex items-center gap-2 py-1"
                 onClick={() => handleSelectPlugin(plugin.manifest.id)}
               >
-                <PluginIcon name={plugin.manifest.icon} className="h-4 w-4" />
+                <PluginIcon pluginId={plugin.manifest.id} name={plugin.manifest.icon} className="h-4 w-4" />
                 <span>{localizedPluginName(t, plugin)}</span>
               </button>
               {onOpenPluginTab && (

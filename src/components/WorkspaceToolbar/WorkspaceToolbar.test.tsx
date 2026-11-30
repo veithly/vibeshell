@@ -113,4 +113,19 @@ describe('WorkspaceToolbar', () => {
     rerender(<WorkspaceToolbar label="More actions" items={[]} anyPressed={true} />);
     expect(screen.getByRole('button', { name: 'More actions' })).toHaveClass('is-active');
   });
+
+  it('separates the container terminal action from the Docker management plugin', () => {
+    const openDocker = vi.fn();
+    const openTerminal = vi.fn();
+    render(<WorkspaceToolbar label="More actions" items={[
+      { id: 'plugin-docker-containers', label: 'Docker containers', icon: <span />, onSelect: openDocker },
+      { id: 'container-terminal', label: 'Container terminal', icon: <span />, onSelect: openTerminal, separatorBefore: true },
+    ]} />);
+    fireEvent.click(screen.getByRole('button', { name: 'More actions' }));
+    expect(screen.getAllByRole('menuitem', { name: 'Docker containers' })).toHaveLength(1);
+    expect(screen.getByRole('separator')).toBeInTheDocument();
+    fireEvent.click(screen.getByRole('menuitem', { name: 'Container terminal' }));
+    expect(openTerminal).toHaveBeenCalledOnce();
+    expect(openDocker).not.toHaveBeenCalled();
+  });
 });

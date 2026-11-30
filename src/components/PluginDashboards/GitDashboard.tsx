@@ -96,7 +96,7 @@ export function GitDashboard({ plugin, sessionId }: { plugin: PluginRecord; sess
   return (
     <div className="flex h-full min-h-0 flex-col">
       <DashboardHeader
-        icon={<GitBranch className="h-4 w-4 text-tokyo-orange" />}
+        pluginId="git-workspace"
         title={t('plugins.git.title')}
         tabs={[
           { id: 'status', label: t('plugins.git.status') },

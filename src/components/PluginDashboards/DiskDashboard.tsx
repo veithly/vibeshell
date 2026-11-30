@@ -1,6 +1,5 @@
 import { useCallback, useEffect, useState } from 'react';
 import { useTranslation } from 'react-i18next';
-import { HardDrive } from 'lucide-react';
 import { cn } from '../../lib/utils';
 import type { PluginRecord } from '../../plugins/types';
 import { parseDelimited } from './parse';
@@ -84,7 +83,7 @@ export function DiskDashboard({ plugin, sessionId }: { plugin: PluginRecord; ses
   return (
     <div className="flex h-full min-h-0 flex-col">
       <DashboardHeader
-        icon={<HardDrive className="h-4 w-4 text-tokyo-cyan" />}
+        pluginId="disk-usage"
         title={t('plugins.disk.title')}
         tabs={[
           { id: 'filesystems', label: t('plugins.disk.filesystems') },

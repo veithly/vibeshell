@@ -235,8 +235,29 @@ pub fn run() {
     builder
         .plugin(tauri_plugin_shell::init())
         .plugin(tauri_plugin_fs::init())
-        .setup(|app| {
+        .on_window_event(|window, event| {
+            if window.label() != "main" && !window.label().starts_with("detach-") {
+                return;
+            }
+            if matches!(event, tauri::WindowEvent::Destroyed) {
+                platform::forget_window(window);
+            }
             #[cfg(target_os = "macos")]
+            if matches!(
+                event,
+                tauri::WindowEvent::Resized(_) | tauri::WindowEvent::ScaleFactorChanged { .. }
+            ) {
+                platform::update_macos_shape(window);
+            }
+            #[cfg(target_os = "windows")]
+            if matches!(
+                event,
+                tauri::WindowEvent::Resized(_) | tauri::WindowEvent::ScaleFactorChanged { .. }
+            ) {
+                platform::update_windows_shape(window);
+            }
+        })
+        .setup(|app| {
             platform::configure_native_glass(app);
 
             #[cfg(not(any(target_os = "android", target_os = "ios")))]

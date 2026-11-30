@@ -5,7 +5,6 @@ import {
   Loader2,
   Play,
   RotateCw,
-  ScanSearch,
   Square,
 } from 'lucide-react';
 import { cn } from '../../lib/utils';
@@ -190,7 +189,7 @@ export function DockerDashboard({ plugin, sessionId }: { plugin: PluginRecord; s
   return (
     <div className="flex h-full min-h-0 flex-col">
       <DashboardHeader
-        icon={<ScanSearch className="h-4 w-4 text-tokyo-cyan" />}
+        pluginId="docker-containers"
         title="Docker"
         badge={version ? `v${version}` : null}
         tabs={[

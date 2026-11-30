@@ -1,6 +1,5 @@
 import { useCallback, useEffect, useState } from 'react';
 import { useTranslation } from 'react-i18next';
-import { Network } from 'lucide-react';
 import type { PluginRecord } from '../../plugins/types';
 import { usePluginAction } from './usePluginAction';
 import { CenterNotice, DashboardHeader, ErrorBanner } from './ui';
@@ -65,7 +64,7 @@ export function NetworkDashboard({ plugin, sessionId }: { plugin: PluginRecord; 
   return (
     <div className="flex h-full min-h-0 flex-col">
       <DashboardHeader
-        icon={<Network className="h-4 w-4 text-tokyo-cyan" />}
+        pluginId="network-inspector"
         title={t('plugins.network.title')}
         tabs={[
           { id: 'sockets', label: t('plugins.network.sockets') },

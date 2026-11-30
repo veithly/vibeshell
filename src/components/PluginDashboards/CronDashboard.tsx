@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useState } from 'react';
 import { useTranslation } from 'react-i18next';
-import { Clock, Plus, Trash2 } from 'lucide-react';
+import { Plus, Trash2 } from 'lucide-react';
 import { cn } from '../../lib/utils';
 import type { PluginRecord } from '../../plugins/types';
 import { parseLines } from './parse';
@@ -95,7 +95,7 @@ export function CronDashboard({ plugin, sessionId }: { plugin: PluginRecord; ses
   return (
     <div className="flex h-full min-h-0 flex-col">
       <DashboardHeader
-        icon={<Clock className="h-4 w-4 text-tokyo-cyan" />}
+        pluginId="cron-scheduler"
         title={t('plugins.cron.title')}
         tabs={[
           { id: 'crontab', label: t('plugins.cron.crontab') },

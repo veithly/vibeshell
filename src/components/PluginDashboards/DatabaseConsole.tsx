@@ -252,7 +252,7 @@ export function DatabaseConsole() {
   return (
     <div className="flex h-full min-h-0 flex-col">
       <DashboardHeader
-        icon={<Database className="h-4 w-4 text-tokyo-cyan" />}
+        pluginId="database-inspector"
         title={t('plugins.dbConn.title')}
         badge={selection ? `${selection.database} · ${selection.table.split('.').pop()}` : null}
         onRefresh={() => {

@@ -97,7 +97,7 @@ export function PluginTabLauncher({ sessionType, onOpenPluginTab }: PluginTabLau
                   onOpenPluginTab(plugin.manifest.id);
                 }}
               >
-                <span className="glass-menu-icon"><PluginIcon name={plugin.manifest.icon} className="h-4 w-4" /></span>
+                <span className="glass-menu-icon"><PluginIcon pluginId={plugin.manifest.id} name={plugin.manifest.icon} className="h-4 w-4" /></span>
                 <span className="glass-menu-label">{localizedPluginName(t, plugin)}</span>
               </button>
             ))
