@@ -73,17 +73,19 @@ Inspect native outbound routing with `vibeshell proxy show`. With user authoriza
 
 ## SSH sessions and remote commands
 
-Open or reuse a persistent terminal session:
+With an interactive terminal, open or reuse a persistent session:
 
 ```bash
 vibeshell ssh <server>
 ```
 
-Run a command on a saved server. This reuses the earliest active session for that server when possible:
+For automation, supply a command. Concurrent default opens reuse one session for the saved server:
 
 ```bash
 vibeshell ssh <server> -- uname -a
 ```
+
+If the CLI reports **waiting for approval**, tell the person to review the existing VibeShell window and wait for that invocation. On denial, stop. If the desktop is unavailable, ask the person to open it once. On an unknown command outcome, inspect the same session before doing anything else; never replay it or use `--new` as a recovery step.
 
 Create a separate session only when concurrency is intentional:
 

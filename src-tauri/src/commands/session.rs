@@ -327,23 +327,7 @@ fn start_remote_session_forwarder(
             })
             .map_err(|e| e.to_string())?;
 
-            let mut first_line = String::new();
-            reader
-                .read_line(&mut first_line)
-                .map_err(|e| format!("Failed to read remote attach response: {}", e))?;
-
-            match serde_json::from_str::<IpcMessage>(first_line.trim())
-                .map_err(|e| format!("Failed to parse remote attach response: {}", e))?
-            {
-                IpcMessage::Ok => {}
-                IpcMessage::Error { message } => return Err(message),
-                other => {
-                    return Err(format!(
-                        "Unexpected IPC response while attaching remote session: {:?}",
-                        other
-                    ));
-                }
-            }
+            IpcClient::read_attach_ack(&mut reader).map_err(|error| error.to_string())?;
 
             let mut line = String::new();
             loop {
@@ -598,7 +582,7 @@ async fn send_keyboard(
         };
     }
     manager
-        .send_keyboard_input(&session_id, &data, false)
+        .send_keyboard_input(&session_id, &data)
         .await
         .map_err(|error| error.to_string())
 }

@@ -82,9 +82,15 @@ export const useAgentApprovalStore = create<AgentApprovalState>((set, get) => {
         resolvingIds: state.resolvingIds.filter((item) => item !== id),
       }));
     } else {
+      // A CLI can time out or disconnect while the dialog is open. Reconcile
+      // this id only; a stale dialog must not hold up later requests.
+      const status = await safeInvoke<AgentApprovalStatus>('get_agent_guard_status');
+      const gone = status.success && Array.isArray(status.data?.pending)
+        && !status.data.pending.some((item) => item.id === id);
       set((state) => ({
+        queue: gone ? state.queue.filter((item) => item.id !== id) : state.queue,
         resolvingIds: state.resolvingIds.filter((item) => item !== id),
-        error: result.error.message,
+        error: gone || !state.queue.some((item) => item.id === id) ? null : result.error.message,
       }));
     }
   };
@@ -102,7 +108,7 @@ export const useAgentApprovalStore = create<AgentApprovalState>((set, get) => {
 
     // Track resolutions observed while the backend snapshot is in flight so a
     // stale snapshot cannot resurrect a request that just finished.
-    const resolvedDuringInitialization = new Set<string>();
+    let resolvedDuringInitialization: Set<string> | undefined = new Set();
 
     try {
       const { listen } = await import('@tauri-apps/api/event');
@@ -117,7 +123,7 @@ export const useAgentApprovalStore = create<AgentApprovalState>((set, get) => {
         listen<{ id: string }>('agent-approval-resolved', (event) => {
           const id = event.payload?.id;
           if (!id) return;
-          resolvedDuringInitialization.add(id);
+          resolvedDuringInitialization?.add(id);
           set((state) => ({
             queue: state.queue.filter((item) => item.id !== id),
             resolvingIds: state.resolvingIds.filter((item) => item !== id),
@@ -147,6 +153,7 @@ export const useAgentApprovalStore = create<AgentApprovalState>((set, get) => {
         ),
       }));
     }
+    resolvedDuringInitialization = undefined;
   },
 
   approveOnce: async (id: string) => {

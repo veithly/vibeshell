@@ -5,7 +5,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use anyhow::{bail, Context, Result};
-use vibeshell_core::ipc::{IpcClient, IpcEndpointStatus, IpcMessage};
+use vibeshell_core::ipc::{IpcClient, IpcEndpointStatus};
 
 const STARTUP_TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -19,7 +19,8 @@ pub fn run_foreground() -> Result<()> {
         session_manager.set_session_logger(Arc::new(vibeshell_core::logging::SessionLogger::new(
             database.clone(),
         )));
-        Ok(vibeshell_core::IpcServer::new(database, session_manager))
+        Ok(vibeshell_core::IpcServer::new(database, session_manager)
+            .with_gateway_approvals(vibeshell_core::mcp::gateway_manifest_path()?))
     })
 }
 
@@ -84,19 +85,11 @@ fn should_start_daemon(status: IpcEndpointStatus) -> Result<bool> {
     }
 }
 
-fn is_ipc_reachable() -> bool {
-    IpcClient::send(&IpcMessage::ListSessions).is_ok()
-}
-
 fn wait_for_reachable(log_len_before_spawn: Option<u64>) -> Result<()> {
     let deadline = Instant::now() + STARTUP_TIMEOUT;
     let mut saw_occupied = false;
 
     while Instant::now() < deadline {
-        if is_ipc_reachable() {
-            return Ok(());
-        }
-
         match IpcClient::endpoint_status() {
             IpcEndpointStatus::Reachable => return Ok(()),
             IpcEndpointStatus::Occupied => {
@@ -137,35 +130,26 @@ pub fn print_status() {
 }
 
 pub fn ensure_running() -> Result<()> {
-    if is_ipc_reachable() {
-        return Ok(());
-    }
-
     match IpcClient::endpoint_status() {
-        IpcEndpointStatus::Reachable => return wait_for_reachable(None),
-        IpcEndpointStatus::Occupied => {
-            if wait_for_reachable(None).is_ok() {
-                return Ok(());
-            }
-
-            let log_len_before_spawn = daemon_log_len();
-            start_background_force()?;
-            return wait_for_reachable(Some(log_len_before_spawn));
-        }
+        IpcEndpointStatus::Reachable => return Ok(()),
+        IpcEndpointStatus::Occupied => return wait_for_reachable(None),
         IpcEndpointStatus::NotRunning => {}
     }
-
-    let log_len_before_spawn = daemon_log_len();
-    start_background()?;
-    wait_for_reachable(Some(log_len_before_spawn))
-}
-
-pub fn start_background() -> Result<()> {
-    if !should_start_daemon(IpcClient::endpoint_status())? {
-        return Ok(());
+    // Election lasts through bind, not just spawn: another CLI can arrive
+    // while the first daemon is still opening its database.
+    let lock = IpcClient::startup_lock()?;
+    match lock.try_lock() {
+        Ok(()) => {
+            if !should_start_daemon(IpcClient::endpoint_status())? {
+                return wait_for_reachable(None);
+            }
+            let before = daemon_log_len();
+            start_background_force()?;
+            wait_for_reachable(Some(before))
+        }
+        Err(std::fs::TryLockError::WouldBlock) => wait_for_reachable(None),
+        Err(std::fs::TryLockError::Error(err)) => Err(err.into()),
     }
-
-    start_background_force()
 }
 
 fn start_background_force() -> Result<()> {

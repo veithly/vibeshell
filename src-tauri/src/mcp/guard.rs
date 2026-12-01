@@ -135,6 +135,17 @@ impl SharedAgentInputTracker {
         session_lock.lock_owned().await
     }
 
+    /// An IPC submission waiting behind a human decision must not execute as
+    /// queued keystrokes after that decision (or after its caller gives up).
+    pub async fn lock_for_input(
+        &self,
+        session_id: &str,
+    ) -> Result<OwnedMutexGuard<()>, &'static str> {
+        tokio::time::timeout(std::time::Duration::from_secs(1), self.lock_session(session_id))
+            .await
+            .map_err(|_| "Session input is busy or awaiting approval. No input was sent; wait for the pending request in the same session.")
+    }
+
     pub async fn checkpoint_and_observe(
         &self,
         session_id: &str,

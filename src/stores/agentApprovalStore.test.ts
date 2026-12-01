@@ -124,6 +124,16 @@ describe('agentApprovalStore', () => {
     expect(useAgentApprovalStore.getState().resolvingIds).toEqual([]);
   });
 
+  it('advances past a withdrawn CLI request even if its resolved event was missed', async () => {
+    const next = { ...request, id: 'next' };
+    useAgentApprovalStore.setState({ queue: [request, next] });
+    mocks.safeInvoke.mockResolvedValueOnce({ success: false, error: { message: 'no longer pending' } });
+    mocks.safeInvoke.mockResolvedValueOnce({ success: true, data: { pending: [next] } });
+    await useAgentApprovalStore.getState().approveOnce(request.id);
+    expect(useAgentApprovalStore.getState().queue).toEqual([next]);
+    expect(useAgentApprovalStore.getState().error).toBeNull();
+  });
+
   it('requests the fixed five-hour auto-confirm window', async () => {
     useAgentApprovalStore.setState({ queue: [request] });
 
