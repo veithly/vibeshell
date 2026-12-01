@@ -53,7 +53,7 @@ export const categoryInfo: Record<CommandCategory, { label: string }> = {
  * Key of a theme color used to render each category's accent, so category
  * badges follow the active theme instead of hardcoded hex values.
  */
-export const categoryThemeColor: Record<CommandCategory, keyof ThemeDefinition['colors']> = {
+export const categoryThemeColor = {
   navigation: 'accent',
   file: 'green',
   text: 'yellow',
@@ -63,7 +63,7 @@ export const categoryThemeColor: Record<CommandCategory, keyof ThemeDefinition['
   container: 'magenta',
   package: 'cyan',
   misc: 'fgDark',
-};
+} as const satisfies Record<CommandCategory, keyof ThemeDefinition['colors']>;
 
 /**
  * Common shell commands with descriptions and categories.

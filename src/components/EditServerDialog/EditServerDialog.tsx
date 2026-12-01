@@ -158,10 +158,10 @@ export function EditServerDialog({ isOpen, server, onClose }: EditServerDialogPr
       />
 
       {/* Dialog */}
-      <div className="responsive-dialog-panel glass-dialog glass-form relative min-w-0 bg-tokyo-bg-dark border border-tokyo-bg-hl rounded-lg shadow-xl w-full max-w-md mx-3 sm:mx-4">
+      <div role="dialog" aria-modal="true" aria-labelledby="edit-server-title" className="responsive-dialog-panel glass-dialog glass-form relative mx-3 w-full min-w-0 max-w-md sm:mx-4">
         {/* Header */}
         <div className="responsive-dialog-header flex items-center justify-between gap-3 px-4 py-3 border-b border-tokyo-bg-hl">
-          <h2 className="text-lg font-semibold text-tokyo-fg">Edit Server</h2>
+          <h2 id="edit-server-title" className="text-lg font-semibold text-tokyo-fg">Edit Server</h2>
           <button
             className="p-1 rounded-md text-tokyo-comment hover:text-tokyo-fg hover:bg-tokyo-bg-hl transition-colors"
             onClick={onClose}

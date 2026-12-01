@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useState } from 'react';
+import { useConfirm } from '../ConfirmDialog/ConfirmationProvider';
 import { useTranslation } from 'react-i18next';
 import { Plus, Trash2 } from 'lucide-react';
 import { cn } from '../../lib/utils';
@@ -31,6 +32,7 @@ function parseCrontab(output: string): CronEntry[] {
 
 export function CronDashboard({ plugin, sessionId }: { plugin: PluginRecord; sessionId: string }) {
   const { t } = useTranslation();
+  const confirm = useConfirm(sessionId);
   const { run, runningAction, error, clearError } = usePluginAction(plugin.manifest.id, sessionId);
   const [tab, setTab] = useState<CronTab>('crontab');
   const [entries, setEntries] = useState<CronEntry[] | null>(null);
@@ -71,7 +73,7 @@ export function CronDashboard({ plugin, sessionId }: { plugin: PluginRecord; ses
     const command = newCommand.trim();
     if (!schedule || !command) return;
     const line = `${schedule} ${command}`;
-    if (!window.confirm(t('plugins.actionConfirm', { name: `+ ${line}` }))) return;
+    if (!await confirm(t('plugins.actionConfirm', { name: `+ ${line}` }), { confirmLabel: t('common.add') })) return;
     const result = await run('cron-add', { line }, true);
     if (result !== null) {
       setNewSchedule('');
@@ -81,7 +83,7 @@ export function CronDashboard({ plugin, sessionId }: { plugin: PluginRecord; ses
   };
 
   const removeEntry = async (line: string) => {
-    if (!window.confirm(t('plugins.actionConfirm', { name: `- ${line}` }))) return;
+    if (!await confirm(t('plugins.actionConfirm', { name: `- ${line}` }), { confirmLabel: t('plugins.cron.remove'), variant: 'danger' })) return;
     const result = await run('cron-remove', { line }, true);
     if (result !== null) load('crontab');
   };

@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useConfirm } from '../ConfirmDialog/ConfirmationProvider';
 import { useTranslation } from 'react-i18next';
 import {
   FileText,
@@ -43,6 +44,7 @@ const REFRESH_OPTIONS = [
 
 export function DockerDashboard({ plugin, sessionId }: { plugin: PluginRecord; sessionId: string }) {
   const { t } = useTranslation();
+  const confirm = useConfirm(sessionId);
   const { run, runningAction, error, clearError } = usePluginAction(plugin.manifest.id, sessionId);
   const [tab, setTab] = useState<DockerTab>('containers');
   const [containers, setContainers] = useState<DockerContainer[]>([]);
@@ -159,7 +161,7 @@ export function DockerDashboard({ plugin, sessionId }: { plugin: PluginRecord; s
 
   const lifecycle = async (actionId: 'start-container' | 'stop-container' | 'restart-container', name: string) => {
     const action = findAction(plugin, actionId);
-    if (action && !window.confirm(t('plugins.actionConfirm', { name: `${action.name}: ${name}` }))) {
+    if (!action || !await confirm(t('plugins.actionConfirm', { name: `${action.name}: ${name}` }), { confirmLabel: action.name })) {
       return;
     }
     await run(actionId, { container: name }, true);

@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
+import { useConfirm } from '../ConfirmDialog/ConfirmationProvider';
 import { useTranslation } from 'react-i18next';
 import {
   AlertTriangle,
@@ -96,6 +97,7 @@ export function PluginPanel({
   const result = panel?.result ?? null;
 
   const executionContext = `${stateKey}:${activeAction?.id ?? ''}`;
+  const confirm = useConfirm(executionContext);
   const executionContextRef = useRef(executionContext);
   executionContextRef.current = executionContext;
 
@@ -174,12 +176,7 @@ export function PluginPanel({
 
   const handleRun = async () => {
     if (!activeAction) return;
-    if (
-      activeAction.requiresConfirmation
-      && !window.confirm(t('plugins.actionConfirm', { name: activeAction.name }))
-    ) {
-      return;
-    }
+    if (activeAction.requiresConfirmation && !await confirm(t('plugins.actionConfirm', { name: activeAction.name }), { confirmLabel: t('plugins.run') })) return;
     if (activeAction.elevate) {
       setPendingSudoAction({
         pluginId: plugin.manifest.id,
@@ -191,14 +188,9 @@ export function PluginPanel({
     await runAction(plugin.manifest.id, activeAction.id, null, false);
   };
 
-  const handleTrySudo = () => {
+  const handleTrySudo = async () => {
     if (!activeAction?.allowSudo) return;
-    if (
-      activeAction.requiresConfirmation
-      && !window.confirm(t('plugins.actionConfirm', { name: activeAction.name }))
-    ) {
-      return;
-    }
+    if (activeAction.requiresConfirmation && !await confirm(t('plugins.actionConfirm', { name: activeAction.name }), { confirmLabel: t('plugins.trySudo') })) return;
     setPendingSudoAction({
       pluginId: plugin.manifest.id,
       actionId: activeAction.id,
@@ -452,7 +444,7 @@ export function PluginPanel({
             role="dialog"
             aria-modal="true"
             aria-label={t('plugins.elevate')}
-            className="glass-dialog glass-form w-full max-w-sm p-5"
+            className="responsive-dialog-panel glass-dialog glass-form w-full max-w-sm p-5"
           >
             <div className="flex items-center gap-2 text-tokyo-orange">
               <ShieldCheck className="h-5 w-5" aria-hidden="true" />

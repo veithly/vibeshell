@@ -5,7 +5,9 @@
 :root {
   --vibe-window-mask: 12%;
   --vibe-glass-tint: color-mix(in srgb, var(--tokyo-bg) var(--vibe-window-mask), transparent);
-  --vibe-menu-tint: color-mix(in srgb, var(--tokyo-bg) 84%, transparent);
+  --vibe-float-tint: var(--tokyo-bg);
+  --vibe-float-filter: none;
+  --vibe-menu-tint: var(--vibe-float-tint);
   --vibe-well-tint: color-mix(in srgb, var(--tokyo-fg) 6%, transparent);
   --vibe-edge: color-mix(in srgb, var(--tokyo-fg) 13%, transparent);
   --vibe-section-tint: color-mix(in srgb, var(--tokyo-bg) 25%, transparent);
@@ -14,7 +16,7 @@
   --vibe-hover-tint: color-mix(in srgb, var(--tokyo-fg) 10%, transparent);
   --vibe-selected-tint: color-mix(in srgb, var(--tokyo-blue) 18%, transparent);
   --vibe-selected-edge: color-mix(in srgb, var(--tokyo-blue) 32%, transparent);
-  --vibe-dialog-tint: color-mix(in srgb, var(--tokyo-bg) 80%, transparent);
+  --vibe-dialog-tint: var(--vibe-float-tint);
   --vibe-scrim: color-mix(in srgb, var(--tokyo-bg-dark) 36%, transparent);
   --vibe-chrome-tint: color-mix(in srgb, var(--vibe-glass-tint) 86%, var(--tokyo-bg-dark));
   --vibe-content-tint: color-mix(in srgb, var(--tokyo-bg) 18%, transparent);
@@ -25,6 +27,15 @@
   --vibe-control-radius: 8px;
   --vibe-float-radius: 16px;
   --vibe-window-radius: 0px;
+}
+
+/* One backing for modals, menus, hints and toasts, including body portals.
+   Keep a readable base over terminal output; 100% window tint is solid. */
+@supports (background: color-mix(in srgb, currentColor, transparent)) and ((backdrop-filter: blur(1px)) or (-webkit-backdrop-filter: blur(1px))) {
+  :root {
+    --vibe-float-tint: color-mix(in srgb, var(--tokyo-bg) 70%, var(--vibe-glass-tint));
+    --vibe-float-filter: blur(24px) saturate(120%);
+  }
 }
 
 /* The entire WebView, including body-portaled menus and dialogs, shares the
@@ -39,8 +50,6 @@
 .app-shell { border-radius: var(--vibe-window-radius); }
 
 :root[data-appearance='dark'] {
-  --vibe-menu-tint: color-mix(in srgb, var(--tokyo-bg-dark) 88%, transparent);
-  --vibe-dialog-tint: color-mix(in srgb, var(--tokyo-bg) 84%, transparent);
   --vibe-glint: color-mix(in srgb, var(--tokyo-fg) 9%, transparent);
   --vibe-field-tint: color-mix(in srgb, var(--tokyo-bg-dark) 46%, transparent);
   --vibe-control-tint: color-mix(in srgb, var(--tokyo-fg) 8%, transparent);
@@ -183,14 +192,15 @@
 .responsive-dialog-panel,
 [role='dialog'][aria-modal='true']:not(.responsive-dialog-layer),
 [role='alertdialog'] {
-  background: var(--vibe-menu-tint);
-  -webkit-backdrop-filter: blur(24px);
-  backdrop-filter: blur(24px);
   border: 1px solid var(--vibe-edge);
   border-radius: var(--vibe-float-radius);
   box-shadow: var(--vibe-float-shadow);
+  -webkit-backdrop-filter: var(--vibe-float-filter);
+  backdrop-filter: var(--vibe-float-filter);
 }
 
+.glass-menu,
+.notification-toast { background: var(--vibe-menu-tint); }
 .glass-menu [role='menuitem'] { border-radius: 6px; }
 .glass-menu [role='menuitem']:hover:not(:disabled) { background: var(--vibe-well-tint); }
 
@@ -202,7 +212,41 @@
 .glass-dialog,
 .responsive-dialog-panel,
 [role='dialog'][aria-modal='true']:not(.responsive-dialog-layer),
-[role='alertdialog'] { background: var(--vibe-dialog-tint); }
+[role='alertdialog'] {
+  background: var(--vibe-dialog-tint);
+  color: var(--tokyo-fg);
+}
+.glass-confirm {
+  position: fixed;
+  inset: 0;
+  margin: auto;
+  width: min(26rem, calc(100% - 2rem));
+  height: fit-content;
+  max-height: calc(var(--app-viewport-height) - var(--safe-area-top) - var(--safe-area-bottom) - 2rem);
+  padding: 0;
+  overflow: auto;
+  overscroll-behavior: contain;
+  z-index: 131;
+}
+.glass-confirm-backdrop { position: fixed; inset: 0; z-index: 130; }
+.glass-confirm::backdrop { background: var(--vibe-scrim, rgb(0 0 0 / 32%)); }
+.glass-dialog-action {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 0.375rem;
+  border-radius: var(--vibe-control-radius);
+  padding: 0.5rem 0.75rem;
+  font-size: 0.875rem;
+  line-height: 1.25rem;
+  font-weight: 500;
+  transition: background-color 140ms ease;
+}
+/* Muted labels still need contrast when the glass is over a bright or dark pane. */
+:where(.glass-dialog, .glass-menu, .notification-toast) .text-tokyo-comment {
+  color: var(--tokyo-fg);
+  color: color-mix(in srgb, var(--tokyo-fg) 60%, var(--tokyo-comment));
+}
 .glass-scrim { background: var(--vibe-scrim); }
 .glass-form :where(thead) { background: var(--vibe-menu-tint); }
 .glass-form :where(button, a, summary):focus-visible,
@@ -639,6 +683,10 @@
 .glass-menu :where([role='menuitem']):hover { background: var(--vibe-hover-tint); }
 .glass-menu .kbd-chip, .kbd-chip { background: var(--vibe-control-tint); border-color: var(--vibe-edge); }
 .tooltip-button::after { background: var(--vibe-menu-tint); color: var(--tokyo-fg); border-color: var(--vibe-edge); box-shadow: var(--vibe-float-shadow); }
+.tooltip-button::after, .glass-floating-toolbar {
+  -webkit-backdrop-filter: var(--vibe-float-filter);
+  backdrop-filter: var(--vibe-float-filter);
+}
 .mobile-terminal-keys { background: var(--vibe-chrome-tint); border-color: var(--vibe-edge); }
 .mobile-terminal-key { background: var(--vibe-control-tint); border-color: var(--vibe-edge); box-shadow: inset 0 1px 0 var(--vibe-glint); }
 .mobile-terminal-key:active { background: var(--vibe-selected-tint); }
@@ -658,15 +706,15 @@
 .app-shell .notification-toast { box-shadow: var(--vibe-float-shadow); }
 .glass-floating-toolbar { background: var(--vibe-menu-tint); border: 1px solid var(--vibe-edge); border-radius: var(--vibe-control-radius); }
 @media (max-width: 900px) {
-  .app-shell .workspace-changes-panel { background: var(--vibe-dialog-tint); -webkit-backdrop-filter: blur(24px); backdrop-filter: blur(24px); }
+  .app-shell .workspace-changes-panel { background: var(--vibe-dialog-tint); -webkit-backdrop-filter: var(--vibe-float-filter); backdrop-filter: var(--vibe-float-filter); }
 }
 @media (max-width: 767px) {
-  .app-shell .sftp-panel-shell, .app-shell .agent-activity-panel { background: var(--vibe-dialog-tint); -webkit-backdrop-filter: blur(24px); backdrop-filter: blur(24px); }
+  .app-shell .sftp-panel-shell, .app-shell .agent-activity-panel { background: var(--vibe-dialog-tint); -webkit-backdrop-filter: var(--vibe-float-filter); backdrop-filter: var(--vibe-float-filter); }
 }
 @media (prefers-reduced-transparency: reduce) {
   :root, :root[data-appearance='dark'] {
-    --vibe-menu-tint: var(--tokyo-bg);
-    --vibe-dialog-tint: var(--tokyo-bg);
+    --vibe-float-tint: var(--tokyo-bg);
+    --vibe-float-filter: none;
     --vibe-glass-tint: var(--tokyo-bg);
     --vibe-chrome-tint: var(--tokyo-bg-dark);
     --vibe-field-tint: var(--tokyo-bg-dark);
@@ -679,34 +727,25 @@
     backdrop-filter: none;
   }
 }
+@media (forced-colors: active) {
+  :root { --vibe-float-tint: Canvas; --vibe-float-filter: none; }
+  :is(.glass-dialog, .glass-menu, .notification-toast, .glass-floating-toolbar), .tooltip-button::after { border-color: CanvasText; box-shadow: none; }
+}
 @media (prefers-reduced-motion: reduce) {
   .plugin-catalog-row { transition: none; }
 }
 
-/* Floating menus share one material and one row system. A higher neutral
-   backing than the workspace keeps labels readable over terminal output. */
+/* Menus use the floating material; only their row density differs. */
 :root {
-  --vibe-menu-surface: color-mix(in srgb, var(--tokyo-bg) 88%, transparent);
   --vibe-menu-hover: color-mix(in srgb, var(--tokyo-blue) 9%, transparent);
   --vibe-menu-selected: color-mix(in srgb, var(--tokyo-blue) 14%, transparent);
-  --vibe-menu-shadow: 0 12px 34px rgb(0 0 0 / 16%), 0 2px 7px rgb(0 0 0 / 8%),
-    inset 0 1px 0 var(--vibe-glint);
 }
-:root[data-appearance='dark'] {
-  --vibe-menu-surface: color-mix(in srgb, var(--tokyo-bg) 91%, transparent);
-  --vibe-menu-shadow: 0 14px 38px rgb(0 0 0 / 44%), 0 2px 8px rgb(0 0 0 / 20%),
-    inset 0 1px 0 var(--vibe-glint);
+/* Existing custom themes may override just the popover, not every dialog. */
+.glass-menu:is(.glass-menu-popover, .completion-menu) {
+  background: var(--vibe-menu-surface, var(--vibe-menu-tint));
+  box-shadow: var(--vibe-menu-shadow, var(--vibe-float-shadow));
 }
-.glass-menu.glass-menu-popover,
-.app-shell .glass-menu.glass-menu-popover,
-.completion-menu {
-  background: var(--vibe-menu-surface);
-  border: 1px solid var(--vibe-edge);
-  border-radius: 13px;
-  box-shadow: var(--vibe-menu-shadow);
-  -webkit-backdrop-filter: blur(28px) saturate(120%);
-  backdrop-filter: blur(28px) saturate(120%);
-}
+.completion-menu { z-index: 100; }
 .glass-menu-popover {
   padding: 5px;
   max-width: calc(100vw - 16px);
@@ -825,13 +864,6 @@
   .glass-menu-popover .glass-menu-item { min-height: 44px; }
 }
 .glass-menu-popover .mobile-glass-menu-item { min-height: 44px; }
-@media (prefers-reduced-transparency: reduce) {
-  :root, :root[data-appearance='dark'] { --vibe-menu-surface: var(--tokyo-bg); }
-  .glass-menu.glass-menu-popover, .app-shell .glass-menu.glass-menu-popover, .completion-menu {
-    -webkit-backdrop-filter: none;
-    backdrop-filter: none;
-  }
-}
 @media (prefers-reduced-motion: reduce) {
   .glass-menu-popover, .glass-menu-popover .glass-menu-item { animation: none; transition: none; }
 }

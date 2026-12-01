@@ -1,8 +1,10 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useId, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { AlertTriangle, Clock, ShieldX, ShieldCheck } from 'lucide-react';
 import { cn } from '../../lib/utils';
 import { useAgentApprovalStore } from '../../stores/agentApprovalStore';
+
+const decisionButton = 'glass-dialog-action disabled:opacity-60';
 
 /**
  * Modal that gates dangerous agent commands. Shows the head of the approval
@@ -24,6 +26,8 @@ export function AgentApprovalDialog() {
   const approveWithAutoConfirm = useAgentApprovalStore((s) => s.approveWithAutoConfirm);
   const cancelAutoApprove = useAgentApprovalStore((s) => s.cancelAutoApprove);
 
+  const titleId = useId();
+  const descriptionId = useId();
   const denyButtonRef = useRef<HTMLButtonElement>(null);
   const expiredWindowHandledRef = useRef<number | null>(null);
   const [now, setNow] = useState(Date.now());
@@ -74,11 +78,11 @@ export function AgentApprovalDialog() {
       {autoApproveActive && autoApproveUntil && (
         <div
           role="status"
-          className="glass-menu fixed right-4 top-12 z-[55] flex max-w-sm items-center gap-3 border border-tokyo-yellow/50 px-3 py-2"
+          className="glass-dialog glass-form fixed left-4 right-4 top-12 z-[55] ml-auto flex max-w-sm items-center gap-3 px-4 py-3"
         >
           <Clock className="h-4 w-4 flex-shrink-0 text-tokyo-yellow" aria-hidden="true" />
           <div className="min-w-0 flex-1">
-            <p className="text-sm font-medium text-tokyo-yellow">{t('agentApproval.autoActive')}</p>
+            <p className="text-sm font-medium text-tokyo-fg">{t('agentApproval.autoActive')}</p>
             <p className="text-xs text-tokyo-comment">
               {t('agentApproval.autoActiveUntil', {
                 time: new Date(autoApproveUntil).toLocaleTimeString(),
@@ -88,7 +92,7 @@ export function AgentApprovalDialog() {
           <button
             type="button"
             onClick={() => void cancelAutoApprove()}
-            className="rounded-md px-2 py-1 text-xs text-tokyo-fg transition-colors hover:bg-tokyo-bg-hl"
+            className="workspace-action shrink-0 text-tokyo-fg"
           >
             {t('agentApproval.cancelAuto')}
           </button>
@@ -97,7 +101,7 @@ export function AgentApprovalDialog() {
 
       {request && (
         <div
-          className="fixed inset-0 z-[60] flex items-center justify-center"
+          className="responsive-dialog-layer fixed inset-0 z-[60] flex items-center justify-center"
           onKeyDown={handleKeyDown}
         >
           <div className="glass-scrim absolute inset-0" />
@@ -105,101 +109,80 @@ export function AgentApprovalDialog() {
           <div
             role="alertdialog"
             aria-modal="true"
-            aria-describedby="agent-approval-description"
-            className="glass-dialog glass-form relative mx-4 w-full max-w-lg rounded-lg border border-tokyo-red/50"
+            aria-labelledby={titleId}
+            aria-describedby={descriptionId}
+            className="responsive-dialog-panel glass-dialog glass-form relative mx-4 flex w-full min-w-0 max-w-lg flex-col overflow-hidden"
           >
-        <div className="flex items-center gap-2 border-b border-tokyo-bg-hl px-4 py-3">
-          <AlertTriangle className="h-5 w-5 text-tokyo-red" aria-hidden="true" />
-          <h2 className="text-lg font-semibold text-tokyo-fg">{t('agentApproval.title')}</h2>
-        </div>
-
-        <div className="space-y-3 p-4">
-          <p id="agent-approval-description" className="text-sm text-tokyo-comment">
-            {t('agentApproval.description')}
-          </p>
-
-          {queueLength > 1 && (
-            <p className="text-xs text-tokyo-yellow">
-              {t('agentApproval.pendingCount', { count: queueLength })}
-            </p>
-          )}
-
-          {error && (
-            <p role="alert" className="rounded-md border border-tokyo-red/40 bg-tokyo-red/10 px-3 py-2 text-sm text-tokyo-red">
-              {error}
-            </p>
-          )}
-
-          <div className="flex flex-wrap items-center gap-x-4 gap-y-1 text-xs text-tokyo-comment">
-            <span>
-              <span className="text-tokyo-comment">{t('agentApproval.toolLabel')}: </span>
-              <span className="font-mono text-tokyo-fg">{request.tool}</span>
-            </span>
-            {request.sessionId && (
-              <span>
-                <span className="text-tokyo-comment">{t('agentApproval.sessionLabel')}: </span>
-                <span className="font-mono text-tokyo-fg">{request.sessionId}</span>
+            <header className="flex shrink-0 items-start gap-3 border-b border-tokyo-bg-hl px-5 py-4">
+              <span className="rounded-lg border border-tokyo-red/30 bg-tokyo-red/10 p-2 text-tokyo-red">
+                <AlertTriangle className="h-5 w-5" aria-hidden="true" />
               </span>
-            )}
-          </div>
+              <div>
+                <h2 id={titleId} className="text-lg font-semibold leading-6 text-tokyo-fg">{t('agentApproval.title')}</h2>
+                <p id={descriptionId} className="mt-1 text-sm text-tokyo-comment">{t('agentApproval.description')}</p>
+              </div>
+            </header>
 
-          <div>
-            <p className="mb-1 text-xs font-medium text-tokyo-comment">
-              {t('agentApproval.commandLabel')}
-            </p>
-            <pre className="max-h-40 overflow-auto whitespace-pre-wrap break-all rounded-md border border-tokyo-bg-hl bg-tokyo-bg px-3 py-2 font-mono text-sm text-tokyo-fg">
-              {request.command}
-            </pre>
-          </div>
-
-          {request.reasons.length > 0 && (
-            <div>
-              <p className="mb-1 text-xs font-medium text-tokyo-comment">
-                {t('agentApproval.reasonsLabel')}
-              </p>
-              <ul className="list-inside list-disc space-y-0.5 text-sm text-tokyo-red">
-                {request.reasons.map((reason, index) => (
-                  <li key={index}>{reason}</li>
-                ))}
-              </ul>
+            <div className="min-h-0 space-y-4 overflow-y-auto px-5 py-4 [overflow-wrap:anywhere]">
+              <dl className="flex flex-wrap gap-x-5 gap-y-1 text-xs">
+                <div className="flex min-w-0 items-baseline gap-1.5">
+                  <dt className="shrink-0 text-tokyo-comment">{t('agentApproval.toolLabel')}</dt>
+                  <dd className="font-mono text-tokyo-fg">{request.tool}</dd>
+                </div>
+                {request.sessionId && (
+                  <div className="flex min-w-0 items-baseline gap-1.5">
+                    <dt className="shrink-0 text-tokyo-comment">{t('agentApproval.sessionLabel')}</dt>
+                    <dd className="font-mono text-tokyo-fg">{request.sessionId}</dd>
+                  </div>
+                )}
+              </dl>
+              <div>
+                <p className="text-xs font-medium text-tokyo-comment">{t('agentApproval.commandLabel')}</p>
+                <pre className="glass-code-output mt-1.5 max-h-40 overflow-auto whitespace-pre-wrap px-3 py-2.5 font-mono text-sm leading-6 text-tokyo-fg"><code>{request.command}</code></pre>
+              </div>
+              {request.reasons.length > 0 && (
+                <div>
+                  <p className="text-xs font-medium text-tokyo-comment">{t('agentApproval.reasonsLabel')}</p>
+                  <ul className="mt-1 list-disc space-y-1 pl-4 text-sm text-tokyo-fg marker:text-tokyo-red">
+                    {request.reasons.map((reason, index) => <li key={index}>{reason}</li>)}
+                  </ul>
+                </div>
+              )}
+              {queueLength > 1 && <p className="text-xs text-tokyo-comment">{t('agentApproval.pendingCount', { count: queueLength })}</p>}
+              {error && <p role="alert" className="rounded-md border border-tokyo-red/40 bg-tokyo-red/10 px-3 py-2 text-sm text-tokyo-fg">{error}</p>}
             </div>
-          )}
-        </div>
 
-        <div className="flex flex-wrap justify-end gap-2 border-t border-tokyo-bg-hl px-4 py-3">
-          <button
-            ref={denyButtonRef}
-            type="button"
-            disabled={isResolving}
-            onClick={() => void deny(request.id)}
-            className="inline-flex items-center gap-1.5 rounded-md bg-tokyo-bg-hl px-3 py-2 text-sm text-tokyo-fg transition-colors hover:bg-tokyo-bg"
-          >
-            <ShieldX className="h-4 w-4" />
-            {t('agentApproval.deny')}
-          </button>
-          <button
-            type="button"
-            disabled={isResolving}
-            onClick={() => void approveOnce(request.id)}
-            className="inline-flex items-center gap-1.5 rounded-md bg-tokyo-blue px-3 py-2 text-sm text-tokyo-on-accent transition-colors hover:bg-tokyo-blue/80"
-          >
-            <ShieldCheck className="h-4 w-4" />
-            {t('agentApproval.approveOnce')}
-          </button>
-          <button
-            type="button"
-            disabled={isResolving}
-            onClick={() => void approveWithAutoConfirm(request.id)}
-            className={cn(
-              'inline-flex items-center gap-1.5 rounded-md border border-tokyo-yellow/60 px-3 py-2 text-sm text-tokyo-yellow',
-              'transition-colors hover:bg-tokyo-yellow/10'
-            )}
-          >
-            <Clock className="h-4 w-4" />
-            {t('agentApproval.approveAuto')}
-          </button>
+            <footer className="grid shrink-0 grid-cols-2 gap-2 border-t border-tokyo-bg-hl px-5 py-3 sm:flex sm:flex-wrap sm:justify-end">
+              <button
+                ref={denyButtonRef}
+                type="button"
+                disabled={isResolving}
+                onClick={() => void deny(request.id)}
+                className={cn(decisionButton, 'bg-tokyo-bg-hl text-tokyo-fg hover:bg-tokyo-bg sm:mr-auto')}
+              >
+                <ShieldX className="h-4 w-4" aria-hidden="true" />
+                {t('agentApproval.deny')}
+              </button>
+              <button
+                type="button"
+                disabled={isResolving}
+                onClick={() => void approveOnce(request.id)}
+                className={cn(decisionButton, 'bg-tokyo-blue text-tokyo-on-accent hover:bg-tokyo-blue/90')}
+              >
+                <ShieldCheck className="h-4 w-4" aria-hidden="true" />
+                {t('agentApproval.approveOnce')}
+              </button>
+              <button
+                type="button"
+                disabled={isResolving}
+                onClick={() => void approveWithAutoConfirm(request.id)}
+                className={cn(decisionButton, 'col-span-2 border border-tokyo-yellow/40 text-tokyo-fg hover:bg-tokyo-yellow/10')}
+              >
+                <Clock className="h-4 w-4 text-tokyo-yellow" aria-hidden="true" />
+                {t('agentApproval.approveAuto')}
+              </button>
+            </footer>
           </div>
-        </div>
         </div>
       )}
     </>

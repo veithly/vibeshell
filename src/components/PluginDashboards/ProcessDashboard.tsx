@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
+import { useConfirm } from '../ConfirmDialog/ConfirmationProvider';
 import { useTranslation } from 'react-i18next';
 import { Info, Trash2 } from 'lucide-react';
 import type { PluginRecord } from '../../plugins/types';
@@ -12,6 +13,7 @@ const PROCESS_COLUMNS = ['PID', 'PPID', 'User', 'CPU %', 'MEM %', 'RSS', 'Time',
 
 export function ProcessDashboard({ plugin, sessionId }: { plugin: PluginRecord; sessionId: string }) {
   const { t } = useTranslation();
+  const confirm = useConfirm(sessionId);
   const { run, runningAction, error, clearError } = usePluginAction(plugin.manifest.id, sessionId);
   const [sort, setSort] = useState<SortTab>('cpu');
   const [rows, setRows] = useState<string[][]>([]);
@@ -43,7 +45,7 @@ export function ProcessDashboard({ plugin, sessionId }: { plugin: PluginRecord; 
   }, [sort]);
 
   const kill = async (pid: string, command: string) => {
-    if (!window.confirm(t('plugins.actionConfirm', { name: `${t('plugins.process.kill')} ${pid} (${command})` }))) {
+    if (!await confirm(t('plugins.actionConfirm', { name: `${t('plugins.process.kill')} ${pid} (${command})` }), { confirmLabel: t('plugins.process.kill'), variant: 'danger' })) {
       return;
     }
     const result = await run('kill', { pid }, true);

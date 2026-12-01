@@ -1,4 +1,4 @@
-import { useState, useEffect, useImperativeHandle, forwardRef, useCallback, useRef, useMemo } from 'react';
+import { useState, useEffect, useId, useImperativeHandle, forwardRef, useCallback, useRef, useMemo } from 'react';
 import type { SessionType } from '../../stores/sessionStore';
 import {
   ChevronUp,
@@ -252,6 +252,7 @@ export const SftpPanel = forwardRef<SftpPanelHandle, SftpPanelProps>(function Sf
   },
   ref
 ) {
+  const dialogId = useId();
   const [isCollapsed, setIsCollapsed] = useState(defaultCollapsed);
   const [isFullscreen, setIsFullscreen] = useState(false);
   const [panelHeight, setPanelHeight] = useState(defaultHeight);
@@ -2277,8 +2278,8 @@ export const SftpPanel = forwardRef<SftpPanelHandle, SftpPanelProps>(function Sf
           {/* Rename Dialog */}
           {renameEntry && (
             <div className="absolute inset-0 flex items-center justify-center glass-scrim z-50">
-              <div className="glass-dialog glass-form p-4 w-80 max-w-[calc(100%-24px)]">
-                <h3 className="text-sm font-medium text-tokyo-fg mb-3">
+              <div role="dialog" aria-labelledby={`${dialogId}-rename`} className="glass-dialog glass-form p-4 w-80 max-w-[calc(100%-24px)]">
+                <h3 id={`${dialogId}-rename`} className="mb-3 text-base font-semibold text-tokyo-fg">
                   Rename {renameEntry.isDirectory ? 'folder' : 'file'}
                 </h3>
                 <input
@@ -2319,8 +2320,8 @@ export const SftpPanel = forwardRef<SftpPanelHandle, SftpPanelProps>(function Sf
           {/* New Folder Dialog */}
           {showNewFolderDialog && (
             <div className="absolute inset-0 flex items-center justify-center glass-scrim z-50">
-              <div className="glass-dialog glass-form p-4 w-80 max-w-[calc(100%-24px)]">
-                <h3 className="text-sm font-medium text-tokyo-fg mb-3">New Folder</h3>
+              <div role="dialog" aria-labelledby={`${dialogId}-folder`} className="glass-dialog glass-form p-4 w-80 max-w-[calc(100%-24px)]">
+                <h3 id={`${dialogId}-folder`} className="mb-3 text-base font-semibold text-tokyo-fg">New Folder</h3>
                 <input
                   type="text"
                   value={newFolderName}
@@ -2372,8 +2373,8 @@ export const SftpPanel = forwardRef<SftpPanelHandle, SftpPanelProps>(function Sf
           {/* Compress Dialog */}
           {showCompressDialog && (
             <div className="absolute inset-0 flex items-center justify-center glass-scrim z-50">
-              <div className="glass-dialog glass-form p-4 w-80 max-w-[calc(100%-24px)]">
-                <h3 className="text-sm font-medium text-tokyo-fg mb-3">
+              <div role="dialog" aria-labelledby={`${dialogId}-compress`} className="glass-dialog glass-form p-4 w-80 max-w-[calc(100%-24px)]">
+                <h3 id={`${dialogId}-compress`} className="mb-3 text-base font-semibold text-tokyo-fg">
                   Compress {selectedEntriesArray.length} item(s)
                 </h3>
                 <div className="space-y-3">

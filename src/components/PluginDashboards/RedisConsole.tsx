@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useState } from 'react';
+import { useConfirm } from '../ConfirmDialog/ConfirmationProvider';
 import { useTranslation } from 'react-i18next';
 import { RefreshCw, Search, Trash2 } from 'lucide-react';
 import { cn } from '../../lib/utils';
@@ -17,6 +18,7 @@ interface KeyDetail {
 
 export function RedisConsole({ plugin, sessionId }: { plugin: PluginRecord; sessionId: string }) {
   const { t } = useTranslation();
+  const confirm = useConfirm(sessionId);
   const { run, runningAction, error, clearError } = usePluginAction(plugin.manifest.id, sessionId);
   const [pingOk, setPingOk] = useState<boolean | null>(null);
   const [version, setVersion] = useState<string | null>(null);
@@ -90,7 +92,7 @@ export function RedisConsole({ plugin, sessionId }: { plugin: PluginRecord; sess
   };
 
   const deleteKey = async (key: string) => {
-    if (!window.confirm(t('plugins.actionConfirm', { name: `DEL ${key}` }))) return;
+    if (!await confirm(t('plugins.actionConfirm', { name: `DEL ${key}` }), { confirmLabel: t('common.delete'), variant: 'danger' })) return;
     await run('delete-key', { key }, true);
     setDetail(null);
     void scan(pattern);

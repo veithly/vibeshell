@@ -1,4 +1,5 @@
 import { useEffect, useMemo, useState } from 'react';
+import { useConfirm } from '../ConfirmDialog/ConfirmationProvider';
 import { useTranslation } from 'react-i18next';
 import {
   AlertTriangle,
@@ -32,6 +33,7 @@ function pluginText(
 
 export function PluginMarketplace() {
   const { t } = useTranslation();
+  const confirm = useConfirm();
   const {
     plugins,
     loading,
@@ -84,7 +86,7 @@ export function PluginMarketplace() {
     if (
       enabled
       && plugin.source === 'external'
-      && !window.confirm(t('plugins.externalEnableConfirm', { name: plugin.manifest.name }))
+      && !await confirm(t('plugins.externalEnableConfirm', { name: plugin.manifest.name }), { title: plugin.manifest.name, confirmLabel: t('common.enable') })
     ) {
       return;
     }
@@ -92,7 +94,7 @@ export function PluginMarketplace() {
   };
 
   const handleUninstall = async (plugin: PluginRecord) => {
-    if (!window.confirm(t('plugins.uninstallConfirm', { name: pluginText(t, plugin, 'name') }))) {
+    if (!await confirm(t('plugins.uninstallConfirm', { name: pluginText(t, plugin, 'name') }), { confirmLabel: t('plugins.uninstall'), variant: 'danger' })) {
       return;
     }
     await uninstallPlugin(plugin.manifest.id);

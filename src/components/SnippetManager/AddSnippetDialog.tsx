@@ -43,16 +43,17 @@ export default function AddSnippetDialog({ snippet, onClose }: AddSnippetDialogP
   return (
     <div className="fixed inset-0 z-[60] flex items-center justify-center glass-scrim" onClick={onClose}>
       <div
-        className="glass-dialog glass-form border border-tokyo-bg-hl rounded-lg w-[480px] max-w-[90vw] shadow-2xl"
+        role="dialog" aria-modal="true" aria-labelledby="snippet-editor-title"
+        className="responsive-dialog-panel glass-dialog glass-form w-[480px] max-w-[90vw]"
         onClick={e => e.stopPropagation()}
       >
         {/* Header */}
         <div className="flex items-center justify-between px-4 py-3 border-b border-tokyo-bg-hl">
-          <h3 className="text-sm font-semibold text-tokyo-fg">
+          <h3 id="snippet-editor-title" className="text-base font-semibold text-tokyo-fg">
             {isEditing ? 'Edit Snippet' : 'Add Snippet'}
           </h3>
           <button
-            onClick={onClose}
+            aria-label="Close snippet editor" onClick={onClose}
             className="p-1 rounded-md hover:bg-tokyo-bg-hl text-tokyo-comment hover:text-tokyo-fg transition-colors cursor-pointer"
           >
             <X className="w-4 h-4" />
