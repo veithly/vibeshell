@@ -1064,6 +1064,9 @@ impl IpcServer {
         progress: bool,
     ) -> Result<(), String> {
         let cancelled = "Approval cancelled: requesting client disconnected; no command was sent.";
+        // Windows probes with PeekNamedPipe; changing wait mode while either
+        // side still has I/O queued can fail with ERROR_PIPE_BUSY.
+        #[cfg(not(windows))]
         stream.set_nonblocking(true).map_err(|_| cancelled)?;
         // The request is a single line. EOF (or any further input) withdraws it.
         // Check again after a decision so a departed requester cannot leave a
@@ -1100,6 +1103,7 @@ impl IpcServer {
                 }
             }
         });
+        #[cfg(not(windows))]
         stream.set_nonblocking(false).map_err(|_| cancelled)?;
         result
     }
@@ -2425,8 +2429,8 @@ fn mime_type(path: &str) -> String {
     .to_string()
 }
 
-// interprocess maps an empty nonblocking pipe (ERROR_NO_DATA) to Ok(0),
-// indistinguishable from EOF without checking whether the pipe is still open.
+// Peek without consuming data or changing the pipe's blocking mode. An idle
+// connected pipe reports zero bytes; a disconnected pipe returns an error.
 #[cfg(windows)]
 fn pipe_bytes_available(stream: &interprocess::local_socket::Stream) -> io::Result<u32> {
     use std::os::windows::io::{AsHandle, AsRawHandle};
@@ -2618,6 +2622,7 @@ impl IpcClient {
         deadline: Option<Instant>,
     ) -> Result<IpcMessage> {
         let mut line = Vec::new();
+        #[cfg(not(windows))]
         if deadline.is_some() {
             reader.get_ref().set_nonblocking(true)?;
         }
@@ -2625,15 +2630,37 @@ impl IpcClient {
             if deadline.is_some_and(|until| Instant::now() >= until) {
                 anyhow::bail!("VibeShell service did not reply in time. Check the existing session; execution status is unknown. Do not replay the command or open another window.");
             }
-            match reader.read_until(b'\n', &mut line) {
-                Ok(_) if line.ends_with(b"\n") => break,
-                #[cfg(windows)]
-                Ok(_) if deadline.is_some() && pipe_bytes_available(reader.get_ref()).is_ok() => std::thread::sleep(Duration::from_millis(10)),
-                Ok(_) => anyhow::bail!("Service closed before replying; update CLI and service together. Do not replay a command with unknown status."),
-                Err(e) if deadline.is_some() && e.kind() == io::ErrorKind::WouldBlock => std::thread::sleep(Duration::from_millis(10)),
+            // A timed Windows read must not switch pipe mode after sending the
+            // request. This reader owns the receive side: once peek reports
+            // data, one fill_buf can read it without waiting for a whole line.
+            #[cfg(windows)]
+            if deadline.is_some() && reader.buffer().is_empty() {
+                let available = pipe_bytes_available(reader.get_ref())
+                    .context("Service unavailable before replying; do not replay a command with unknown status")?;
+                if available == 0 {
+                    std::thread::sleep(Duration::from_millis(10));
+                    continue;
+                }
+            }
+            let bytes = match reader.fill_buf() {
+                Ok([]) => anyhow::bail!("Service closed before replying; update CLI and service together. Do not replay a command with unknown status."),
+                Ok(bytes) => bytes,
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(e) if deadline.is_some() && e.kind() == io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(Duration::from_millis(10));
+                    continue;
+                }
                 Err(e) => return Err(e).context("Failed to read IPC response"),
+            };
+            let newline = bytes.iter().position(|&b| b == b'\n');
+            let count = newline.map_or(bytes.len(), |i| i + 1);
+            line.extend_from_slice(&bytes[..count]);
+            reader.consume(count);
+            if newline.is_some() {
+                break;
             }
         }
+        #[cfg(not(windows))]
         if deadline.is_some() {
             reader.get_ref().set_nonblocking(false)?;
         }

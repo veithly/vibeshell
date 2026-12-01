@@ -75,9 +75,12 @@ fn pair() -> Result<(Stream, Stream)> {
         use interprocess::local_socket::traits::Listener as _;
         let name =
             format!("vibeshell-test-{}", uuid::Uuid::new_v4()).to_ns_name::<GenericNamespaced>()?;
-        let listener = ListenerOptions::new().name(name.clone()).create_sync()?;
-        let client = Stream::connect(name)?;
-        Ok((client, listener.accept()?))
+        let listener = ListenerOptions::new()
+            .name(name.clone())
+            .create_sync()
+            .context("create fixture pipe")?;
+        let client = Stream::connect(name).context("connect fixture pipe")?;
+        Ok((client, listener.accept().context("accept fixture pipe")?))
     }
 }
 
@@ -332,6 +335,26 @@ fn cli_approval_on_both_owners_never_writes_before_review_or_duplicates_a_sessio
     );
     assert_eq!(rt.block_on(manager.list()).len(), 2);
     rt.block_on(manager.kill_all())?;
+    Ok(())
+}
+
+#[test]
+fn deadline_reads_work_with_a_queued_request_and_buffered_followup() -> Result<()> {
+    let (mut client, mut peer) = pair()?;
+    // On Windows a queued write prevents switching the client to PIPE_NOWAIT.
+    // Keep the request unread while consuming the two replies on its duplex pipe.
+    client.write_all(b"request\n")?;
+    peer.write_all(
+        b"{\"type\":\"Ok\"}\n{\"type\":\"Error\",\"payload\":{\"message\":\"second frame\"}}\n",
+    )?;
+    let mut reader = BufReader::new(client);
+    IpcClient::read_attach_ack(&mut reader)?;
+    assert!(
+        matches!(next(&mut reader)?, IpcMessage::Error { message } if message == "second frame")
+    );
+    let mut request = [0; 8];
+    std::io::Read::read_exact(&mut peer, &mut request)?;
+    assert_eq!(&request, b"request\n");
     Ok(())
 }
 
