@@ -17,7 +17,7 @@ export function TunnelPanelDialog({ isOpen, serverId, sessionId, onClose }: Tunn
       <div className="absolute inset-0 glass-scrim" onClick={onClose} />
 
       {/* Dialog */}
-      <div className="glass-dialog glass-form relative border border-tokyo-bg-hl rounded-lg w-full max-w-2xl mx-4 h-[60vh] flex flex-col overflow-hidden">
+      <div role="dialog" aria-modal="true" aria-label="SSH Tunnels" className="glass-dialog glass-form relative mx-4 flex h-[60vh] w-full max-w-2xl flex-col overflow-hidden">
         {/* Close button */}
         <button
           className="absolute top-2 right-2 z-10 p-1 rounded-md text-tokyo-comment hover:text-tokyo-fg hover:bg-tokyo-bg-hl transition-colors"

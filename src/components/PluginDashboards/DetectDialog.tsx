@@ -79,7 +79,7 @@ export function DetectDialog({ onClose, onAdopt }: DetectDialogProps) {
         if (event.target === event.currentTarget) onClose();
       }}
     >
-      <div role="dialog" aria-modal="true" aria-label={t('plugins.dbConn.detectTitle')} className="glass-dialog glass-form w-full max-w-md p-5">
+      <div role="dialog" aria-modal="true" aria-label={t('plugins.dbConn.detectTitle')} className="responsive-dialog-panel glass-dialog glass-form w-full max-w-md p-5">
         <h3 className="text-sm font-semibold text-tokyo-fg">{t('plugins.dbConn.detectTitle')}</h3>
         <p className="mt-1 text-xs text-tokyo-comment">{t('plugins.dbConn.detectHint')}</p>
 

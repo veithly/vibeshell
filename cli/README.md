@@ -43,6 +43,8 @@ vibeshell sessions
 
 `servers add` also accepts `--user`, `--port`, `--jump`, `--group`, repeatable `--tag`, `--agent-forwarding`, and `--post-login`. Passwords come from an already-set `SSH_PASSWORD` or `VIBESHELL_PASSWORD`; encrypted keys use `VIBESHELL_KEY_PASSPHRASE` or `SSH_KEY_PASSPHRASE`. Do not place actual secrets in command arguments or shell history. Secret whitespace is preserved. The profile, optional group, encrypted credentials and sync metadata commit together. Deletion requires `--yes`, closes that server's sessions, and removes its saved credentials atomically with its profile. Ambiguous names/IDs and malformed targets fail without deletion.
 
+For unattended calls use `vibeshell ssh <server> -- <command>`. A bare `ssh` requires a terminal. If the CLI says it is waiting for approval, review the command in the existing desktop window; do not open another shell. Without a reachable desktop, guarded commands are refused. [Approval, timeout and session reuse](../docs/AGENT_COLLABORATION.md).
+
 The supported executable is `vibeshell`, not the retired `vshell` command. `vshell` remains only the internal Cargo package identifier used by existing build scripts.
 
 ## Container sessions and network settings

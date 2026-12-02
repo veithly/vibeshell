@@ -1,6 +1,7 @@
 import { createContext, useContext, useEffect, useId, useState } from 'react';
 import licenseText from '../../../LICENSE?raw';
 import licenseNotice from '../../../NOTICE?raw';
+import { useConfirm } from '../ConfirmDialog/ConfirmationProvider';
 import { useTranslation } from 'react-i18next';
 import {
   useSettingsStore,
@@ -689,7 +690,7 @@ export function Settings() {
     importFile: importCloudSyncFile,
   } = useCloudSyncStore();
 
-  const [showResetConfirm, setShowResetConfirm] = useState(false);
+  const confirm = useConfirm();
   const [cloudProvider, setCloudProvider] = useState<CloudSyncProvider>('github_gist');
   const [cloudWebDavEndpoint, setCloudWebDavEndpoint] = useState('');
   const [cloudGistId, setCloudGistId] = useState('');
@@ -727,9 +728,10 @@ export function Settings() {
     uninstallFrom(toolId);
   };
 
-  const handleResetSettings = () => {
-    resetSettings();
-    setShowResetConfirm(false);
+  const handleResetSettings = async () => {
+    if (await confirm(t('settings.resetSettingsDesc'), {
+      title: t('settings.resetSettings'), confirmLabel: t('settings.resetAll'), variant: 'danger',
+    })) await resetSettings();
   };
 
   const handleSaveUploadIgnores = () => {
@@ -1655,35 +1657,13 @@ export function Settings() {
                 {t('settings.resetSettingsDesc')}
               </p>
             </div>
-            {!showResetConfirm ? (
-              <button
-                onClick={() => setShowResetConfirm(true)}
-                className="inline-flex items-center gap-2 px-4 py-2 rounded-lg
-                           border border-tokyo-red/50 text-tokyo-red text-sm
-                           hover:bg-tokyo-red/10 transition-colors"
-              >
-                <RotateCcw className="w-4 h-4" />
-                <span>{t('settings.resetAll')}</span>
-              </button>
-            ) : (
-              <div className="flex flex-wrap items-center gap-2">
-                <span className="mr-2 text-sm text-tokyo-comment">{t('settings.resetConfirm')}</span>
-                <button
-                  onClick={handleResetSettings}
-                  className="px-3 py-1.5 rounded-md bg-tokyo-red text-white text-sm
-                             hover:bg-tokyo-red/80 transition-colors"
-                >
-                  {t('settings.yesReset')}
-                </button>
-                <button
-                  onClick={() => setShowResetConfirm(false)}
-                  className="px-3 py-1.5 rounded-md border border-tokyo-bg-hl text-tokyo-fg text-sm
-                             hover:bg-tokyo-bg-hl transition-colors"
-                >
-                  {t('common.cancel')}
-                </button>
-              </div>
-            )}
+            <button
+              onClick={handleResetSettings}
+              className="glass-dialog-action border border-tokyo-red/50 text-tokyo-red hover:bg-tokyo-red/10"
+            >
+              <RotateCcw className="w-4 h-4" />
+              <span>{t('settings.resetAll')}</span>
+            </button>
           </div>
         </div>
       </SettingsSection>

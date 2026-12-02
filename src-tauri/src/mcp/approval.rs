@@ -15,8 +15,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use serde::Serialize;
-use tokio::sync::oneshot;
+use serde::{Deserialize, Serialize};
+use tokio::sync::{oneshot, watch};
 use uuid::Uuid;
 
 /// Settings key used to preserve the five-hour grant across app restarts.
@@ -31,10 +31,11 @@ fn now_ms() -> i64 {
 pub enum ApprovalOutcome {
     Approved,
     Denied(String),
+    Unavailable,
 }
 
 /// Input describing the command awaiting approval.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ApprovalRequest {
     pub tool: String,
     pub command: String,
@@ -96,6 +97,7 @@ pub struct AgentApprovalManager {
     auto_approve_until: Mutex<Option<i64>>,
     emit: Arc<dyn Fn(ApprovalEvent) + Send + Sync>,
     timeout: Option<Duration>,
+    closed: watch::Sender<bool>,
     next_sequence: AtomicU64,
 }
 
@@ -116,6 +118,7 @@ impl AgentApprovalManager {
             // A confirmation request is intentionally durable for the app
             // lifetime: the command remains suspended until the user decides.
             timeout: None,
+            closed: watch::channel(false).0,
             next_sequence: AtomicU64::new(0),
         }
     }
@@ -123,11 +126,8 @@ impl AgentApprovalManager {
     #[cfg(test)]
     fn with_timeout(emit: Arc<dyn Fn(ApprovalEvent) + Send + Sync>, timeout: Duration) -> Self {
         Self {
-            pending: Mutex::new(HashMap::new()),
-            auto_approve_until: Mutex::new(None),
-            emit,
             timeout: Some(timeout),
-            next_sequence: AtomicU64::new(0),
+            ..Self::new(emit)
         }
     }
 
@@ -137,6 +137,22 @@ impl AgentApprovalManager {
     /// active. Otherwise emits a request event and waits for the GUI to resolve
     /// it. Production requests do not expire while the application is running.
     pub async fn gate(&self, request: ApprovalRequest) -> ApprovalOutcome {
+        let mut closed = self.closed.subscribe();
+        if *closed.borrow() {
+            return ApprovalOutcome::Unavailable;
+        }
+        tokio::select! { biased;
+            _ = closed.changed() => ApprovalOutcome::Unavailable,
+            outcome = self.await_decision(request) => outcome,
+        }
+    }
+
+    // Graceful gateway shutdown must not wait on a dialog that has gone away.
+    pub(super) fn close(&self) {
+        self.closed.send_replace(true);
+    }
+
+    async fn await_decision(&self, request: ApprovalRequest) -> ApprovalOutcome {
         if self.auto_approve_active() {
             return ApprovalOutcome::Approved;
         }
@@ -200,6 +216,9 @@ impl AgentApprovalManager {
         outcome: ApprovalOutcome,
         auto_approve_ms: Option<i64>,
     ) -> bool {
+        if *self.closed.borrow() {
+            return false;
+        }
         let (pending_request, queued) = {
             let mut pending = self.pending.lock().expect("approval mutex poisoned");
             let Some(pending_request) = pending.remove(id) else {

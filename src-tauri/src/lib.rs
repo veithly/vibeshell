@@ -328,29 +328,6 @@ pub fn run() {
             let _ = session_manager
                 .local_shell_manager
                 .set(local_shell_manager.clone());
-            #[cfg(not(any(target_os = "android", target_os = "ios")))]
-            if primary_install {
-                // Share GUI-owned sessions with the native CLI. If a daemon
-                // already owns IPC, keep its live sessions and attach to it;
-                // never replace a live socket or terminate sessions on startup.
-                if ipc::IpcClient::is_server_running() {
-                    session_access_state.set_mode(SessionAccessMode::Remote);
-                } else {
-                    let db = database.clone();
-                    let manager = session_manager.clone();
-                    let access = session_access_state.clone();
-                    std::thread::spawn(move || {
-                        let server = IpcServer::new(db, manager);
-                        if let Err(error) = server.run() {
-                            if ipc::IpcClient::is_server_running() {
-                                access.set_mode(SessionAccessMode::Remote);
-                            } else {
-                                log::error!("Could not start shared CLI service: {error}");
-                            }
-                        }
-                    });
-                }
-            }
             let cloud_sync_manager = Arc::new(CloudSyncManager::new(database.clone())?);
             let agent_input_tracker = session_manager.agent_input_tracker.clone();
 
@@ -374,7 +351,18 @@ pub fn run() {
                     Arc::new(mcp::AgentApprovalManager::with_auto_approve_until(
                         Arc::new(move |event| match event {
                             mcp::ApprovalEvent::Request(request) => {
-                                let _ = approval_handle.emit("agent-approval-request", request);
+                                let _ = approval_handle.emit_to(
+                                    "main",
+                                    "agent-approval-request",
+                                    request,
+                                );
+                                if let Some(window) = approval_handle.get_webview_window("main") {
+                                    let _ = window.show();
+                                    let _ = window.unminimize();
+                                    let _ = window.request_user_attention(Some(
+                                        tauri::UserAttentionType::Critical,
+                                    ));
+                                }
                             }
                             mcp::ApprovalEvent::Resolved(resolved) => {
                                 let _ = approval_handle.emit("agent-approval-resolved", resolved);
@@ -386,6 +374,29 @@ pub fn run() {
                         persisted_auto_approve_until,
                     ));
 
+                if primary_install {
+                    // Never replace a daemon's live sessions. It discovers our approval
+                    // gateway on demand; a GUI-owned service can use the manager directly.
+                    if ipc::IpcClient::is_server_running() {
+                        session_access_state.set_mode(SessionAccessMode::Remote);
+                    } else {
+                        let db = database.clone();
+                        let manager = session_manager.clone();
+                        let access = session_access_state.clone();
+                        let approvals = approval_manager.clone();
+                        std::thread::spawn(move || {
+                            let server =
+                                IpcServer::new(db, manager).with_desktop_approvals(approvals);
+                            if let Err(error) = server.run() {
+                                if ipc::IpcClient::is_server_running() {
+                                    access.set_mode(SessionAccessMode::Remote);
+                                } else {
+                                    log::error!("Could not start shared CLI service: {error}");
+                                }
+                            }
+                        });
+                    }
+                }
                 let gateway = if primary_install {
                     AgentGateway::start(
                         database.clone(),

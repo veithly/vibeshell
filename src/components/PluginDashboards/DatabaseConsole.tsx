@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useConfirm } from '../ConfirmDialog/ConfirmationProvider';
 import { useTranslation } from 'react-i18next';
 import {
   ChevronDown,
@@ -79,6 +80,7 @@ function JsonGrid({ result, emptyText }: { result: DbQueryResult | null; emptyTe
 
 export function DatabaseConsole() {
   const { t } = useTranslation();
+  const confirm = useConfirm();
   const {
     connections,
     initialized,
@@ -225,7 +227,7 @@ export function DatabaseConsole() {
   };
 
   const removeConnection = async (connection: DbConnection) => {
-    if (!window.confirm(t('plugins.dbConn.deleteConfirm', { name: connection.name }))) return;
+    if (!await confirm(t('plugins.dbConn.deleteConfirm', { name: connection.name }), { confirmLabel: t('common.delete'), variant: 'danger' })) return;
     if (selection?.connectionId === connection.id) {
       setSelection(null);
       setDataResult(null);

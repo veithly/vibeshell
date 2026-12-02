@@ -418,7 +418,7 @@ export function SelectServerDialog({
         role="dialog"
         aria-modal="true"
         aria-labelledby="connection-launcher-title"
-        className="glass-dialog glass-form relative flex h-[min(720px,calc(100vh-6rem))] w-full max-w-5xl flex-col overflow-hidden rounded-lg border border-tokyo-bg-hl bg-tokyo-bg shadow-2xl"
+        className="glass-dialog glass-form relative flex h-[min(720px,calc(100vh-6rem))] w-full max-w-5xl flex-col overflow-hidden"
       >
         <header className="flex h-14 flex-shrink-0 items-center justify-between gap-4 border-b border-tokyo-bg-hl bg-tokyo-bg-dark px-4 sm:px-5">
           <div className="flex min-w-0 items-center gap-3">

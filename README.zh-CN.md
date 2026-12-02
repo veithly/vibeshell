@@ -53,7 +53,7 @@ vibeshell install claude-code
 
 历史面板用不同颜色区分 **User** 与 **Agent（CLI）**，记录关联具体会话，点击即可返回。Agent 新建的连接会出现为独立标签，不抢走你正在看的页面。你可以先手动定位问题，再交给 AI 继续分析；也可以看着它执行，然后自己接着操作。
 
-需要确认的受保护 Gateway 操作会进入审批流程。MCP 与插件的独立执行不等于共享交互 Shell，具体上下文和权限规则见[协作指南](docs/AGENT_COLLABORATION.md)。
+CLI 命令需要授权时，在已有的桌面窗口确认即可。桌面未运行或 60 秒内未确认，命令都不会发出，不必另开标签页重试。Gateway 的审批规则，以及 MCP、插件独立执行与共享 Shell 的区别，见[协作指南](docs/AGENT_COLLABORATION.md)。
 
 ### 编程 Agent、终端和代码审阅，放在一起
 

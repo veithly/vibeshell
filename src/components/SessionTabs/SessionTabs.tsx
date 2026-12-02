@@ -1,4 +1,5 @@
 import { useState, useCallback, memo, type ReactNode } from 'react';
+import { useConfirm } from '../ConfirmDialog/ConfirmationProvider';
 import { useTranslation } from 'react-i18next';
 import { Plus, X, Loader2, AlertCircle, Wifi, Monitor, Circle, RefreshCw, Code2, ExternalLink } from 'lucide-react';
 import { cn } from '../../lib/utils';
@@ -441,6 +442,7 @@ function TabContextMenu({
  */
 export function SessionTabs({ onNewSession, onReconnectSession, onOpenSessionInWindow, onPaneDropTab, rightActions }: SessionTabsProps) {
   const { t } = useTranslation();
+  const confirm = useConfirm();
   const { sessions, activeSessionId, setActiveSession, killSession, killLocalShellSession, moveSessionBefore } =
     useSessionStore();
   const {
@@ -492,10 +494,10 @@ export function SessionTabs({ onNewSession, onReconnectSession, onOpenSessionInW
     activatePluginTab(tab.id);
   }, [activateFileTab, activatePluginTab, sessions, setActiveSession]);
 
-  const handleCloseFile = useCallback((tab: FileTabModel) => {
-    if (tab.dirty && !window.confirm(t('fileWorkspace.discardChanges'))) return;
+  const handleCloseFile = useCallback(async (tab: FileTabModel) => {
+    if (tab.dirty && !await confirm(t('fileWorkspace.discardChanges'), { title: tab.name, confirmLabel: t('common.discard'), variant: 'danger' })) return;
     closeFileTab(tab.id);
-  }, [closeFileTab, t]);
+  }, [closeFileTab, confirm, t]);
 
   const closeInactiveSession = useCallback(async (session: Session) => {
     // The store removes the tab on success (and when the backend reports the
@@ -557,14 +559,14 @@ export function SessionTabs({ onNewSession, onReconnectSession, onOpenSessionInW
     await stopRecording(session.id);
   }, [stopRecording]);
 
-  const handleReconnect = useCallback((session: Session) => {
+  const handleReconnect = useCallback(async (session: Session) => {
     if (!canCloseWorkspaceSession(session.id)) return;
     const dirtyFileCount = fileTabs.filter((tab) => tab.sessionId === session.id && tab.dirty).length;
-    if (dirtyFileCount > 0 && !window.confirm(t('fileWorkspace.sessionUnsavedWarning', { count: dirtyFileCount }))) {
+    if (dirtyFileCount > 0 && !await confirm(t('fileWorkspace.sessionUnsavedWarning', { count: dirtyFileCount }), { title: session.serverName, confirmLabel: t('session.reconnect'), variant: 'danger' })) {
       return;
     }
     onReconnectSession?.(session);
-  }, [fileTabs, onReconnectSession, t]);
+  }, [confirm, fileTabs, onReconnectSession, t]);
 
   const confirmCloseDirtyFileCount = confirmClose
     ? fileTabs.filter((tab) => tab.sessionId === confirmClose.id && tab.dirty).length

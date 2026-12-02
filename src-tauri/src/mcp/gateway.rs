@@ -8,7 +8,7 @@ use std::time::Duration;
 use anyhow::{anyhow, Context, Result};
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
 use directories::ProjectDirs;
-use rand::{rngs::OsRng, RngCore};
+use rand::{rngs::OsRng, Rng, RngCore};
 use serde::{Deserialize, Serialize};
 use tokio::sync::oneshot;
 
@@ -50,7 +50,7 @@ pub enum GatewayStatus {
     Stopped,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct GatewayManifest {
     pub schema_version: u32,
@@ -61,6 +61,8 @@ pub struct GatewayManifest {
     pub pid: Option<u32>,
     pub endpoint: Option<String>,
     pub token: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) approval_key: Option<String>,
     pub started_at: Option<i64>,
     pub platform: String,
     pub launch_path: String,
@@ -123,6 +125,8 @@ impl AgentGateway {
         manifest_path: PathBuf,
     ) -> Result<Self> {
         let configured_port = GatewayPortSettings::load(&database)?.port;
+        let approval_key: [u8; 32] = OsRng.gen();
+        let relay = crate::ipc::approval::relay_router(approvals.clone(), &approval_key)?;
         let (shutdown_tx, shutdown_rx) = oneshot::channel();
         let (ready_tx, ready_rx) = mpsc::sync_channel::<Result<LiveGatewayInfo, String>>(1);
         let live = Arc::new(Mutex::new(None));
@@ -171,7 +175,7 @@ impl AgentGateway {
                     let token = generate_token();
                     let pid = std::process::id();
                     let running_manifest =
-                        GatewayManifest::running(endpoint.clone(), token.clone(), pid);
+                        GatewayManifest::running(endpoint.clone(), token.clone(), pid, &approval_key);
 
                     if let Err(error) =
                         write_manifest_atomic(&thread_manifest_path, &running_manifest)
@@ -194,11 +198,12 @@ impl AgentGateway {
                         .with_owner_routing()
                         .with_activity_emitter(activity_emitter)
                         .with_terminal_input_emitter(terminal_input_emitter)
-                        .with_approvals(approvals)
+                        .with_approvals(approvals.clone())
                         .with_agent_input_tracker(agent_input_tracker);
-                    let serve_result = axum::serve(listener, server.router(token))
-                        .with_graceful_shutdown(async {
+                    let serve_result = axum::serve(listener, server.router(token).merge(relay))
+                        .with_graceful_shutdown(async move {
                             let _ = shutdown_rx.await;
+                            approvals.close();
                         })
                         .await;
 
@@ -285,7 +290,7 @@ impl Drop for AgentGateway {
 }
 
 impl GatewayManifest {
-    fn running(endpoint: String, token: String, pid: u32) -> Self {
+    fn running(endpoint: String, token: String, pid: u32, approval_key: &[u8; 32]) -> Self {
         Self {
             schema_version: GATEWAY_SCHEMA_VERSION,
             gateway_version: env!("CARGO_PKG_VERSION").to_string(),
@@ -295,6 +300,7 @@ impl GatewayManifest {
             pid: Some(pid),
             endpoint: Some(endpoint),
             token: Some(token),
+            approval_key: Some(URL_SAFE_NO_PAD.encode(approval_key)),
             started_at: Some(chrono::Utc::now().timestamp_millis()),
             platform: std::env::consts::OS.to_string(),
             launch_path: resolve_launch_path().to_string_lossy().into_owned(),
@@ -311,6 +317,7 @@ impl GatewayManifest {
             pid: None,
             endpoint: None,
             token: None,
+            approval_key: None,
             started_at: None,
             platform: std::env::consts::OS.to_string(),
             launch_path: resolve_launch_path().to_string_lossy().into_owned(),

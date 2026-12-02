@@ -210,7 +210,13 @@ async function run() {
     button('session.newSession').click();
     await until(() => visible('[role=dialog]').length, 'connection launcher');
     const dialog = visible('[role=dialog]')[0];
-    translucent(dialog, 'Connection dialog');
+    const frosted = translucent(dialog, 'Connection dialog');
+    assert(frosted.blur.includes('blur('), 'Dialog has no frosted material');
+    const windowMaterialOpacity = useSettingsStore.getState().settings.appearance.windowMaterialOpacity;
+    await useSettingsStore.getState().updateAppearanceSettings({windowMaterialOpacity: 1});
+    await until(() => alpha(material(dialog).background) === 1, 'solid dialog at full window tint');
+    await useSettingsStore.getState().updateAppearanceSettings({windowMaterialOpacity});
+    await until(() => material(dialog).background === frosted.background, 'restore dialog tint while open');
     const search = dialog.querySelector('input');
     if (search) translucent(search, 'Connection search');
     report('dialog-verified', {theme, material:material(dialog)});

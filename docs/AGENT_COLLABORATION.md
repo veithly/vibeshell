@@ -8,6 +8,8 @@ The titlebar's History icon opens the command, session, timestamp and lifecycle 
 
 Native CLI `ssh`, `ssh-session` and `exec` use the shared interactive PTY, including its working directory and environment. Independent MCP/plugin execution is a different path: it does not inject synthetic output into the person's PTY or inherit that interactive shell's state. Input handoff and verified command completion remain distinct.
 
+When a CLI terminal submission matches the command guard, decide in the existing VibeShell desktop window. This works whether the GUI or the daemon owns the session. The CLI reports the wait on stderr. An active auto-confirm grant still applies; otherwise denial, cancellation or 60 seconds without a decision leaves the submission unsent. With no desktop available, the service refuses the operation instead of launching a window. If the CLI reports an *unknown* execution status after submission, inspect the same session rather than replaying the command.
+
 Native CLI and MCP share persistent local activity records. Each execution has its own identity, so repeating a command does not collapse the history. Full multiline commands are retained; older entries can be paged in. The UI combines event notifications with incremental polling while active and can recover history after restart. Polling is not a promise of zero latency.
 
 `started` means an operation was accepted for processing; `succeeded` means that API operation completed; `failed` includes errors and denied operations. For terminal input, success means delivery, not successful command completion. Split keystrokes remain pending until submitted; submitted commands are recorded separately.
@@ -19,6 +21,8 @@ For a genuine password prompt, use the application's protected UI or `vibeshell 
 ## Shared sessions and tabs
 
 With GUI-first startup, the native CLI service shares the GUI SessionManager. With daemon-first startup, the GUI discovers daemon-owned sessions and keeps existing connections intact. Terminal input, resize, SFTP, tunnels, recordings and database probes route to the process that owns the selected SSH session.
+
+Concurrent default `vibeshell ssh <server> -- <command>` opens share one connection and one alias. Reserve `--new` for an intentionally independent shell. For automation without a terminal, supply a command; a bare interactive `ssh` fails before it creates a tab.
 
 A new live Agent session becomes an independent UI tab without changing the person's active selection. Connections to the same server are distinguished by session identity. History links let the person explicitly switch to the relevant tab.
 
