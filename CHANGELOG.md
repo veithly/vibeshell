@@ -1,6 +1,18 @@
 # Changelog
 
-## 1.2.1 — 2026-11-30
+## 1.2.1 — 2026-12-02
+
+### CLI approvals and session reuse
+
+- Review guarded CLI commands in the existing desktop window, whether the desktop or the background daemon owns the SSH session. The CLI shows when it is waiting. A manual approval expires after 60 seconds; denial, cancellation, or an unavailable desktop leaves the command unsent.
+- Concurrent default SSH opens reuse one session and one alias. Use `--new` to open a separate session. If the CLI loses a reply after submitting a command, check the original session rather than replaying it.
+- Upgrade the desktop and native CLI together. Save your work before restarting the process that owns your sessions.
+
+### Glass dialogs and confirmations
+
+- Dialogs, menus, command suggestions and notifications follow the active theme and window tint. Reducing transparency at the system level keeps those surfaces solid and readable.
+- Deleting files, discarding edits, resetting settings and confirming plugin actions now use in-app dialogs. File and folder pickers keep their operating system appearance.
+- Update the translation dependency to i18next 26.3.6.
 
 ### Cross-platform glass workspace and plugin identity
 
