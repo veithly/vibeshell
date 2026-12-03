@@ -184,19 +184,10 @@ pub fn exec(session_id: &str, command: &[String]) -> Result<()> {
         }
         CommandHandoff::AwaitingInput => {
             eprintln!();
-            eprintln!("Session is waiting for input. Send a response:");
             eprintln!(
-                "  vibeshell send-key {} y enter   # send 'y' then Enter",
-                session_id
+                "Command completion is unknown. It may still be running or waiting for input."
             );
-            eprintln!(
-                "  vibeshell send-key {} enter      # press Enter",
-                session_id
-            );
-            eprintln!(
-                "  vibeshell attach {}              # attach interactively",
-                session_id
-            );
+            eprintln!("Inspect the same session with `vibeshell attach {session_id}`; do not resubmit the command or open a new session.");
             Ok(())
         }
     }

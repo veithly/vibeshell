@@ -1,6 +1,7 @@
 import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { SessionTabs } from './SessionTabs';
+import { ConfirmationProvider } from '../ConfirmDialog/ConfirmationProvider';
 import { useSessionStore, type Session } from '../../stores/sessionStore';
 import { useFileWorkspaceStore } from '../../stores/fileWorkspaceStore';
 import { usePluginWorkspaceStore } from '../../stores/pluginWorkspaceStore';
@@ -66,6 +67,23 @@ describe('SessionTabs real button interactions', () => {
     expect(useFileWorkspaceStore.getState().tabs).toHaveLength(0);
     expect(kill).not.toHaveBeenCalled();
   });
+  it('keeps a dirty file on Escape and discards it only after explicit in-app confirmation', async () => {
+    const store = useFileWorkspaceStore.getState();
+    store.openFile({ sessionId: initial.id, path: '/draft.ts', name: 'draft.ts', size: 10 });
+    store.setDirty(useFileWorkspaceStore.getState().tabs[0].id, true);
+    render(<ConfirmationProvider><SessionTabs /></ConfirmationProvider>);
+    const close = screen.getByRole('button', { name: 'Close draft.ts' });
+    fireEvent.click(close);
+    expect(screen.getByRole('alertdialog', { name: 'draft.ts' })).toBeInTheDocument();
+    fireEvent.keyDown(screen.getByRole('button', { name: 'common.cancel' }), { key: 'Escape' });
+    expect(useFileWorkspaceStore.getState().tabs[0].dirty).toBe(true);
+    expect(screen.queryByRole('alertdialog')).not.toBeInTheDocument();
+    fireEvent.click(close);
+    fireEvent.click(screen.getByRole('button', { name: 'common.discard' }));
+    await waitFor(() => expect(useFileWorkspaceStore.getState().tabs).toHaveLength(0));
+    expect(kill).not.toHaveBeenCalled();
+  });
+
   it('does not leave a drag armed after a missed mouseup', () => {
     const create = vi.fn();
     render(<SessionTabs onNewSession={create} />);

@@ -44,6 +44,7 @@ import { SelectServerDialog } from './components/SelectServerDialog';
 import { ConfirmDialog } from './components/ConfirmDialog';
 import { Notifications } from './components/Notifications';
 import { AgentActivityPanel } from './components/AgentActivityPanel';
+import { useConfirm } from './components/ConfirmDialog/ConfirmationProvider';
 import { AgentApprovalDialog } from './components/AgentApprovalDialog';
 import { WorkspaceChangesPanel } from './components/WorkspaceChangesPanel';
 import { isPluginCompatible, localizedPluginName } from './plugins/pluginUtils';
@@ -104,6 +105,7 @@ function activateWorkspacePane(id: string): void {
 
 function App() {
   const { t } = useTranslation();
+  const confirm = useConfirm();
   const {
     sessions,
     activeSessionId,
@@ -311,7 +313,7 @@ function App() {
       try {
         try { flush(); } catch (error) {
           notifyError(t('workspaceLayout.saveFailed'), String(error));
-          if (!window.confirm(t('workspaceLayout.quitWithoutLayout'))) return;
+          if (!await confirm(t('workspaceLayout.quitWithoutLayout'), { title: t('workspaceLayout.saveFailed'), confirmLabel: t('common.quit') })) return;
         }
         try {
           await withDeadline((async () => {
@@ -346,7 +348,7 @@ function App() {
     const flushOnHide = () => { try { flush(); } catch (error) { console.error('[Workspace] Save failed:', error); } };
     window.addEventListener('pagehide', flushOnHide);
     return () => { disposed = true; stops.forEach((stop) => stop()); window.removeEventListener('pagehide', flushOnHide); };
-  }, [t]);
+  }, [confirm, t]);
 
   useEffect(() => {
     if (!workspaceReady || !workspaceInitialized.current || !('__TAURI_INTERNALS__' in window)) return;
@@ -383,7 +385,7 @@ function App() {
       if (isCtrl && event.key.toLowerCase() === 'w' && activeFileTabId) {
         event.preventDefault();
         const fileTab = fileTabs.find((tab) => tab.id === activeFileTabId);
-        if (!fileTab?.dirty || window.confirm(t('fileWorkspace.discardChanges'))) {
+        if (!fileTab?.dirty || await confirm(t('fileWorkspace.discardChanges'), { title: fileTab.name, confirmLabel: t('common.discard'), variant: 'danger' })) {
           closeFileTab(activeFileTabId);
         }
         return;
@@ -430,7 +432,7 @@ function App() {
 
     window.addEventListener('keydown', handleKeyDown);
     return () => window.removeEventListener('keydown', handleKeyDown);
-  }, [activeFileTabId, activeSessionId, closeFileTab, closeInactiveSession, fileTabs, goToSettings, sessions, t]);
+  }, [activeFileTabId, activePluginTabId, activeSessionId, closeFileTab, closePluginTab, closeInactiveSession, confirm, fileTabs, goToSettings, sessions, t]);
 
   const connectedServerIds = useMemo(() => new Set(
     sessions

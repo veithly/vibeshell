@@ -83,12 +83,12 @@ export function FingerprintManagerDialog() {
         />
 
         {/* Dialog */}
-        <div className="glass-dialog glass-form relative border border-tokyo-bg-hl rounded-lg w-full max-w-2xl mx-4 max-h-[80vh] flex flex-col">
+        <div role="dialog" aria-modal="true" aria-labelledby="host-keys-title" className="glass-dialog glass-form relative mx-4 flex max-h-[80vh] w-full max-w-2xl flex-col overflow-hidden">
           {/* Header */}
           <div className="flex items-center justify-between px-4 py-3 border-b border-tokyo-bg-hl flex-shrink-0">
             <div className="flex items-center gap-3">
               <Shield className="w-5 h-5 text-tokyo-blue" />
-              <h2 className="text-lg font-semibold text-tokyo-fg">SSH Host Key Manager</h2>
+              <h2 id="host-keys-title" className="text-lg font-semibold text-tokyo-fg">SSH Host Key Manager</h2>
             </div>
             <div className="flex items-center gap-2">
               <button
@@ -101,7 +101,7 @@ export function FingerprintManagerDialog() {
               </button>
               <button
                 className="p-1 rounded-md text-tokyo-comment hover:text-tokyo-fg hover:bg-tokyo-bg-hl transition-colors"
-                onClick={closeManager}
+                aria-label="Close host key manager" onClick={closeManager}
               >
                 <X className="w-5 h-5" />
               </button>

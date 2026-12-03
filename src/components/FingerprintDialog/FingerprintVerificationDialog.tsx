@@ -61,7 +61,7 @@ export function FingerprintVerificationDialog() {
       />
 
       {/* Dialog */}
-      <div className="glass-dialog glass-form relative border border-tokyo-bg-hl rounded-lg w-full max-w-lg mx-4">
+      <div role="alertdialog" aria-modal="true" aria-labelledby="verify-host-key-title" className="responsive-dialog-panel glass-dialog glass-form relative mx-4 w-full max-w-lg">
         {/* Header */}
         <div className={cn(
           "flex items-center justify-between px-4 py-3 border-b",
@@ -73,7 +73,7 @@ export function FingerprintVerificationDialog() {
             ) : (
               <ShieldCheck className="w-6 h-6 text-tokyo-yellow" />
             )}
-            <h2 className={cn(
+            <h2 id="verify-host-key-title" className={cn(
               "text-lg font-semibold",
               isChanged ? "text-tokyo-red" : "text-tokyo-yellow"
             )}>
@@ -82,7 +82,7 @@ export function FingerprintVerificationDialog() {
           </div>
           <button
             className="p-1 rounded-md text-tokyo-comment hover:text-tokyo-fg hover:bg-tokyo-bg-hl transition-colors"
-            onClick={handleReject}
+            aria-label="Cancel verification" onClick={handleReject}
           >
             <X className="w-5 h-5" />
           </button>
@@ -197,8 +197,8 @@ export function FingerprintVerificationDialog() {
               'transition-colors',
               'disabled:opacity-50 disabled:cursor-not-allowed',
               isChanged
-                ? 'bg-tokyo-red text-white hover:bg-tokyo-red/80'
-                : 'bg-tokyo-green text-white hover:bg-tokyo-green/80'
+                ? 'bg-tokyo-red text-tokyo-on-accent hover:bg-tokyo-red/90'
+                : 'bg-tokyo-green text-tokyo-on-accent hover:bg-tokyo-green/90'
             )}
           >
             {isProcessing ? 'Saving...' : isChanged ? 'Accept New Key' : 'Trust & Connect'}

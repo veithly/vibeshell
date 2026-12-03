@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useConfirm } from '../ConfirmDialog/ConfirmationProvider';
 import { useTranslation } from 'react-i18next';
 import {
   AlertCircle,
@@ -59,6 +60,7 @@ function viewerLimit(kind: FileViewerKind): number {
 
 export function FileWorkspace({ tab, isActive }: FileWorkspaceProps) {
   const { t } = useTranslation();
+  const confirm = useConfirm(tab.id);
   const setDirty = useFileWorkspaceStore((state) => state.setDirty);
   const pathTransferEnabled = useRuntimeCapabilitiesStore(
     (state) => state.capabilities.directoryTransfer
@@ -255,10 +257,10 @@ export function FileWorkspace({ tab, isActive }: FileWorkspaceProps) {
     }
   }, [name, notifyError, notifySuccess, path, sessionId, t]);
 
-  const handleReload = useCallback(() => {
-    if (tab.dirty && !window.confirm(t('fileWorkspace.discardChanges'))) return;
+  const handleReload = useCallback(async () => {
+    if (tab.dirty && !await confirm(t('fileWorkspace.discardChanges'), { title: name, confirmLabel: t('common.discard'), variant: 'danger' })) return;
     void loadFile(true);
-  }, [loadFile, t, tab.dirty]);
+  }, [confirm, loadFile, name, t, tab.dirty]);
 
   const filteredArchiveEntries = useMemo(() => {
     const query = archiveSearch.trim().toLowerCase();

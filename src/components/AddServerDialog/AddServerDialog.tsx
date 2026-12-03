@@ -185,12 +185,12 @@ export function AddServerDialog({ isOpen, onClose }: AddServerDialogProps) {
       />
 
       {/* Dialog */}
-      <div className="responsive-dialog-panel glass-dialog glass-form relative min-w-0 bg-tokyo-bg-dark border border-tokyo-bg-hl rounded-lg shadow-xl w-full max-w-lg mx-3 sm:mx-4">
+      <div role="dialog" aria-modal="true" aria-labelledby="add-server-title" className="responsive-dialog-panel glass-dialog glass-form relative mx-3 w-full min-w-0 max-w-lg sm:mx-4">
         {/* Header */}
         <div className="responsive-dialog-header flex items-center justify-between gap-3 px-4 py-3 border-b border-tokyo-bg-hl">
           <div className="flex min-w-0 items-center gap-2">
             <Server className="w-5 h-5 text-tokyo-blue" />
-            <h2 className="text-lg font-semibold text-tokyo-fg">Add Server</h2>
+            <h2 id="add-server-title" className="text-lg font-semibold text-tokyo-fg">Add Server</h2>
           </div>
           <button
             className="p-1 rounded-md text-tokyo-comment hover:text-tokyo-fg hover:bg-tokyo-bg-hl transition-colors"

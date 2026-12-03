@@ -161,6 +161,7 @@ impl McpState {
             .await
         {
             ApprovalOutcome::Approved => Ok(()),
+            ApprovalOutcome::Unavailable => Err("Approval UI closed; command was not sent".into()),
             ApprovalOutcome::Denied(reason) => Err(format!(
                 "Command requires user approval and was not granted ({}).",
                 reason
@@ -1154,23 +1155,19 @@ async fn tool_session_create(state: &McpState, args: &Value) -> Result<String, S
         .and_then(Value::as_bool)
         .unwrap_or(false);
 
-    if !force_new {
-        if let Some(session) = state
+    let session = if force_new {
+        state
             .session_manager
-            .find_reusable_by_server_name(&server_name)
+            .create_saved(&server_name, Some(crate::ssh::PtyConfig::default()))
             .await
-        {
-            return serde_json::to_string(&json!({"id": short_id(&session.id), "server": session.server_name, "state": session.get_state().await, "clients": session.client_count().await}))
-                .map_err(|error| error.to_string());
-        }
+    } else {
+        state
+            .session_manager
+            .open_saved(&server_name)
+            .await
+            .map(|(session, _)| session)
     }
-
-    // Create a real terminal session so the GUI and Agent share the same PTY.
-    let session = state
-        .session_manager
-        .create_saved(&server_name, Some(crate::ssh::PtyConfig::default()))
-        .await
-        .map_err(|e| format!("Failed to connect to '{}': {}", server_name, e))?;
+    .map_err(|e| format!("Failed to connect to '{}': {}", server_name, e))?;
 
     let info = session.get_info().await;
     serde_json::to_string(&json!({"id": short_id(&info.id), "server": info.server_name, "state": info.state, "clients": info.clients})).map_err(|e| e.to_string())

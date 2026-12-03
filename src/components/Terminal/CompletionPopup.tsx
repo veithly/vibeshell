@@ -1,19 +1,19 @@
 import { useEffect, useRef, memo } from 'react';
 import { createPortal } from 'react-dom';
 import { cn } from '../../lib/utils';
-import { useSettingsStore, themes, type ThemeDefinition } from '../../stores/settingsStore';
 import { categoryInfo, categoryThemeColor, type CommandCategory } from './completionData';
 
-type ThemeColors = ThemeDefinition['colors'];
+// Read from the same CSS palette as the other menus, including custom themes.
+const themeColors = {
+  fg: 'var(--tokyo-fg)', fgDark: 'var(--tokyo-fg-dark)', red: 'var(--tokyo-red)',
+  green: 'var(--tokyo-green)', yellow: 'var(--tokyo-yellow)', magenta: 'var(--tokyo-magenta)', orange: 'var(--tokyo-orange)',
+};
 
 /**
  * Resolve a category's accent color from the active theme so badges and icons
  * follow the user's theme instead of hardcoded hex values.
  */
-const getCategoryColor = (
-  category: CommandCategory | undefined,
-  themeColors: ThemeColors
-): string => {
+const getCategoryColor = (category?: CommandCategory): string => {
   const key = category ? categoryThemeColor[category] : 'accent';
   return key === 'accent' || key === 'cyan' ? 'var(--tokyo-blue)' : themeColors[key];
 };
@@ -70,13 +70,11 @@ const CompletionIcon = memo(function CompletionIcon({
   category,
   isHistory,
   fileExtension,
-  themeColors,
 }: {
   type?: CompletionType;
   category?: CommandCategory;
   isHistory?: boolean;
   fileExtension?: string;
-  themeColors: ThemeColors;
 }) {
   // History icon
   if (isHistory || type === 'history') {
@@ -213,7 +211,7 @@ const CompletionIcon = memo(function CompletionIcon({
   }
 
   // Default command icon with category coloring
-  const categoryColor = getCategoryColor(category, themeColors);
+  const categoryColor = getCategoryColor(category);
 
   return (
     <svg
@@ -321,11 +319,6 @@ export const CompletionPopup = memo(function CompletionPopup({
 }: CompletionPopupProps) {
   const popupRef = useRef<HTMLDivElement>(null);
   const selectedRef = useRef<HTMLDivElement>(null);
-  const { settings } = useSettingsStore();
-
-  // Get current theme colors
-  const currentTheme = themes.find(t => t.name === settings.appearance.theme);
-  const themeColors = currentTheme?.colors || themes[0].colors;
 
   // Scroll selected item into view
   useEffect(() => {
@@ -404,7 +397,6 @@ export const CompletionPopup = memo(function CompletionPopup({
         minWidth: `${Math.min(200, popupWidth)}px`,
         maxWidth: `calc(100vw - ${viewportPadding * 2}px)`,
         maxHeight: `${popupMaxHeight}px`,
-        zIndex: 99999,
       }}
     >
       {/* Header */}
@@ -463,7 +455,6 @@ export const CompletionPopup = memo(function CompletionPopup({
                 category={item.category}
                 isHistory={item.isHistory}
                 fileExtension={item.fileExtension}
-                themeColors={themeColors}
               />
 
               {/* Content */}
@@ -483,7 +474,7 @@ export const CompletionPopup = memo(function CompletionPopup({
                     <span
                       className="text-xs px-1.5 py-0.5 rounded"
                       style={{
-                        backgroundColor: `${themeColors.fgDark}20`,
+                        backgroundColor: 'var(--vibe-well-tint)',
                         color: themeColors.fgDark,
                       }}
                     >
@@ -503,7 +494,7 @@ export const CompletionPopup = memo(function CompletionPopup({
 
               {/* Category badge */}
               {item.category && !item.isHistory && (() => {
-                const badgeColor = getCategoryColor(item.category, themeColors);
+                const badgeColor = getCategoryColor(item.category);
                 return (
                   <div
                     className="text-xs px-1.5 py-0.5 rounded flex-shrink-0"

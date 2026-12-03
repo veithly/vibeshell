@@ -2,6 +2,7 @@ import { useEffect, useState } from 'react';
 import { History, Loader2, Play, Search, Star, Trash2, X } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
 import { cn } from '../../lib/utils';
+import { useConfirm } from '../ConfirmDialog/ConfirmationProvider';
 import { useCommandHistoryStore } from '../../stores/commandHistoryStore';
 import type { CommandHistoryEntry } from '../../types/commandHistory';
 
@@ -30,6 +31,7 @@ export function CommandHistoryDialog({
   onUseCommand,
 }: CommandHistoryDialogProps) {
   const { t, i18n } = useTranslation();
+  const confirm = useConfirm(isOpen ? serverId : undefined);
   const [query, setQuery] = useState('');
   const [favoritesOnly, setFavoritesOnly] = useState(false);
   const entries = useCommandHistoryStore((state) => state.entries);
@@ -63,7 +65,7 @@ export function CommandHistoryDialog({
 
   const handleClearAll = async () => {
     if (!serverId || entries.length === 0) return;
-    if (!window.confirm(t('commandHistory.clearAllConfirm'))) return;
+    if (!await confirm(t('commandHistory.clearAllConfirm'), { title: serverName || t('commandHistory.title'), confirmLabel: t('commandHistory.clearAll'), variant: 'danger' })) return;
     await clearHistory(serverId, true);
   };
 
@@ -94,7 +96,7 @@ export function CommandHistoryDialog({
         role="dialog"
         aria-modal="true"
         aria-labelledby="command-history-title"
-        className="glass-dialog glass-form relative flex max-h-[min(720px,calc(100vh-2rem))] w-full max-w-3xl flex-col overflow-hidden rounded-lg border border-tokyo-bg-hl bg-tokyo-bg shadow-2xl"
+        className="glass-dialog glass-form relative flex max-h-[min(720px,calc(100vh-2rem))] w-full max-w-3xl flex-col overflow-hidden"
       >
         <header className="flex items-center justify-between border-b border-tokyo-bg-hl px-4 py-3">
           <div className="flex min-w-0 items-center gap-2">

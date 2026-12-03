@@ -21,7 +21,11 @@ impl Crypto {
             .hash_password_into(password.as_bytes(), salt, &mut key_bytes)
             .map_err(|e| anyhow!("Key derivation failed: {}", e))?;
 
-        let unbound_key = UnboundKey::new(&AES_256_GCM, &key_bytes)
+        Self::from_key_bytes(&key_bytes)
+    }
+
+    pub(crate) fn from_key_bytes(key_bytes: &[u8; KEY_LEN]) -> Result<Self> {
+        let unbound_key = UnboundKey::new(&AES_256_GCM, key_bytes)
             .map_err(|_| anyhow!("Failed to create encryption key"))?;
 
         Ok(Self {

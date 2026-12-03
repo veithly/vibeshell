@@ -796,7 +796,7 @@ fn run() -> Result<()> {
             }
         }
         Some(Commands::Daemon(args)) => match args.command {
-            DaemonCommand::Start => daemon::start_background(),
+            DaemonCommand::Start => daemon::ensure_running(),
             DaemonCommand::Run => daemon::run_foreground(),
             DaemonCommand::Status => {
                 daemon::print_status();

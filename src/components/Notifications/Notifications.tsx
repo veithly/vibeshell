@@ -4,40 +4,11 @@ import { cn } from '../../lib/utils';
 import { useNotificationStore, type NotificationType } from '../../stores/notificationStore';
 import { isTauriAvailable } from '../../lib/tauri';
 
-/**
- * Icon mapping for notification types
- */
-const ICONS: Record<NotificationType, typeof AlertCircle> = {
-  info: Info,
-  success: CheckCircle,
-  warning: AlertTriangle,
-  error: AlertCircle,
-};
-
-/**
- * Color classes for notification types (Tokyo Night theme)
- */
-const TYPE_STYLES: Record<NotificationType, { bg: string; border: string; icon: string }> = {
-  info: {
-    bg: 'bg-tokyo-bg-dark',
-    border: 'border-tokyo-blue',
-    icon: 'text-tokyo-blue',
-  },
-  success: {
-    bg: 'bg-tokyo-bg-dark',
-    border: 'border-tokyo-green',
-    icon: 'text-tokyo-green',
-  },
-  warning: {
-    bg: 'bg-tokyo-bg-dark',
-    border: 'border-tokyo-orange',
-    icon: 'text-tokyo-orange',
-  },
-  error: {
-    bg: 'bg-tokyo-bg-dark',
-    border: 'border-tokyo-red',
-    icon: 'text-tokyo-red',
-  },
+const TYPES: Record<NotificationType, { icon: typeof AlertCircle; color: string }> = {
+  info: { icon: Info, color: 'text-tokyo-blue' },
+  success: { icon: CheckCircle, color: 'text-tokyo-green' },
+  warning: { icon: AlertTriangle, color: 'text-tokyo-orange' },
+  error: { icon: AlertCircle, color: 'text-tokyo-red' },
 };
 
 /**
@@ -53,20 +24,14 @@ interface ToastProps {
 }
 
 function Toast({ id, type, title, message, dismissible, onDismiss }: ToastProps) {
-  const styles = TYPE_STYLES[type];
-  const Icon = ICONS[type];
+  const { icon: Icon, color } = TYPES[type];
 
   return (
     <div
-      className={cn(
-        'notification-toast glass-form flex w-full min-w-0 max-w-[420px] items-start gap-3 p-4 rounded-lg border',
-        'animate-slide-in-right',
-        styles.bg,
-        styles.border
-      )}
+      className="notification-toast glass-form flex w-full min-w-0 max-w-[420px] animate-slide-in-right items-start gap-3 p-4"
       role="alert"
     >
-      <Icon className={cn('w-5 h-5 flex-shrink-0 mt-0.5', styles.icon)} />
+      <Icon className={cn('mt-0.5 h-5 w-5 shrink-0', color)} aria-hidden="true" />
       <div className="flex-1 min-w-0">
         <p className="text-sm font-medium text-tokyo-fg">{title}</p>
         <p className="mt-1 text-sm text-tokyo-fg break-words">{message}</p>

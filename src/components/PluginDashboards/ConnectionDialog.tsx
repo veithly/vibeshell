@@ -92,7 +92,7 @@ export function ConnectionDialog({ editing, prefill, onClose, onSaved }: Connect
         role="dialog"
         aria-modal="true"
         aria-label={editing ? t('plugins.dbConn.editTitle') : t('plugins.dbConn.addTitle')}
-        className="glass-dialog glass-form w-full max-w-md p-5"
+        className="responsive-dialog-panel glass-dialog glass-form w-full max-w-md p-5"
         onSubmit={(event) => {
           event.preventDefault();
           void handleSave();

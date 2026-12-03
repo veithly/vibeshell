@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useConfirm } from '../ConfirmDialog/ConfirmationProvider';
 import { useTranslation } from 'react-i18next';
 import { Play, RotateCw, Square } from 'lucide-react';
 import { cn } from '../../lib/utils';
@@ -49,6 +50,7 @@ function parseServices(output: string): ServiceUnit[] {
 
 export function ServicesDashboard({ plugin, sessionId }: { plugin: PluginRecord; sessionId: string }) {
   const { t } = useTranslation();
+  const confirm = useConfirm(sessionId);
   const { run, runningAction, error, clearError } = usePluginAction(plugin.manifest.id, sessionId);
   const [services, setServices] = useState<ServiceUnit[]>([]);
   const [loading, setLoading] = useState(false);
@@ -74,7 +76,7 @@ export function ServicesDashboard({ plugin, sessionId }: { plugin: PluginRecord;
     action: 'start' | 'stop' | 'restart',
     unit: string
   ) => {
-    if (!window.confirm(t('plugins.actionConfirm', { name: `systemctl ${action} ${unit}` }))) {
+    if (!await confirm(t('plugins.actionConfirm', { name: `systemctl ${action} ${unit}` }), { confirmLabel: t(`plugins.services.${action}`) })) {
       return;
     }
     await run(action, { service: unit }, true);

@@ -7,7 +7,7 @@ use std::io;
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
-use std::time::UNIX_EPOCH;
+use std::time::{Duration, Instant, UNIX_EPOCH};
 use tokio::io::AsyncReadExt;
 
 use interprocess::local_socket::traits::{ListenerExt, Stream as StreamTrait};
@@ -22,7 +22,9 @@ use interprocess::os::windows::security_descriptor::{
     AsSecurityDescriptorMutExt as _, SecurityDescriptor,
 };
 
+use super::approval::ApprovalUi;
 use crate::commands::sftp::{SftpEntry, SftpFileContent};
+use crate::mcp::approval::ApprovalRequest;
 use crate::session::SessionManager;
 use crate::sftp::helpers::{
     resolve_remote_path, resolve_remote_upload_path, sftp_delete_path, sftp_mkdir_recursive,
@@ -45,6 +47,9 @@ const SESSION_REAPER_INTERVAL: std::time::Duration = std::time::Duration::from_s
 struct WireRequest<T> {
     #[serde(default)]
     cli: bool,
+    /// Only opted-in clients understand an interim response before the final one.
+    #[serde(default)]
+    approval_progress: bool,
     #[serde(flatten)]
     message: T,
 }
@@ -182,6 +187,10 @@ pub enum IpcMessage {
     PluginData {
         data: serde_json::Value,
     },
+    /// Reuse or create a persistent shell atomically in its owning process.
+    OpenSession {
+        server_name: String,
+    },
     /// Create a new session connecting to the specified server
     CreateSession {
         server_name: String,
@@ -213,6 +222,11 @@ pub enum IpcMessage {
     },
     /// Send input data to a session
     SendInput {
+        session_id: String,
+        data: Vec<u8>,
+    },
+    /// Interactive CLI keystrokes: review submissions without logging no-echo input.
+    SendKeyboardInput {
         session_id: String,
         data: Vec<u8>,
     },
@@ -342,6 +356,9 @@ pub enum IpcMessage {
     SessionList {
         sessions: Vec<IpcSessionInfo>,
     },
+    SessionReused {
+        session_id: String,
+    },
     /// A new session was created
     SessionCreated {
         session_id: String,
@@ -390,6 +407,10 @@ pub enum IpcMessage {
     /// SFTP directory transfer response
     SftpDirectoryTransfer {
         summary: DirectoryTransferSummary,
+    },
+    /// Interim notice, never a decision or an acknowledgement of execution.
+    ApprovalPending {
+        timeout_secs: u64,
     },
     /// Error response
     Error {
@@ -599,7 +620,10 @@ fn cleanup_stale_socket_file(
     endpoint_display: &str,
     endpoint_exists: bool,
 ) -> StaleSocketCleanup {
-    if !is_stale_socket_bind_error(bind_kind, endpoint_exists) {
+    use std::os::unix::fs::FileTypeExt;
+    if !is_stale_socket_bind_error(bind_kind, endpoint_exists)
+        || !fs::symlink_metadata(endpoint_display).is_ok_and(|meta| meta.file_type().is_socket())
+    {
         return StaleSocketCleanup::NotRemoved;
     }
 
@@ -717,6 +741,7 @@ fn redact_for_log(message: &IpcMessage) -> IpcMessage {
         },
         IpcMessage::SendInput { session_id, .. }
         | IpcMessage::SendUserInput { session_id, .. }
+        | IpcMessage::SendKeyboardInput { session_id, .. }
         | IpcMessage::SendSensitiveInput { session_id, .. } => IpcMessage::SendInput {
             session_id: session_id.clone(),
             data: Vec::new(),
@@ -754,6 +779,7 @@ fn redact_for_log(message: &IpcMessage) -> IpcMessage {
 /// IPC handlers (e.g. SSH I/O bridge tasks in `create_with_credentials`)
 /// survive beyond the lifetime of a single IPC request.
 pub struct IpcServer {
+    approvals: ApprovalUi,
     database: Arc<Database>,
     session_manager: Arc<SessionManager>,
     sftp_contexts: Arc<Mutex<std::collections::HashMap<String, SftpContext>>>,
@@ -810,12 +836,26 @@ impl IpcServer {
         }
 
         Self {
+            approvals: ApprovalUi::Unavailable,
             database,
             session_manager,
             sftp_contexts,
             rt_handle,
             _runtime: runtime,
         }
+    }
+
+    pub fn with_desktop_approvals(
+        mut self,
+        manager: Arc<crate::mcp::AgentApprovalManager>,
+    ) -> Self {
+        self.approvals = ApprovalUi::Local(manager);
+        self
+    }
+
+    pub fn with_gateway_approvals(mut self, manifest: PathBuf) -> Self {
+        self.approvals = ApprovalUi::Gateway(manifest);
+        self
     }
 
     /// Get a human-readable description of the socket name for this server.
@@ -905,10 +945,13 @@ impl IpcServer {
                     let sm = self.session_manager.clone();
                     let sftp_contexts = self.sftp_contexts.clone();
                     let rt = self.rt_handle.clone();
+                    let approvals = self.approvals.clone();
 
                     // Handle each connection in a thread
                     std::thread::spawn(move || {
-                        if let Err(e) = Self::handle_connection(stream, db, sm, sftp_contexts, rt) {
+                        if let Err(e) =
+                            Self::handle_connection(stream, db, sm, sftp_contexts, rt, approvals)
+                        {
                             log::error!("[IPC] Connection error: {}", e);
                         }
                     });
@@ -947,6 +990,7 @@ impl IpcServer {
         session_manager: Arc<SessionManager>,
         sftp_contexts: Arc<Mutex<std::collections::HashMap<String, SftpContext>>>,
         rt_handle: tokio::runtime::Handle,
+        approvals: ApprovalUi,
     ) -> Result<()> {
         let mut reader = BufReader::new(&stream);
         let mut writer = &stream;
@@ -957,7 +1001,14 @@ impl IpcServer {
             .read_line(&mut line)
             .context("Failed to read IPC message")?;
 
-        let WireRequest { cli, message }: WireRequest<IpcMessage> =
+        if line.is_empty() {
+            return Ok(());
+        } // A reachability probe opens and closes the socket.
+        let WireRequest {
+            cli,
+            approval_progress,
+            message,
+        }: WireRequest<IpcMessage> =
             serde_json::from_str(line.trim()).context("Failed to parse IPC message")?;
 
         log::debug!("[IPC] Received: {:?}", redact_for_log(&message));
@@ -989,6 +1040,9 @@ impl IpcServer {
             session_manager,
             sftp_contexts,
             &rt_handle,
+            &|request| {
+                Self::wait_for_approval(&stream, &rt_handle, &approvals, request, approval_progress)
+            },
         );
 
         // Send response
@@ -1000,6 +1054,58 @@ impl IpcServer {
         writer.flush()?;
 
         Ok(())
+    }
+
+    fn wait_for_approval(
+        stream: &interprocess::local_socket::Stream,
+        rt: &tokio::runtime::Handle,
+        ui: &ApprovalUi,
+        request: ApprovalRequest,
+        progress: bool,
+    ) -> Result<(), String> {
+        let cancelled = "Approval cancelled: requesting client disconnected; no command was sent.";
+        // Windows probes with PeekNamedPipe; changing wait mode while either
+        // side still has I/O queued can fail with ERROR_PIPE_BUSY.
+        #[cfg(not(windows))]
+        stream.set_nonblocking(true).map_err(|_| cancelled)?;
+        // The request is a single line. EOF (or any further input) withdraws it.
+        // Check again after a decision so a departed requester cannot leave a
+        // command behind for the next person who opens the dialog.
+        #[cfg(windows)]
+        let connected = || matches!(pipe_bytes_available(stream), Ok(0));
+        #[cfg(not(windows))]
+        let connected = || {
+            std::io::Read::read(&mut &*stream, &mut [0u8]).is_err_and(|e| {
+                matches!(
+                    e.kind(),
+                    io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
+                )
+            })
+        };
+        let result = rt.block_on(async {
+            let decision = ui.request(request);
+            tokio::pin!(decision);
+            let tick = Duration::from_millis(100);
+            let mut check = tokio::time::interval_at(tokio::time::Instant::now() + tick, tick);
+            let mut notify = progress;
+            loop {
+                tokio::select! { biased;
+                    result = &mut decision => return if connected() { result } else { Err(cancelled.into()) },
+                    _ = check.tick() => {
+                        if !connected() { return Err(cancelled.into()); }
+                        // Immediate decisions (no GUI, auto-confirm) need no waiting notice.
+                        if notify {
+                            let notice = IpcMessage::ApprovalPending { timeout_secs: super::approval::WAIT.as_secs() };
+                            writeln!(&*stream, "{}", serde_json::to_string(&notice).unwrap()).map_err(|_| cancelled)?;
+                            notify = false;
+                        }
+                    }
+                }
+            }
+        });
+        #[cfg(not(windows))]
+        stream.set_nonblocking(false).map_err(|_| cancelled)?;
+        result
     }
 
     /// Handle a streaming attach session.
@@ -1173,32 +1279,48 @@ impl IpcServer {
         session_manager: Arc<SessionManager>,
         sftp_contexts: Arc<Mutex<std::collections::HashMap<String, SftpContext>>>,
         rt: &tokio::runtime::Handle,
+        review: &dyn Fn(ApprovalRequest) -> Result<(), String>,
     ) -> IpcMessage {
         use crate::mcp::server::{AgentActivityEvent, AgentActivityStatus};
+        let keyboard = matches!(&message, IpcMessage::SendKeyboardInput { .. })
+            || (cli && matches!(&message, IpcMessage::SendUserInput { .. })); // older interactive CLI
         if let IpcMessage::SendUserInput { session_id, data } = &message {
-            return match rt.block_on(session_manager.send_keyboard_input(session_id, data, cli)) {
-                Ok(()) => IpcMessage::Ok,
-                Err(error) => IpcMessage::Error {
-                    message: error.to_string(),
-                },
-            };
+            if !keyboard {
+                return match rt.block_on(session_manager.send_keyboard_input(session_id, data)) {
+                    Ok(()) => IpcMessage::Ok,
+                    Err(error) => IpcMessage::Error {
+                        message: error.to_string(),
+                    },
+                };
+            }
         }
         let sensitive = matches!(&message, IpcMessage::SendSensitiveInput { .. });
         let message = match message {
-            IpcMessage::SendSensitiveInput { session_id, data } => {
+            IpcMessage::SendKeyboardInput { session_id, data }
+            | IpcMessage::SendUserInput { session_id, data }
+            | IpcMessage::SendSensitiveInput { session_id, data } => {
                 IpcMessage::SendInput { session_id, data }
             }
             other => other,
         };
         let mut input_guard = None;
         let mut checkpoint = None;
-        let mut denied = None;
+        let mut approval = None;
         let mut decorate = false;
+        let mut keyboard_write = None;
         let mut descriptions: Vec<(String, Option<String>, String)> = Vec::new();
         match &message {
             IpcMessage::SendInput { session_id, data } => {
-                input_guard =
-                    Some(rt.block_on(session_manager.agent_input_tracker.lock_session(session_id)));
+                let keyboard_session = if keyboard {
+                    let Some(session) = rt.block_on(session_manager.get(session_id)) else {
+                        return IpcMessage::Error { message: format!("Session not found: {session_id}") };
+                    };
+                    Some(session)
+                } else { None };
+                input_guard = match rt.block_on(session_manager.agent_input_tracker.lock_for_input(session_id)) {
+                    Ok(guard) => Some(guard),
+                    Err(error) => return IpcMessage::Error { message: error.to_string() },
+                };
                 let (saved, commands, redact) = rt.block_on(
                     session_manager
                         .agent_input_tracker
@@ -1220,7 +1342,7 @@ impl IpcServer {
                             .flatten()
                             .as_deref(),
                     );
-                    if commands.is_empty() && !data.is_empty() {
+                    if !keyboard && commands.is_empty() && !data.is_empty() {
                         descriptions.push(("cli.input_pending".into(), Some(session_id.clone()),
                             if redact { "[sensitive input omitted]".into() } else {
                                 String::from_utf8_lossy(data).chars().flat_map(|ch| ch.escape_debug()).collect()
@@ -1233,29 +1355,30 @@ impl IpcServer {
                     let submitted = raw.strip_suffix('\n').or_else(||raw.strip_suffix('\r'));
                     let complete = !redact && !commands.is_empty() && commands.iter().all(|c| c.is_verifiable)
                         && submitted.is_some_and(|text| text.lines().map(str::trim).filter(|s| !s.is_empty()).eq(commands.iter().map(|c| c.command.as_str())));
-                    if let Some(text) = submitted.filter(|_| complete) {
+                    if let Some(text) = submitted.filter(|_| !keyboard && complete) {
                         descriptions.push(("cli.input".into(), Some(session_id.clone()), text.to_owned()));
                     }
-                    for command in commands {
-                        if config.enabled
-                            && (!command.is_verifiable
-                                || crate::mcp::guard::classify_command(&command.command, &config)
-                                    .requires_approval)
-                        {
-                            denied = Some("Terminal command requires approval in the VibeShell Agent Gateway; no input was sent".to_string());
+                    let reasons = super::approval::input_reasons(&config, &commands, redact || keyboard);
+                    if !reasons.is_empty() {
+                        let echo = keyboard_session.as_ref().map(|session| rt.block_on(session.replay_output()).concat());
+                        let preview = super::approval::input_preview(&commands, &raw, submitted.filter(|_| complete), redact, echo.as_deref());
+                        if keyboard {
+                            descriptions.push(("cli.input_review".into(), Some(session_id.clone()), preview.clone()));
                         }
-                        if complete { continue; }
-                        descriptions.push((
-                            "cli.input".into(),
-                            Some(session_id.clone()),
-                            if redact {
-                                "[sensitive input omitted]".into()
-                            } else if !command.is_verifiable {
-                                "Interactive input (final command unavailable)".into()
-                            } else {
-                                command.command
-                            },
-                        ));
+                        approval = Some(ApprovalRequest {
+                            tool: if cli { "cli.input" } else { "ipc.input" }.into(),
+                            session_id: Some(session_id.clone()), command: preview, reasons,
+                        });
+                    }
+                    if let Some(session) = keyboard_session {
+                        keyboard_write = Some((session, commands, redact));
+                    } else if !complete {
+                        for command in commands {
+                            let summary = if redact { "[sensitive input omitted]".into() }
+                                else if !command.is_verifiable { "Interactive input (final command unavailable)".into() }
+                                else { command.command };
+                            descriptions.push(("cli.input".into(), Some(session_id.clone()), summary));
+                        }
                     }
                 }
             }
@@ -1263,7 +1386,16 @@ impl IpcServer {
                 session_id,
                 command,
                 ..
-            } | IpcMessage::ExecQuickCommand {session_id, command} => descriptions.push(("cli.exec".into(), Some(session_id.clone()), command.clone())),
+            } | IpcMessage::ExecQuickCommand {session_id, command} => {
+                let config = crate::mcp::GuardConfig::from_stored_json(database.get_setting(crate::mcp::guard::GUARD_CONFIG_KEY).ok().flatten().as_deref());
+                if config.enabled && config.require_for_exec {
+                    let risk = crate::mcp::guard::classify_command(command, &config);
+                    if risk.requires_approval {
+                        approval = Some(ApprovalRequest { tool: if cli { "cli.exec" } else { "ipc.exec" }.into(), session_id: Some(session_id.clone()), command: command.clone(), reasons: risk.reasons });
+                    }
+                }
+                descriptions.push(("cli.exec".into(), Some(session_id.clone()), command.clone()));
+            },
             IpcMessage::ListSessions if cli => descriptions.push(("cli.sessions".into(), None, "List sessions".into())),
             IpcMessage::SessionService { request: crate::ipc::runtime_services::RuntimeRequest::ContainerList { parent_session_id } } if cli => descriptions.push(("cli.container_list".into(), Some(parent_session_id.clone()), "List Docker containers".into())),
             IpcMessage::SessionService { request: crate::ipc::runtime_services::RuntimeRequest::ContainerOpen { request } } if cli => descriptions.push(("cli.container_open".into(), Some(request.parent_session_id.clone()), format!("Open container {}", request.container))),
@@ -1277,7 +1409,8 @@ impl IpcServer {
             IpcMessage::SftpInit { session_id } if cli => descriptions.push(("cli.sftp_init".into(), Some(session_id.clone()), "Open SFTP".into())),
             IpcMessage::SftpPwd { session_id } if cli => descriptions.push(("cli.sftp_pwd".into(), Some(session_id.clone()), "Print working directory".into())),
             IpcMessage::SftpStat { session_id, path } if cli => descriptions.push(("cli.sftp_stat".into(), Some(session_id.clone()), path.clone())),
-            IpcMessage::CreateSession { server_name }
+            IpcMessage::OpenSession { server_name }
+            | IpcMessage::CreateSession { server_name }
             | IpcMessage::CreateSessionWithCredentials { server_name, .. } => {
                 descriptions.push(("cli.session_create".into(), None, server_name.clone()))
             }
@@ -1330,8 +1463,32 @@ impl IpcServer {
                 return IpcMessage::Error { message: format!("Operation was not executed because its audit record could not be saved: {error}") };
             }
         }
-        let response = if let Some(message) = denied {
+        let response = if let Err(message) = approval
+            .map(|request| {
+                if request
+                    .session_id
+                    .as_ref()
+                    .is_some_and(|id| rt.block_on(session_manager.get(id)).is_none())
+                {
+                    return Err("Session no longer exists; no command was sent.".into());
+                }
+                review(request)
+            })
+            .transpose()
+        {
             IpcMessage::Error { message }
+        } else if let Some((session, commands, sensitive)) = keyboard_write {
+            let IpcMessage::SendInput { data, .. } = &message else {
+                unreachable!()
+            };
+            match rt.block_on(
+                session_manager.write_keyboard_input(&session, data, commands, sensitive, true),
+            ) {
+                Ok(()) => IpcMessage::Ok,
+                Err(error) => IpcMessage::Error {
+                    message: error.to_string(),
+                },
+            }
         } else {
             if decorate {
                 if let IpcMessage::SendInput { session_id, data } = &message {
@@ -1361,7 +1518,15 @@ impl IpcServer {
                 AgentActivityStatus::Succeeded
             };
             event.timestamp = chrono::Utc::now().timestamp_millis();
-            if let IpcMessage::SessionCreated { session_id } = &response {
+            if let IpcMessage::SessionReused { session_id } = &response {
+                event.tool = if cli {
+                    "cli.session_reuse"
+                } else {
+                    "ipc.session_reuse"
+                }
+                .into();
+                event.session_id = Some(session_id.clone());
+            } else if let IpcMessage::SessionCreated { session_id } = &response {
                 event.session_id = Some(session_id.clone());
             }
             if let Err(error) = database.activity_record_origin(event, cli.then_some("cli")) {
@@ -1378,7 +1543,7 @@ impl IpcServer {
         sftp_contexts: Arc<Mutex<std::collections::HashMap<String, SftpContext>>>,
         rt: &tokio::runtime::Handle,
     ) -> IpcMessage {
-        // Normalize both exec entry points into the same approval gate.
+        // Both exec entry points have already passed the same gate in handle_message.
         let quick = matches!(&message, IpcMessage::ExecQuickCommand { .. });
         let message = match message {
             IpcMessage::ExecQuickCommand {
@@ -1535,6 +1700,19 @@ impl IpcServer {
                 });
                 IpcMessage::SessionList { sessions }
             }
+            IpcMessage::OpenSession { server_name } => {
+                match rt.block_on(session_manager.open_saved(&server_name)) {
+                    Ok((session, true)) => IpcMessage::SessionReused {
+                        session_id: session.id.clone(),
+                    },
+                    Ok((session, false)) => IpcMessage::SessionCreated {
+                        session_id: session.id.clone(),
+                    },
+                    Err(error) => IpcMessage::Error {
+                        message: format!("Failed to connect: {error}"),
+                    },
+                }
+            }
             IpcMessage::CreateSession { server_name } => {
                 match rt.block_on(
                     session_manager
@@ -1654,34 +1832,6 @@ impl IpcServer {
                 command,
                 stdin,
             } => {
-                // IPC callers have no approval UI. Apply the same command-risk
-                // classification the MCP agent gateway uses and fail closed on
-                // risky commands instead of executing them unattended.
-                let guard_cfg = {
-                    let stored = database
-                        .get_setting(crate::mcp::guard::GUARD_CONFIG_KEY)
-                        .ok()
-                        .flatten();
-                    crate::mcp::guard::GuardConfig::from_stored_json(stored.as_deref())
-                };
-                if guard_cfg.enabled && guard_cfg.require_for_exec {
-                    let decision = crate::mcp::guard::classify_command(&command, &guard_cfg);
-                    if decision.requires_approval {
-                        log::warn!(
-                            "[IPC] Blocked ExecCommand on session {} (requires approval): {}",
-                            session_id,
-                            decision.reasons.join("; ")
-                        );
-                        return IpcMessage::Error {
-                            message: format!(
-                                "Command requires user approval, but no approval UI is \
-                                 available over IPC. Blocked for safety: {}",
-                                decision.reasons.join("; ")
-                            ),
-                        };
-                    }
-                }
-
                 match rt.block_on(async {
                     let session = session_manager
                         .get(&session_id)
@@ -2279,6 +2429,33 @@ fn mime_type(path: &str) -> String {
     .to_string()
 }
 
+// Peek without consuming data or changing the pipe's blocking mode. An idle
+// connected pipe reports zero bytes; a disconnected pipe returns an error.
+#[cfg(windows)]
+fn pipe_bytes_available(stream: &interprocess::local_socket::Stream) -> io::Result<u32> {
+    use std::os::windows::io::{AsHandle, AsRawHandle};
+    use std::ptr::null_mut;
+    use windows_sys::Win32::System::Pipes::PeekNamedPipe;
+    let interprocess::local_socket::Stream::NamedPipe(pipe) = stream;
+    let mut available = 0;
+    // SAFETY: the borrowed pipe stays alive and only `available` is written.
+    let ok = unsafe {
+        PeekNamedPipe(
+            pipe.as_handle().as_raw_handle(),
+            null_mut(),
+            0,
+            null_mut(),
+            &mut available,
+            null_mut(),
+        )
+    };
+    if ok == 0 {
+        Err(io::Error::last_os_error())
+    } else {
+        Ok(available)
+    }
+}
+
 /// IPC client used by the CLI to communicate with the GUI.
 ///
 /// The CLI uses this client to send commands to the GUI server
@@ -2317,30 +2494,22 @@ impl IpcClient {
             .with_context(Self::connect_error_message)
     }
 
-    #[cfg_attr(windows, allow(dead_code))]
-    fn classify_non_windows_probe(
-        connect_kind: io::ErrorKind,
-        bind_outcome: std::result::Result<(), io::ErrorKind>,
-        endpoint_exists: bool,
-    ) -> IpcEndpointStatus {
-        match bind_outcome {
-            Ok(()) => IpcEndpointStatus::NotRunning,
-            Err(io::ErrorKind::AddrInUse | io::ErrorKind::PermissionDenied) => {
-                IpcEndpointStatus::Occupied
-            }
-            Err(_) => {
-                if endpoint_exists
-                    || !matches!(
-                        connect_kind,
-                        io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused
-                    )
-                {
-                    IpcEndpointStatus::Occupied
-                } else {
-                    IpcEndpointStatus::NotRunning
+    #[cfg(not(windows))]
+    fn classify_unix_probe(kind: io::ErrorKind, path: &Path) -> IpcEndpointStatus {
+        use std::os::unix::fs::FileTypeExt;
+        if matches!(
+            kind,
+            io::ErrorKind::ConnectionRefused | io::ErrorKind::NotFound
+        ) {
+            match fs::symlink_metadata(path) {
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                    return IpcEndpointStatus::NotRunning
                 }
+                Ok(meta) if meta.file_type().is_socket() => return IpcEndpointStatus::NotRunning,
+                _ => (),
             }
         }
+        IpcEndpointStatus::Occupied
     }
 
     fn probe_endpoint() -> Result<IpcEndpointStatus> {
@@ -2353,101 +2522,20 @@ impl IpcClient {
             Err(connect_err) => {
                 #[cfg(windows)]
                 {
-                    let bind_check = get_socket_name()
-                        .context("Failed to create namespaced socket name for probe")?;
-                    match ListenerOptions::new().name(bind_check).create_sync() {
-                        Ok(listener) => {
-                            drop(listener);
-                            Ok(IpcEndpointStatus::NotRunning)
-                        }
-                        Err(bind_err)
-                            if matches!(
-                                bind_err.kind(),
-                                io::ErrorKind::PermissionDenied | io::ErrorKind::AddrInUse
-                            ) =>
-                        {
-                            log::warn!(
-                                "[IPC] Endpoint probe connect failed with {:?}, bind check failed with {:?} on {}",
-                                connect_err.kind(),
-                                bind_err.kind(),
-                                socket_name_display()
-                            );
-                            Ok(IpcEndpointStatus::Occupied)
-                        }
-                        Err(bind_err) => {
-                            log::debug!(
-                                "[IPC] Endpoint probe connect failed with {:?}, bind check failed with {:?} on {}",
-                                connect_err.kind(),
-                                bind_err.kind(),
-                                socket_name_display()
-                            );
-                            Ok(IpcEndpointStatus::NotRunning)
-                        }
-                    }
+                    Ok(if connect_err.kind() == io::ErrorKind::NotFound {
+                        IpcEndpointStatus::NotRunning
+                    } else {
+                        IpcEndpointStatus::Occupied
+                    })
                 }
                 #[cfg(not(windows))]
                 {
-                    let endpoint_display = socket_name_display();
-                    let endpoint_exists = Path::new(&endpoint_display).exists();
-
-                    let mut bind_outcome = match get_socket_name()
-                        .context("Failed to create filesystem socket name for probe")
-                        .and_then(|bind_check| {
-                            ListenerOptions::new()
-                                .name(bind_check)
-                                .create_sync()
-                                .map(|listener| {
-                                    drop(listener);
-                                    let _ = fs::remove_file(&endpoint_display);
-                                })
-                                .map_err(anyhow::Error::from)
-                        }) {
-                        Ok(()) => Ok(()),
-                        Err(bind_err) => Err(bind_err
-                            .downcast_ref::<io::Error>()
-                            .map(|err| err.kind())
-                            .unwrap_or(io::ErrorKind::Other)),
-                    };
-
-                    if let Err(bind_kind) = bind_outcome {
-                        match cleanup_stale_socket_file(
-                            bind_kind,
-                            &endpoint_display,
-                            endpoint_exists,
-                        ) {
-                            StaleSocketCleanup::Removed => {
-                                bind_outcome = Ok(());
-                            }
-                            StaleSocketCleanup::BecameReachable => {
-                                return Ok(IpcEndpointStatus::Reachable);
-                            }
-                            StaleSocketCleanup::NotRemoved => {}
-                        }
-                    }
-
-                    let status = Self::classify_non_windows_probe(
+                    // A temporary probe listener can fool a simultaneous CLI
+                    // into sending a command to an endpoint that cannot reply.
+                    Ok(Self::classify_unix_probe(
                         connect_err.kind(),
-                        bind_outcome,
-                        endpoint_exists,
-                    );
-
-                    if status == IpcEndpointStatus::Occupied {
-                        log::warn!(
-                            "[IPC] Endpoint probe connect failed with {:?}, endpoint_exists={}, classified as occupied on {}",
-                            connect_err.kind(),
-                            endpoint_exists,
-                            endpoint_display
-                        );
-                    } else {
-                        log::debug!(
-                            "[IPC] Endpoint probe connect failed with {:?}, endpoint_exists={}, classified as not running on {}",
-                            connect_err.kind(),
-                            endpoint_exists,
-                            endpoint_display
-                        );
-                    }
-
-                    Ok(status)
+                        &socket_file_path()?,
+                    ))
                 }
             }
         }
@@ -2478,31 +2566,127 @@ impl IpcClient {
                     root_kind,
                     err
                 );
-                IpcEndpointStatus::NotRunning
+                IpcEndpointStatus::Occupied
             }
         }
     }
 
     /// Send a message to the IPC server and wait for a response.
     ///
-    /// This is the primary method for CLI-GUI communication.
-    /// Returns an error if the GUI is not running.
+    /// Works with either the desktop or daemon as service owner.
     pub fn send(message: &IpcMessage) -> Result<IpcMessage> {
         Self::send_with_origin(message, false)
     }
 
     pub fn send_with_origin(message: &IpcMessage, cli: bool) -> Result<IpcMessage> {
         let mut reader = Self::stream_with_origin(message, cli)?;
-        let mut response_line = String::new();
-        reader
-            .read_line(&mut response_line)
-            .context("Failed to read IPC response")?;
+        // Bound control and command waits without imposing a short command
+        // deadline on a legitimate, long-running SFTP transfer.
+        let timeout = match message {
+            IpcMessage::ListSessions | IpcMessage::ListServers | IpcMessage::Resize { .. } => {
+                Some(Duration::from_secs(5))
+            }
+            IpcMessage::SendInput { .. }
+            | IpcMessage::SendSensitiveInput { .. }
+            | IpcMessage::SendUserInput { .. }
+            | IpcMessage::SendKeyboardInput { .. }
+            | IpcMessage::ExecQuickCommand { .. } => {
+                Some(super::approval::WAIT + Duration::from_secs(30))
+            }
+            IpcMessage::ExecCommand { .. }
+            | IpcMessage::OpenSession { .. }
+            | IpcMessage::CreateSession { .. } => Some(Duration::from_secs(420)),
+            _ => None,
+        };
+        let deadline = timeout.map(|duration| Instant::now() + duration);
+        loop {
+            match Self::read_response(&mut reader, deadline)? {
+                IpcMessage::ApprovalPending { timeout_secs } if cli => eprintln!("Waiting for approval in VibeShell desktop (up to {timeout_secs}s). Keep this session; do not retry or open another window."),
+                response => return Ok(response),
+            }
+        }
+    }
 
-        // Deserialize the response
-        let response: IpcMessage =
-            serde_json::from_str(response_line.trim()).context("Failed to parse IPC response")?;
+    pub fn read_attach_ack(
+        reader: &mut BufReader<interprocess::local_socket::Stream>,
+    ) -> Result<()> {
+        match Self::read_response(reader, Some(Instant::now() + Duration::from_secs(5)))? {
+            IpcMessage::Ok => Ok(()),
+            IpcMessage::Error { message } => anyhow::bail!("Failed to attach: {message}"),
+            _ => anyhow::bail!("Unexpected terminal attach response"),
+        }
+    }
 
-        Ok(response)
+    fn read_response(
+        reader: &mut BufReader<interprocess::local_socket::Stream>,
+        deadline: Option<Instant>,
+    ) -> Result<IpcMessage> {
+        let mut line = Vec::new();
+        #[cfg(not(windows))]
+        if deadline.is_some() {
+            reader.get_ref().set_nonblocking(true)?;
+        }
+        loop {
+            if deadline.is_some_and(|until| Instant::now() >= until) {
+                anyhow::bail!("VibeShell service did not reply in time. Check the existing session; execution status is unknown. Do not replay the command or open another window.");
+            }
+            // A timed Windows read must not switch pipe mode after sending the
+            // request. This reader owns the receive side: once peek reports
+            // data, one fill_buf can read it without waiting for a whole line.
+            #[cfg(windows)]
+            if deadline.is_some() && reader.buffer().is_empty() {
+                let available = pipe_bytes_available(reader.get_ref())
+                    .context("Service unavailable before replying; do not replay a command with unknown status")?;
+                if available == 0 {
+                    std::thread::sleep(Duration::from_millis(10));
+                    continue;
+                }
+            }
+            let bytes = match reader.fill_buf() {
+                Ok([]) => anyhow::bail!("Service closed before replying; update CLI and service together. Do not replay a command with unknown status."),
+                Ok(bytes) => bytes,
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(e) if deadline.is_some() && e.kind() == io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(Duration::from_millis(10));
+                    continue;
+                }
+                Err(e) => return Err(e).context("Failed to read IPC response"),
+            };
+            let newline = bytes.iter().position(|&b| b == b'\n');
+            let count = newline.map_or(bytes.len(), |i| i + 1);
+            line.extend_from_slice(&bytes[..count]);
+            reader.consume(count);
+            if newline.is_some() {
+                break;
+            }
+        }
+        #[cfg(not(windows))]
+        if deadline.is_some() {
+            reader.get_ref().set_nonblocking(false)?;
+        }
+        serde_json::from_slice(&line).context("Failed to parse IPC response")
+    }
+
+    /// Cross-process startup election; the OS releases the lock even on a crash.
+    pub fn startup_lock() -> Result<std::fs::File> {
+        #[cfg(not(windows))]
+        let path = socket_file_path()?.as_os_str().to_os_string();
+        #[cfg(windows)]
+        let path = {
+            let dir = directories::ProjectDirs::from("com", "vibeshell", "VibeShell")
+                .context("Missing local data directory")?;
+            std::fs::create_dir_all(dir.data_local_dir())?;
+            dir.data_local_dir().join("daemon").into_os_string()
+        };
+        let mut path = path;
+        path.push(".start.lock");
+        std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(path)
+            .context("Cannot open daemon startup lock")
     }
 
     /// Open a persistent IPC connection and send a message.
@@ -2521,14 +2705,16 @@ impl IpcClient {
     ) -> Result<BufReader<interprocess::local_socket::Stream>> {
         let mut stream = Self::connect_stream()?;
 
-        let mut json = serde_json::to_string(&WireRequest { cli, message })
-            .context("Failed to serialize IPC message")?;
+        let mut json = serde_json::to_string(&WireRequest {
+            cli,
+            approval_progress: cli,
+            message,
+        })
+        .context("Failed to serialize IPC message")?;
         json.push('\n');
         stream
             .write_all(json.as_bytes())
             .context("Failed to send IPC message")?;
-        stream.flush().context("Failed to flush IPC stream")?;
-
         Ok(BufReader::new(stream))
     }
 
@@ -2576,6 +2762,35 @@ mod tests {
     }
 
     #[test]
+    fn closed_session_never_leaves_a_cli_approval_prompt() {
+        let temp = tempfile::tempdir().unwrap();
+        let db = Arc::new(Database::new_at(temp.path().join("guard.db")).unwrap());
+        db.set_setting(
+            crate::mcp::guard::GUARD_CONFIG_KEY,
+            r#"{"customPatterns":["review-fixture"]}"#,
+        )
+        .unwrap();
+        let manager = Arc::new(SessionManager::new(db.clone()));
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let response = IpcServer::handle_message(
+            IpcMessage::SendInput {
+                session_id: "fixture".into(),
+                data: b"printf review-fixture\n".to_vec(),
+            },
+            true,
+            db,
+            manager,
+            Arc::new(Mutex::new(Default::default())),
+            runtime.handle(),
+            &|_| panic!("unexpected review for a closed session"),
+        );
+        assert!(
+            matches!(&response, IpcMessage::Error { message } if message.contains("no longer exists")),
+            "{response:?}"
+        );
+    }
+
+    #[test]
     fn missing_saved_credentials_never_create_a_phantom_session() {
         let directory = tempfile::tempdir().unwrap();
         let database = Arc::new(Database::new_at(directory.path().join("test.db")).unwrap());
@@ -2590,6 +2805,7 @@ mod tests {
             manager.clone(),
             Arc::new(Mutex::new(std::collections::HashMap::new())),
             runtime.handle(),
+            &|_| panic!("unexpected approval"),
         );
         assert!(
             matches!(response, IpcMessage::Error { message } if message.contains("No saved credentials"))
@@ -2610,7 +2826,12 @@ mod tests {
                 stdin: None,
             };
             let wire = if cli {
-                serde_json::to_string(&WireRequest { cli, message: &msg }).unwrap()
+                serde_json::to_string(&WireRequest {
+                    cli,
+                    approval_progress: false,
+                    message: &msg,
+                })
+                .unwrap()
             } else {
                 serde_json::to_string(&msg).unwrap()
             };
@@ -2623,6 +2844,7 @@ mod tests {
                 manager.clone(),
                 Arc::new(Mutex::new(Default::default())),
                 runtime.handle(),
+                &|_| panic!("unexpected approval"),
             );
         }
         assert_eq!(db.agent_activity_list(None, None, 20).unwrap().len(), 4);
@@ -2858,6 +3080,7 @@ mod tests {
                 manager.clone(),
                 contexts.clone(),
                 runtime.handle(),
+                &|_| panic!("unexpected approval"),
             )
         };
         for _ in 0..2 {
@@ -2944,6 +3167,7 @@ mod tests {
                 manager.clone(),
                 contexts.clone(),
                 runtime.handle(),
+                &|_| panic!("unexpected approval"),
             )
         };
         let spec = crate::commands::server::AddServerSpec {
@@ -3060,39 +3284,33 @@ mod tests {
         let _ = IpcClient::is_server_running();
     }
 
+    #[cfg(not(windows))]
     #[test]
-    fn test_non_windows_probe_classifies_occupied_when_bind_in_use() {
-        let status = IpcClient::classify_non_windows_probe(
-            io::ErrorKind::ConnectionRefused,
-            Err(io::ErrorKind::AddrInUse),
-            true,
+    fn unix_probe_never_claims_or_removes_an_endpoint() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("probe.sock");
+        assert_eq!(
+            IpcClient::classify_unix_probe(io::ErrorKind::NotFound, &path),
+            IpcEndpointStatus::NotRunning
         );
-        assert_eq!(status, IpcEndpointStatus::Occupied);
-    }
-
-    #[test]
-    fn test_non_windows_probe_classifies_not_running_when_bind_succeeds() {
-        let status = IpcClient::classify_non_windows_probe(io::ErrorKind::NotFound, Ok(()), false);
-        assert_eq!(status, IpcEndpointStatus::NotRunning);
-    }
-    #[test]
-    fn test_non_windows_probe_classifies_occupied_when_bind_permission_denied() {
-        let status = IpcClient::classify_non_windows_probe(
-            io::ErrorKind::NotFound,
-            Err(io::ErrorKind::PermissionDenied),
-            false,
+        assert!(!path.exists());
+        fs::write(&path, "occupied").unwrap();
+        assert_eq!(
+            IpcClient::classify_unix_probe(io::ErrorKind::ConnectionRefused, &path),
+            IpcEndpointStatus::Occupied
         );
-        assert_eq!(status, IpcEndpointStatus::Occupied);
-    }
-
-    #[test]
-    fn test_non_windows_probe_classifies_occupied_when_bind_other_and_endpoint_exists() {
-        let status = IpcClient::classify_non_windows_probe(
-            io::ErrorKind::ConnectionRefused,
-            Err(io::ErrorKind::Other),
-            true,
+        assert_eq!(fs::read_to_string(&path).unwrap(), "occupied");
+        fs::remove_file(&path).unwrap();
+        drop(std::os::unix::net::UnixListener::bind(&path).unwrap());
+        assert_eq!(
+            IpcClient::classify_unix_probe(io::ErrorKind::ConnectionRefused, &path),
+            IpcEndpointStatus::NotRunning
         );
-        assert_eq!(status, IpcEndpointStatus::Occupied);
+        assert!(path.exists()); // Only the service may clean a stale socket.
+        assert_eq!(
+            IpcClient::classify_unix_probe(io::ErrorKind::PermissionDenied, &path),
+            IpcEndpointStatus::Occupied
+        );
     }
 
     #[cfg(not(windows))]
@@ -3120,6 +3338,10 @@ mod tests {
         assert!(!is_recoverable_listener_error(&err));
     }
 }
+
+#[cfg(test)]
+#[path = "approval_test.rs"]
+mod approval_test;
 
 #[cfg(test)]
 #[path = "shared_session_test.rs"]

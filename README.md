@@ -53,7 +53,7 @@ For protocol-level integrations, a local **MCP gateway** also exposes session, f
 
 History distinguishes **User** input from **Agent (CLI)** operations by color, with a link back to each session. Agent-created connections become separate tabs without taking focus away from your work. Start investigating yourself, ask an agent to continue, then pick up the same terminal when you need to.
 
-Guarded Gateway operations that require confirmation enter an approval flow. Independent MCP and plugin execution is distinct from the shared interactive shell; see the [collaboration guide](docs/AGENT_COLLABORATION.md) for context and permission rules.
+When a CLI command needs approval, review it in the existing desktop window. Without a desktop or a decision within 60 seconds, the command is not sent. Keep the same session instead of retrying in a new tab. See the [collaboration guide](docs/AGENT_COLLABORATION.md) for Gateway approvals and how independent MCP/plugin execution differs from the shared shell.
 
 ### Keep coding agents, terminals and code review together
 

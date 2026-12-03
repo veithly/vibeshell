@@ -109,6 +109,9 @@ pub struct SessionManager {
     pub agent_input_tracker: Arc<crate::mcp::SharedAgentInputTracker>,
     pub(crate) local_shell_manager: std::sync::OnceLock<Arc<crate::local_shell::LocalShellManager>>,
     sessions: Arc<RwLock<HashMap<String, Arc<Session>>>>,
+    // Only implicit opens for the same profile contend. Never lock the session
+    // list across an SSH handshake or block connections to other servers.
+    opening: std::sync::Mutex<HashMap<String, std::sync::Weak<tokio::sync::Mutex<()>>>>,
     database: Arc<Database>,
     /// Optional collaborators for backend lifecycle closure: every session
     /// teardown path (session_kill, session_kill_all, delete_server, idle
@@ -123,18 +126,41 @@ pub struct SessionManager {
 }
 
 impl SessionManager {
-    /// Both desktop ownership modes and interactive CLI attach arrive here.
-    /// The submitter of Enter owns the row; guard state is shared by the PTY.
-    pub async fn send_keyboard_input(&self, id: &str, data: &[u8], cli: bool) -> Result<()> {
+    /// Human keyboard input shares tracker state with reviewed CLI input.
+    pub async fn send_keyboard_input(&self, id: &str, data: &[u8]) -> Result<()> {
         let session = self
             .get(id)
             .await
             .ok_or_else(|| anyhow!("Session not found: {id}"))?;
-        let _guard = self.agent_input_tracker.lock_session(id).await;
+        let _guard = self
+            .agent_input_tracker
+            .lock_for_input(id)
+            .await
+            .map_err(anyhow::Error::msg)?;
         let (checkpoint, commands, sensitive) = self
             .agent_input_tracker
             .checkpoint_and_observe_sensitive(id, &String::from_utf8_lossy(data), &[], false, false)
             .await;
+        if let Err(error) = self
+            .write_keyboard_input(&session, data, commands, sensitive, false)
+            .await
+        {
+            self.agent_input_tracker.restore(checkpoint).await;
+            return Err(error);
+        }
+        Ok(())
+    }
+
+    /// Caller holds the tracker lock and rolls back on failure. CLI keystrokes
+    /// reach this point only after review; keep no-echo input out of history.
+    pub(crate) async fn write_keyboard_input(
+        &self,
+        session: &Session,
+        data: &[u8],
+        commands: Vec<crate::mcp::guard::TrackedAgentCommand>,
+        sensitive: bool,
+        cli: bool,
+    ) -> Result<()> {
         // Never turn a password prompt / no-echo input into stored command text.
         // Only retain human-typed text corroborated by the PTY's own echo.
         let echo = if !commands.is_empty() && !sensitive {
@@ -145,15 +171,12 @@ impl SessionManager {
         if cli && !sensitive {
             session.mark_cli_typing(data);
         }
-        if let Err(error) = session.write_to_ssh(data).await {
-            self.agent_input_tracker.restore(checkpoint).await;
-            return Err(error);
-        }
+        session.write_to_ssh(data).await?;
         if commands.is_empty() {
             return Ok(());
         }
         let db = self.database.clone();
-        let id = id.to_owned();
+        let id = session.id.clone();
         let submitted_at = chrono::Utc::now().timestamp_millis();
         tokio::spawn(async move {
             let mut line = Vec::new();
@@ -198,6 +221,7 @@ impl SessionManager {
     pub fn new(database: Arc<Database>) -> Self {
         Self {
             sessions: Arc::new(RwLock::new(HashMap::new())),
+            opening: Default::default(),
             agent_input_tracker: Arc::new(crate::mcp::SharedAgentInputTracker::default()),
             local_shell_manager: std::sync::OnceLock::new(),
             database,
@@ -290,6 +314,30 @@ impl SessionManager {
         };
         self.create_with_credentials(server_name, credential, pty)
             .await
+    }
+
+    /// Atomically reuse or open a persistent shell. `true` means reused.
+    pub async fn open_saved(&self, server_name: &str) -> Result<(Arc<Session>, bool)> {
+        let lock = {
+            let mut opening = self.opening.lock().expect("session open locks poisoned");
+            opening.retain(|_, lock| lock.strong_count() > 0);
+            let entry = opening.entry(server_name.to_owned()).or_default();
+            entry.upgrade().unwrap_or_else(|| {
+                let lock = Arc::new(tokio::sync::Mutex::new(()));
+                *entry = Arc::downgrade(&lock);
+                lock
+            })
+        };
+        let _guard = tokio::time::timeout(Duration::from_secs(5), lock.lock()).await
+            .context("A connection to this server is already in progress. Wait for it instead of opening another session")?;
+        if let Some(session) = self.find_reusable_by_server_name(server_name).await {
+            return Ok((session, true));
+        }
+        Ok((
+            self.create_saved(server_name, Some(PtyConfig::default()))
+                .await?,
+            false,
+        ))
     }
 
     pub async fn list(&self) -> Vec<SessionInfo> {

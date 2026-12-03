@@ -16,6 +16,8 @@ import {
   Edit3,
   Save,
 } from 'lucide-react';
+import { useTranslation } from 'react-i18next';
+import { useConfirm } from '../ConfirmDialog/ConfirmationProvider';
 import { cn, formatFileSize } from '../../lib/utils';
 import { safeInvoke } from '../../lib/tauri';
 import { FileIcon, getSyntaxLanguage, isTextPreviewable, isImagePreviewable } from './FileIcon';
@@ -117,6 +119,8 @@ export function PreviewModal({
   onDownload,
   onSave,
 }: PreviewModalProps) {
+  const { t } = useTranslation();
+  const confirm = useConfirm(isOpen ? `${sessionId}\u0000${filePath}` : undefined);
   const [content, setContent] = useState<SftpFileContent | null>(null);
   const [isLoading, setIsLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -181,11 +185,19 @@ export function PreviewModal({
     loadContent();
   }, [isOpen, sessionId, filePath, isImage]);
 
+  const hasChanges = isEditing && editContent !== (content?.content ?? '');
+  const confirmDiscard = useCallback(() => confirm(t('fileWorkspace.discardChanges'), {
+    title: fileName, confirmLabel: t('common.discard'), variant: 'danger',
+  }), [confirm, fileName, t]);
+  const handleClose = useCallback(async () => {
+    if (hasChanges && !await confirmDiscard()) return;
+    setIsEditing(false);
+    onClose();
+  }, [confirmDiscard, hasChanges, onClose]);
+
   // Handle keyboard shortcuts
   useEffect(() => {
     if (!isOpen) return;
-
-    const hasUnsavedChanges = isEditing && editContent !== (content?.content ?? '');
 
     const handleKeyDown = (e: KeyboardEvent) => {
       const target = e.target as HTMLElement | null;
@@ -204,7 +216,7 @@ export function PreviewModal({
       // Ctrl+S / Cmd+S to save when editing
       if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 's') {
         e.preventDefault();
-        if (isEditing && hasUnsavedChanges && !isSaving && onSave) {
+        if (isEditing && hasChanges && !isSaving && onSave) {
           setIsSaving(true);
           onSave(editContent).then(() => {
             setContent((prev) => prev ? { ...prev, content: editContent } : prev);
@@ -221,15 +233,8 @@ export function PreviewModal({
       if (e.key === 'Escape') {
         if (isFullscreen) {
           setIsFullscreen(false);
-        } else if (isEditing) {
-          if (hasUnsavedChanges) {
-            const confirmed = window.confirm('You have unsaved changes. Discard and close?');
-            if (!confirmed) return;
-          }
-          setIsEditing(false);
-          onClose();
         } else {
-          onClose();
+          void handleClose();
         }
         return;
       }
@@ -253,7 +258,7 @@ export function PreviewModal({
 
     window.addEventListener('keydown', handleKeyDown);
     return () => window.removeEventListener('keydown', handleKeyDown);
-  }, [isOpen, isFullscreen, isImage, isEditing, editContent, isSaving, content, onSave, onClose]);
+  }, [isOpen, isFullscreen, isImage, isEditing, editContent, isSaving, hasChanges, onSave, handleClose]);
 
   // Copy content to clipboard
   const handleCopy = useCallback(async () => {
@@ -269,31 +274,17 @@ export function PreviewModal({
   }, [content]);
 
   // Edit mode handlers
-  const hasChanges = isEditing && editContent !== (content?.content ?? '');
-
-  const handleClose = useCallback(() => {
-    if (isEditing && hasChanges) {
-      const confirmed = window.confirm('You have unsaved changes. Discard and close?');
-      if (!confirmed) return;
-    }
-    setIsEditing(false);
-    onClose();
-  }, [isEditing, hasChanges, onClose]);
-
   const handleStartEdit = useCallback(() => {
     if (!content || content.isBinary || content.truncated) return;
     setEditContent(content.content);
     setIsEditing(true);
   }, [content]);
 
-  const handleCancelEdit = useCallback(() => {
-    if (hasChanges) {
-      const confirmed = window.confirm('You have unsaved changes. Discard?');
-      if (!confirmed) return;
-    }
+  const handleCancelEdit = useCallback(async () => {
+    if (hasChanges && !await confirmDiscard()) return;
     setIsEditing(false);
     setEditContent('');
-  }, [hasChanges]);
+  }, [confirmDiscard, hasChanges]);
 
   const handleSave = useCallback(async () => {
     if (!onSave || !hasChanges || isSaving) return;
@@ -376,8 +367,9 @@ export function PreviewModal({
 
       {/* Modal */}
       <div
+        role="dialog" aria-modal="true" aria-label={fileName}
         className={cn(
-          'glass-dialog glass-form relative border border-tokyo-bg-hl rounded-lg',
+          'glass-dialog glass-form relative',
           'flex flex-col overflow-hidden',
           isFullscreen
             ? 'w-full h-full rounded-none'

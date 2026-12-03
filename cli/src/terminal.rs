@@ -11,7 +11,7 @@
 //! - Resize: Terminal resize events are forwarded via `Resize` messages.
 
 use std::fmt;
-use std::io::{BufRead, Write};
+use std::io::{BufRead, IsTerminal, Write};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -19,7 +19,7 @@ use std::time::{Duration, Instant};
 use anyhow::{bail, Result};
 use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use crossterm::terminal;
-use vibeshell_core::ipc::IpcMessage;
+use vibeshell_core::ipc::{IpcClient, IpcMessage};
 
 use crate::ipc_support;
 
@@ -121,35 +121,26 @@ impl ShellCommandStatus {
     }
 }
 
+pub fn require_interactive_terminal() -> Result<()> {
+    if !std::io::stdin().is_terminal() {
+        bail!("Interactive attach requires a terminal. For automation use `vibeshell ssh <server> -- <command>` or `vibeshell exec <existing-session> -- <command>`.");
+    }
+    Ok(())
+}
+
 /// Run an interactive terminal session connected to the given session ID.
 ///
 /// This enters raw terminal mode, streams SSH output to stdout, and
 /// forwards stdin input to the remote session. Press `Ctrl+]` to detach
 /// (the session keeps running in the background).
 pub fn run_interactive(session_id: &str) -> Result<()> {
+    require_interactive_terminal()?;
     // Open streaming attach connection
     let mut reader = ipc_support::connect_streaming(&IpcMessage::AttachSession {
         session_id: session_id.to_string(),
     })?;
 
-    // Read the initial Ok/Error response
-    let mut first_line = String::new();
-    reader
-        .read_line(&mut first_line)
-        .map_err(|e| anyhow::anyhow!("Failed to read attach response: {}", e))?;
-
-    let response: IpcMessage = serde_json::from_str(first_line.trim())
-        .map_err(|e| anyhow::anyhow!("Failed to parse attach response: {}", e))?;
-
-    match response {
-        IpcMessage::Ok => {}
-        IpcMessage::Error { message } => {
-            bail!("Failed to attach: {}", message);
-        }
-        _ => {
-            bail!("Unexpected response from GUI");
-        }
-    }
+    IpcClient::read_attach_ack(&mut reader)?;
 
     // Send initial resize to match current terminal size
     if let Ok((cols, rows)) = terminal::size() {
@@ -220,6 +211,16 @@ fn run_interactive_loop<R: BufRead + Send + 'static>(session_id: &str, reader: R
         Ok(())
     });
 
+    let send_keys = |data| -> Result<()> {
+        match ipc_support::send(&IpcMessage::SendKeyboardInput {
+            session_id: sid.clone(),
+            data,
+        })? {
+            IpcMessage::Ok => Ok(()),
+            IpcMessage::Error { message } => bail!("{message}"),
+            _ => bail!("Unexpected terminal input response"),
+        }
+    };
     // --- Input loop (main thread): read terminal events, send via one-shot IPC ---
     while !done.load(Ordering::SeqCst) {
         // Poll with a short timeout so we can check the `done` flag
@@ -233,10 +234,7 @@ fn run_interactive_loop<R: BufRead + Send + 'static>(session_id: &str, reader: R
 
                     let bytes = key_event_to_bytes(&key);
                     if !bytes.is_empty() {
-                        let _ = ipc_support::send(&IpcMessage::SendUserInput {
-                            session_id: sid.clone(),
-                            data: bytes,
-                        });
+                        send_keys(bytes)?;
                     }
                 }
                 Event::Resize(cols, rows) => {
@@ -247,10 +245,7 @@ fn run_interactive_loop<R: BufRead + Send + 'static>(session_id: &str, reader: R
                     });
                 }
                 Event::Paste(text) if !text.is_empty() => {
-                    let _ = ipc_support::send(&IpcMessage::SendUserInput {
-                        session_id: sid.clone(),
-                        data: text.into_bytes(),
-                    });
+                    send_keys(text.into_bytes())?;
                 }
                 _ => {}
             }
@@ -342,8 +337,11 @@ fn append_recent_text(recent: &mut String, chunk: &str) {
     recent.push_str(chunk);
     const MAX_RECENT_CHARS: usize = 2048;
     if recent.len() > MAX_RECENT_CHARS {
-        let drain_len = recent.len() - MAX_RECENT_CHARS;
-        recent.drain(..drain_len);
+        let mut start = recent.len() - MAX_RECENT_CHARS;
+        while !recent.is_char_boundary(start) {
+            start += 1;
+        }
+        recent.drain(..start);
     }
 }
 
@@ -385,21 +383,20 @@ pub fn run_command_with_handoff(session_id: &str, command: &str) -> Result<Comma
         session_id: session_id.to_string(),
     })?;
 
-    let mut first_line = String::new();
-    reader
-        .read_line(&mut first_line)
-        .map_err(|e| anyhow::anyhow!("Failed to read attach response: {}", e))?;
+    IpcClient::read_attach_ack(&mut reader)?;
 
-    let response: IpcMessage = serde_json::from_str(first_line.trim())
-        .map_err(|e| anyhow::anyhow!("Failed to parse attach response: {}", e))?;
-
-    match response {
+    // Attach already subscribed. Leave the reader in this thread until the
+    // input is accepted: denial drops it immediately, and a noisy PTY cannot
+    // fill an unbounded in-process queue while the human is deciding.
+    match ipc_support::send(&IpcMessage::SendInput {
+        session_id: session_id.to_string(),
+        data: format!("{}\n", command).into_bytes(),
+    })? {
         IpcMessage::Ok => {}
-        IpcMessage::Error { message } => bail!("Failed to attach: {}", message),
-        _ => bail!("Unexpected response from GUI"),
+        IpcMessage::Error { message } => anyhow::bail!("{message}"),
+        _ => anyhow::bail!("Unexpected command submission response"),
     }
-
-    let (output_tx, output_rx) = std::sync::mpsc::channel::<IpcMessage>();
+    let (output_tx, output_rx) = std::sync::mpsc::sync_channel::<IpcMessage>(64);
 
     let reader_thread = std::thread::spawn(move || {
         let mut line = String::new();
@@ -429,15 +426,6 @@ pub fn run_command_with_handoff(session_id: &str, command: &str) -> Result<Comma
             }
         }
     });
-
-    match ipc_support::send(&IpcMessage::SendInput {
-        session_id: session_id.to_string(),
-        data: format!("{}\n", command).into_bytes(),
-    })? {
-        IpcMessage::Ok => {}
-        IpcMessage::Error { message } => anyhow::bail!("{message}"),
-        _ => anyhow::bail!("Unexpected command submission response"),
-    }
 
     let start = Instant::now();
     let mut recent = String::new();
@@ -522,6 +510,13 @@ mod tests {
         status.observe(b"\x1b]3008;start=1;type=command\x1b\\");
         status.observe(b"\x1b]3008;end=1;exit=failure\x1b\\");
         assert_eq!(status.exit_code, Some(1));
+    }
+
+    #[test]
+    fn recent_output_does_not_panic_at_a_multibyte_boundary() {
+        let mut recent = "界".repeat(683);
+        super::append_recent_text(&mut recent, "$");
+        assert!(recent.len() <= 2048 && looks_like_shell_prompt(&recent));
     }
 
     #[test]

@@ -37,10 +37,23 @@ describe('AgentApprovalDialog', () => {
 
   afterEach(() => cleanup());
 
+  it('keeps the backdrop inert and Escape denies the focused request', async () => {
+    const { container } = render(<AgentApprovalDialog />);
+    fireEvent.click(container.querySelector('.glass-scrim')!);
+    expect(mocks.safeInvoke).not.toHaveBeenCalled();
+    const deny = screen.getByRole('button', { name: 'agentApproval.deny' });
+    await waitFor(() => expect(deny).toHaveFocus());
+    fireEvent.keyDown(deny, { key: 'Escape' });
+    await waitFor(() => expect(screen.queryByRole('alertdialog')).not.toBeInTheDocument());
+    expect(mocks.safeInvoke).toHaveBeenCalledWith('resolve_agent_approval', {
+      request: { id: 'approval-1', approved: false },
+    });
+  });
+
   it('shows the risky command and offers the fixed five-hour action', async () => {
     render(<AgentApprovalDialog />);
 
-    expect(screen.getByRole('alertdialog')).toBeInTheDocument();
+    expect(screen.getByRole('alertdialog', { name: 'agentApproval.title' })).toHaveAccessibleDescription('agentApproval.description');
     expect(screen.getByText('rm -rf /tmp/example')).toBeInTheDocument();
     fireEvent.click(screen.getByRole('button', { name: 'agentApproval.approveAuto' }));
 

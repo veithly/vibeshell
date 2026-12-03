@@ -68,13 +68,40 @@ fn load() -> AliasData {
     }
 }
 
+// All CLI writers use the same OS lock, including removals. Otherwise
+// simultaneous connections can overwrite each other's aliases.
+fn writer_lock() -> Result<std::fs::File> {
+    let path = store_path().with_extension("json.lock");
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(path)?;
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(1);
+    loop {
+        match file.try_lock() {
+            Ok(()) => return Ok(file),
+            Err(std::fs::TryLockError::WouldBlock) if std::time::Instant::now() < deadline => {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            Err(error) => return Err(error).context("Session alias store is busy or unavailable"),
+        }
+    }
+}
+
 fn save(data: &AliasData) -> Result<()> {
     let path = store_path();
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent).context("Failed to create session alias directory")?;
     }
     let json = serde_json::to_string_pretty(data).context("Failed to serialize session aliases")?;
-    std::fs::write(&path, json).context("Failed to write session alias file")?;
+    let next = path.with_extension("json.tmp");
+    std::fs::write(&next, json).context("Failed to write session alias file")?;
+    std::fs::rename(next, path).context("Failed to publish session alias file")?;
     Ok(())
 }
 
@@ -91,7 +118,15 @@ fn now_epoch() -> i64 {
 
 /// Register a new session and return its 3-digit alias.
 pub fn register(session_id: &str, server_name: &str) -> Result<String> {
+    let _lock = writer_lock()?;
     let mut data = load();
+    if let Some((alias, _)) = data
+        .aliases
+        .iter()
+        .find(|(_, entry)| entry.session_id == session_id)
+    {
+        return Ok(alias.clone());
+    }
 
     if data.next_id == 0 {
         data.next_id = 1;
@@ -150,6 +185,7 @@ pub fn find_by_session_id(session_id: &str) -> Option<String> {
 /// Remove an alias by its short ID.
 #[allow(dead_code)]
 pub fn remove(alias: &str) -> Result<()> {
+    let _lock = writer_lock()?;
     let mut data = load();
     data.aliases.remove(alias);
     save(&data)
@@ -157,6 +193,7 @@ pub fn remove(alias: &str) -> Result<()> {
 
 /// Remove any alias that points to the given session UUID.
 pub fn remove_by_session_id(session_id: &str) -> Result<()> {
+    let _lock = writer_lock()?;
     let mut data = load();
     data.aliases
         .retain(|_, entry| entry.session_id != session_id);
@@ -185,6 +222,7 @@ mod tests {
         // Start each test with a clean file
         let _ = std::fs::remove_file(&tmp);
         f();
+        let _ = std::fs::remove_file(tmp.with_extension("json.lock"));
         let _ = std::fs::remove_file(&tmp);
         std::env::remove_var("VIBESHELL_SESSION_STORE");
     }
@@ -199,6 +237,21 @@ mod tests {
             assert_eq!(a1, "001");
             assert_eq!(a2, "002");
             assert_eq!(a3, "003");
+        });
+    }
+
+    #[test]
+    fn concurrent_registers_keep_one_alias_per_session() {
+        with_temp_store(|| {
+            std::thread::scope(|s| {
+                for i in 0..12 {
+                    s.spawn(move || register(&format!("session-{}", i % 3), "server").unwrap());
+                }
+            });
+            assert_eq!(list_all().len(), 3);
+            for i in 0..3 {
+                assert!(find_by_session_id(&format!("session-{i}")).is_some());
+            }
         });
     }
 

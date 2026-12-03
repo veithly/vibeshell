@@ -49,6 +49,8 @@ Markdown 外部图片默认不请求网络，点「加载外部图片」后才�
 
 可覆盖的颜色变量包括 `--tokyo-bg`、`--tokyo-bg-dark`、`--tokyo-bg-hl`、`--tokyo-fg`、`--tokyo-fg-dark`、`--tokyo-comment`、`--tokyo-selection`、`--tokyo-blue`、`--tokyo-on-accent`、`--tokyo-red`、`--tokyo-green`、`--tokyo-yellow`、`--tokyo-magenta`、`--tokyo-cyan` 和 `--tokyo-orange`。终端颜色同步到 xterm 色板；终端字符字体、字号和行列测量仍使用终端设置。
 
+应用内弹窗、菜单、补全建议和通知共用 `--vibe-float-tint`、`--vibe-float-filter`、`--vibe-float-radius` 和 `--vibe-float-shadow`。默认底色随主题和「窗体底色浓度」变化；系统启用「减少透明度」时使用实色。文件和目录选择器由操作系统绘制，不使用网页 CSS。
+
 ### 图片和装饰层
 
 点击「插入背景图片」，选择不超过 1 MiB 的本地图片。应用会把图片转成 data URL 并写入 CSS，导出后主题可连同图片一起分享，不依赖作者机器上的文件路径。可以继续调整生成的 CSS：

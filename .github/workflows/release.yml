@@ -13,6 +13,13 @@ on:
         required: true
         type: boolean
         default: false
+      macos_runner:
+        description: Hosted macOS arm64 image for both Mac release packages
+        type: choice
+        options:
+          - macos-latest
+          - macos-15
+        default: macos-latest
 
 permissions:
   contents: read
@@ -107,7 +114,7 @@ jobs:
           - os: ubuntu-22.04
             target: x86_64-unknown-linux-gnu
             bundles: appimage,deb
-    runs-on: ${{ matrix.os }}
+    runs-on: ${{ matrix.os == 'macos-latest' && inputs.macos_runner == 'macos-15' && 'macos-15' || matrix.os }}
     env:
       TARGET: ${{ matrix.target }}
       BUNDLES: ${{ matrix.bundles }}
