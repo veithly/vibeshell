@@ -62,13 +62,22 @@ test('rejects malformed or incomplete evidence', () => {
 
 // These files deliberately use a block-form, top-level `on:` section. Reject
 // shape changes too, so adding an automatic trigger cannot evade this guard.
-test('CI and release have only the manual trigger', () => {
-  for (const file of ['ci.yml', 'release.yml']) {
+test('CI and Release are manual; PR Target uses the ordinary pull request event', () => {
+  for (const [file, event] of [
+    ['ci.yml', 'workflow_dispatch'],
+    ['release.yml', 'workflow_dispatch'],
+    ['pr-target.yml', 'pull_request'],
+  ]) {
     const text = readFileSync(new URL(`../../.github/workflows/${file}`, import.meta.url), 'utf8').replaceAll('\r\n', '\n');
     const section = text.match(/^on:\n((?:[ \t].*\n|\n)+)/m);
     assert.ok(section, `${file}: expected block-form on section`);
     const events = [...section[1].matchAll(/^  ([a-z_]+):/gm)].map(match => match[1]);
-    assert.deepEqual(events, ['workflow_dispatch'], file);
+    assert.deepEqual(events, [event], file);
+    if (event === 'pull_request') {
+      assert.match(text, /^    name: PR Target$/m);
+      assert.match(text, /^permissions:\n  contents: read\n  pull-requests: read\n\n/m);
+      assert.doesNotMatch(text, /actions\/checkout|^\s+(?:- )?run:|\$\{\{\s*secrets\./m);
+    }
   }
 });
 

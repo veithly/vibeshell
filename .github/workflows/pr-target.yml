@@ -1,8 +1,8 @@
 name: PR Target
 
-# Never check out or run the PR head in this metadata-only workflow.
+# The branch check only needs PR metadata, never a checkout or elevated access.
 on:
-  pull_request_target:
+  pull_request:
     types: [opened, reopened, synchronize, edited, ready_for_review]
 
 permissions:
