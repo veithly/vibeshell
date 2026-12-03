@@ -53,6 +53,8 @@ gh workflow run release.yml --ref main -f tag="$TAG" -f publish=true
 
 This is a full verified build-and-publish run, not a shortcut that publishes unchecked files from an earlier draft. A separate draft build is optional; a maintainer may choose `publish=true` on the first authorized run. Pushing a tag, running CI, or completing a draft build never publishes on its own.
 
+If GitHub cannot assign the default macOS runner, add `-f macos_runner=macos-15` when dispatching CI or Release. The alternate hosted arm64 image runs the same checks and builds both Mac packages.
+
 A failed or partial run must remain a draft. Do not mark it latest or overwrite a previously published release to work around failures. Publishing has no automatic rollback: a regression requires a new version with a tested fix.
 
 ## Signatures and source
