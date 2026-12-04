@@ -14,7 +14,7 @@ import { usePluginWorkspaceStore } from '../../stores/pluginWorkspaceStore';
 import { useSessionStore } from '../../stores/sessionStore';
 import { captureTransfer, detachTargetKey, hydrateTransfer, readHandoff, DETACHED_READY_EVENT, WORKSPACE_QUITTING_EVENT, type DetachTarget } from '../../lib/detach';
 import { captureWindowGeometry, restoreWindowGeometry, trackWindowGeometry } from '../../lib/windowGeometry';
-import { dragNativeWindow, requestDock } from '../../lib/nativeDock';
+import { dragNativeWindow, positionTornOutWindow, requestDock } from '../../lib/nativeDock';
 import { setTextBufferLocked, waitForTextSave } from '../../lib/fileEditBuffer';
 import { withDeadline } from '../../lib/deadline';
 import { applyWindowGlass, configureWindowGlass } from '../../lib/windowGlass';
@@ -43,7 +43,8 @@ function bootstrapWindow(): Promise<Handoff> {
         return emitTo('main', DETACHED_READY_EVENT, { label: native.label });
       }).catch((error) => { clearTimeout(timer); stop?.(); reject(error); });
     });
-    if (!handoff.drag) await restoreWindowGeometry(handoff.geometryKey).catch(console.error);
+    if (handoff.drag) await positionTornOutWindow();
+    else await restoreWindowGeometry(handoff.geometryKey).catch(console.error);
     await native.show();
     await native.setFocus();
     return handoff;
@@ -85,9 +86,11 @@ export function DetachedWindow({ target }: { target: DetachTarget }) {
   }, [target, t]);
 
   const drag = useCallback((tearOut = false) => {
-    moving.current?.abort();
+    if (moving.current && !moving.current.signal.aborted) return;
     const controller = new AbortController(); moving.current = controller;
-    void dragNativeWindow(merge, tearOut, controller.signal).catch((reason) => setError(String(reason)));
+    void dragNativeWindow(merge, tearOut, controller.signal)
+      .catch((reason) => { if (!controller.signal.aborted) setError(String(reason)); })
+      .finally(() => { if (moving.current === controller) moving.current = null; });
   }, [merge]);
 
   useEffect(() => {

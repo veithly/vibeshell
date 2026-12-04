@@ -12,6 +12,8 @@ const WINDOW_CORNER_RADIUS: f64 = 14.0;
 pub(crate) struct NativeGlassStatus {
     pub native_glass: bool,
     pub rounded_window: bool,
+    /// DWM owns the entire outer shape. Do not apply a second CSS/GDI mask.
+    pub native_corners: bool,
 }
 
 #[derive(Default)]
@@ -83,6 +85,7 @@ fn configure(window: &tauri::WebviewWindow) -> NativeGlassStatus {
     NativeGlassStatus {
         native_glass,
         rounded_window,
+        native_corners: false,
     }
 }
 
@@ -162,40 +165,151 @@ mod windows_glass {
     use super::NativeGlassStatus;
     use std::{mem::size_of, ptr::null_mut};
     use windows_sys::Win32::{
-        Foundation::{HWND, RECT},
+        Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM},
         Graphics::{
             Dwm::{
-                DwmIsCompositionEnabled, DwmSetWindowAttribute, DWMWA_BORDER_COLOR,
-                DWMWA_COLOR_NONE, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND,
+                DwmExtendFrameIntoClientArea, DwmGetWindowAttribute, DwmIsCompositionEnabled,
+                DwmSetWindowAttribute, DWMNCRP_ENABLED, DWMSBT_TRANSIENTWINDOW, DWMWA_BORDER_COLOR,
+                DWMWA_COLOR_NONE, DWMWA_NCRENDERING_POLICY, DWMWA_SYSTEMBACKDROP_TYPE,
+                DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND,
             },
             Gdi::{
-                CreateRectRgn, CreateRoundRectRgn, DeleteObject, EqualRgn, GetWindowRgn,
-                SetWindowRgn,
+                CreateRectRgn, CreateRoundRectRgn, DeleteObject, EqualRgn, FillRect, GetDC,
+                GetStockObject, GetWindowRgn, ReleaseDC, SetWindowRgn, BLACK_BRUSH, HDC,
             },
         },
-        UI::WindowsAndMessaging::{GetWindowRect, IsIconic, IsZoomed},
+        UI::{
+            Controls::MARGINS,
+            Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass},
+            WindowsAndMessaging::{
+                GetClientRect, GetWindowLongW, GetWindowRect, IsIconic, IsZoomed, SetWindowLongW,
+                SetWindowPos, GWL_STYLE, STYLESTRUCT, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE,
+                SWP_NOSIZE, SWP_NOZORDER, WM_ERASEBKGND, WM_NCACTIVATE, WM_NCDESTROY, WM_NCPAINT,
+                WM_STYLECHANGING, WS_CAPTION,
+            },
+        },
     };
 
-    // Windows 11 DWM draws a border for some frameless windows even when
-    // decorations are disabled. Suppress it, and clip the actual HWND (not
-    // just its WebView) so older Windows and custom corners agree as well.
-    fn suppress_frame(hwnd: HWND) {
+    const FRAME_SUBCLASS_ID: usize = 0x5649_4245;
+
+    fn frameless_style(style: u32) -> u32 {
+        // Preserve thick-frame resize, system menu, minimize and maximize.
+        style & !WS_CAPTION
+    }
+
+    unsafe fn clear_compositor_surface(hwnd: HWND, dc: HDC) -> bool {
+        // DWM glass needs zero-alpha pixels in the host's backing surface.
+        // GDI's BLACK_BRUSH provides them; an ordinary system-window brush
+        // leaves an opaque square frame underneath the transparent WebView.
+        // This runs on the window's DPI-aware UI thread (physical pixels).
+        let mut rect: RECT = std::mem::zeroed();
+        !dc.is_null()
+            && GetClientRect(hwnd, &mut rect) != 0
+            && FillRect(dc, &rect, GetStockObject(BLACK_BRUSH)) != 0
+    }
+
+    unsafe extern "system" fn frame_subclass(
+        hwnd: HWND,
+        message: u32,
+        wparam: WPARAM,
+        lparam: LPARAM,
+        _id: usize,
+        _data: usize,
+    ) -> LRESULT {
+        if message == WM_ERASEBKGND && clear_compositor_surface(hwnd, wparam as HDC) {
+            return 1;
+        }
+        if message == WM_NCPAINT {
+            return 0;
+        }
+        if message == WM_NCACTIVATE {
+            // Keep Tao's focus bookkeeping, but do not let DefWindowProc
+            // paint a native caption through the custom transparent one.
+            return DefSubclassProc(hwnd, message, wparam, -1);
+        }
+        if message == WM_STYLECHANGING && wparam == GWL_STYLE as isize as usize && lparam != 0 {
+            // Windows owns this STYLESTRUCT for the duration of this message.
+            // Tao rebuilds its style on show/maximize/fullscreen; otherwise it
+            // reinstates WS_CAPTION and DWM draws native buttons through our
+            // transparent custom titlebar (or paints a second square frame).
+            let styles = &mut *(lparam as *mut STYLESTRUCT);
+            styles.styleNew = frameless_style(styles.styleNew);
+        }
+        if message == WM_NCDESTROY {
+            RemoveWindowSubclass(hwnd, Some(frame_subclass), FRAME_SUBCLASS_ID);
+        }
+        DefSubclassProc(hwnd, message, wparam, lparam)
+    }
+
+    fn configure_custom_frame(hwnd: HWND) -> bool {
         unsafe {
-            let none = DWMWA_COLOR_NONE;
-            let round = DWMWCP_ROUND;
-            let _ = DwmSetWindowAttribute(
+            if SetWindowSubclass(hwnd, Some(frame_subclass), FRAME_SUBCLASS_ID, 0) == 0 {
+                return false;
+            }
+            let current = GetWindowLongW(hwnd, GWL_STYLE) as u32;
+            let next = frameless_style(current);
+            if current != next {
+                SetWindowLongW(hwnd, GWL_STYLE, next as i32);
+                SetWindowPos(
+                    hwnd,
+                    null_mut(),
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_FRAMECHANGED | SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER,
+                );
+            }
+            // Changing styles does not erase pixels painted at creation.
+            // Clear the full backing surface once, before revealing it.
+            let dc = GetDC(hwnd);
+            let _ = clear_compositor_surface(hwnd, dc);
+            if !dc.is_null() {
+                ReleaseDC(hwnd, dc);
+            }
+            GetWindowLongW(hwnd, GWL_STYLE) as u32 & WS_CAPTION == 0
+        }
+    }
+
+    fn set_attribute<T>(hwnd: HWND, attribute: u32, value: &T) -> bool {
+        unsafe {
+            DwmSetWindowAttribute(
                 hwnd,
-                DWMWA_BORDER_COLOR as u32,
-                (&none as *const u32).cast(),
-                size_of::<u32>() as u32,
-            );
-            let _ = DwmSetWindowAttribute(
+                attribute,
+                (value as *const T).cast(),
+                size_of::<T>() as u32,
+            ) >= 0
+        }
+    }
+
+    // Native rounding and a GDI window region are mutually exclusive. Query
+    // the actual DWM capability instead of guessing from an OS/user-agent name.
+    fn has_native_corners(hwnd: HWND) -> bool {
+        let mut preference = 0i32;
+        unsafe {
+            DwmGetWindowAttribute(
                 hwnd,
                 DWMWA_WINDOW_CORNER_PREFERENCE as u32,
-                (&round as *const i32).cast(),
+                (&mut preference as *mut i32).cast(),
                 size_of::<i32>() as u32,
-            );
+            ) >= 0
         }
+    }
+
+    fn prepare_frame(hwnd: HWND) -> bool {
+        // Extend the material across the full client area. The caption is
+        // suppressed separately, so enabling non-client composition cannot
+        // paint native buttons behind the app's transparent toolbar.
+        let margins = MARGINS {
+            cxLeftWidth: -1,
+            cxRightWidth: -1,
+            cyTopHeight: -1,
+            cyBottomHeight: -1,
+        };
+        let enabled = set_attribute(hwnd, DWMWA_NCRENDERING_POLICY as u32, &DWMNCRP_ENABLED);
+        let extended = unsafe { DwmExtendFrameIntoClientArea(hwnd, &margins) >= 0 };
+        let _ = set_attribute(hwnd, DWMWA_BORDER_COLOR as u32, &DWMWA_COLOR_NONE);
+        enabled && extended
     }
 
     fn clip(hwnd: HWND, scale: f64, fullscreen: bool) -> bool {
@@ -252,36 +366,77 @@ mod windows_glass {
             return NativeGlassStatus::default();
         };
         let hwnd = handle.0 as HWND;
-        suppress_frame(hwnd);
+        if !window.is_decorated().unwrap_or(true) && !configure_custom_frame(hwnd) {
+            log::warn!("[Glass] Could not suppress the native caption for the custom titlebar");
+        }
+        let native_corners = has_native_corners(hwnd)
+            && set_attribute(hwnd, DWMWA_WINDOW_CORNER_PREFERENCE as u32, &DWMWCP_ROUND);
+        if native_corners {
+            // Also remove a region left by an older configuration. Never
+            // recreate it from resize events: it disables DWM's native shape.
+            unsafe {
+                SetWindowRgn(hwnd, null_mut(), 1);
+            }
+        }
         let mut composition = 0;
         let composited =
             unsafe { DwmIsCompositionEnabled(&mut composition) >= 0 && composition != 0 };
-        // window-vibrancy 0.8 uses Desktop Acrylic (the documented DWM
-        // transient backdrop) on Windows 11 22H2+, and legacy acrylic on 10.
-        // Blur is the fallback for a system that rejects acrylic.
+        // Prefer the documented Desktop Acrylic on Windows 11 22H2+.
+        // Legacy acrylic stalls dragging on older Windows; use blur there.
         let native_glass = composited
-            && (window_vibrancy::apply_acrylic(window, Some((127, 127, 127, 24))).is_ok()
-                || window_vibrancy::apply_blur(window, Some((127, 127, 127, 24))).is_ok());
-        let rounded_window = clip(
-            hwnd,
-            window.scale_factor().unwrap_or(1.0),
-            window.is_fullscreen().unwrap_or(false),
-        );
+            && prepare_frame(hwnd)
+            && (set_attribute(
+                hwnd,
+                DWMWA_SYSTEMBACKDROP_TYPE as u32,
+                &DWMSBT_TRANSIENTWINDOW,
+            ) || window_vibrancy::apply_blur(window, Some((127, 127, 127, 24))).is_ok());
+        let rounded_window = native_corners
+            || clip(
+                hwnd,
+                window.scale_factor().unwrap_or(1.0),
+                window.is_fullscreen().unwrap_or(false),
+            );
         if !native_glass {
             log::warn!("[Glass] Windows compositor material unavailable; using in-app glass");
         }
         NativeGlassStatus {
             native_glass,
             rounded_window,
+            native_corners,
         }
     }
 
     pub(crate) fn update_windows_shape(window: &tauri::Window) {
         if let Ok(handle) = window.hwnd() {
+            // DWM owns modern Windows maximize, snap, resize and DPI changes.
+            // Repeated SetWindowRgn here used to invalidate the compositor
+            // during every resize and made glass/rounded edges disagree.
+            if has_native_corners(handle.0 as HWND) {
+                return;
+            }
             let _ = clip(
                 handle.0 as HWND,
                 window.scale_factor().unwrap_or(1.0),
                 window.is_fullscreen().unwrap_or(false),
+            );
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_SYSMENU, WS_THICKFRAME,
+        };
+
+        #[test]
+        fn custom_frame_preserves_native_resize_and_window_controls() {
+            let controls = WS_THICKFRAME | WS_SYSMENU | WS_MINIMIZEBOX | WS_MAXIMIZEBOX;
+            assert_eq!(frameless_style(controls | WS_CAPTION), controls);
+            assert_eq!(frameless_style(controls), controls);
+            assert_eq!(
+                frameless_style(frameless_style(controls | WS_CAPTION)),
+                controls
             );
         }
     }
