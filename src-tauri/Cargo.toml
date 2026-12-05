@@ -17,6 +17,7 @@ path = "src/main.rs"
 
 [build-dependencies]
 tauri-build = { version = "2", features = [] }
+cc = "1"
 
 [dependencies]
 tauri = { version = "2", default-features = false, features = ["wry", "compression", "dynamic-acl", "x11", "devtools", "macos-private-api"] }

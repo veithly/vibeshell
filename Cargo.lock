@@ -6942,6 +6942,7 @@ dependencies = [
  "async-trait",
  "axum",
  "base64 0.21.7",
+ "cc",
  "chrono",
  "directories",
  "env_logger",

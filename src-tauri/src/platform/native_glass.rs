@@ -192,6 +192,17 @@ mod windows_glass {
 
     const FRAME_SUBCLASS_ID: usize = 0x5649_4245;
 
+    #[link(name = "vibeshell_windows_backdrop", kind = "static")]
+    #[link(name = "d3d11")]
+    #[link(name = "dxgi")]
+    #[link(name = "dcomp")]
+    #[link(name = "dwmapi")]
+    #[link(name = "comctl32")]
+    #[link(name = "advapi32")]
+    extern "C" {
+        fn vibeshell_attach_live_backdrop(hwnd: HWND) -> i32;
+    }
+
     fn frameless_style(style: u32) -> u32 {
         // Preserve thick-frame resize, system menu, minimize and maximize.
         style & !WS_CAPTION
@@ -383,13 +394,29 @@ mod windows_glass {
             unsafe { DwmIsCompositionEnabled(&mut composition) >= 0 && composition != 0 };
         // Prefer the documented Desktop Acrylic on Windows 11 22H2+.
         // Legacy acrylic stalls dragging on older Windows; use blur there.
-        let native_glass = composited
+        let system_glass = composited
             && prepare_frame(hwnd)
             && (set_attribute(
                 hwnd,
                 DWMWA_SYSTEMBACKDROP_TYPE as u32,
                 &DWMSBT_TRANSIENTWINDOW,
             ) || window_vibrancy::apply_blur(window, Some((127, 127, 127, 24))).is_ok());
+        // Some Windows 11 compositors accept Acrylic but only draw its solid
+        // policy/tint fallback. Keep that as a safe backing, and place a live
+        // GPU blur below the WebView. The native host owns its own lifetime,
+        // DPI, accessibility/power fallback and device-loss recovery.
+        let backdrop_result = if composited {
+            unsafe { vibeshell_attach_live_backdrop(hwnd) }
+        } else {
+            -1
+        };
+        let live_backdrop = backdrop_result == 0;
+        if live_backdrop {
+            log::info!("[Glass] Live GPU backdrop attached to {}", window.label());
+        } else {
+            log::info!("[Glass] Live GPU backdrop unavailable ({backdrop_result:#010x}); retaining system material");
+        }
+        let native_glass = live_backdrop || system_glass;
         let rounded_window = native_corners
             || clip(
                 hwnd,
@@ -437,6 +464,14 @@ mod windows_glass {
             assert_eq!(
                 frameless_style(frameless_style(controls | WS_CAPTION)),
                 controls
+            );
+        }
+
+        #[test]
+        fn live_backdrop_rejects_a_missing_window_without_touching_the_desktop() {
+            assert_eq!(
+                unsafe { vibeshell_attach_live_backdrop(std::ptr::null_mut()) },
+                0x80070057_u32 as i32
             );
         }
     }

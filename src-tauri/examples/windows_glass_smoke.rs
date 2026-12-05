@@ -10,13 +10,15 @@ mod native_glass;
 fn main() {
     use tauri::Manager;
 
+    env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info")).init();
+
     let mut context = tauri::generate_context!();
     let config = context.config_mut();
     config.identifier = "com.vibeshell.glass-smoke".into();
     config.app.windows.clear();
     tauri::Builder::default()
         .on_page_load(|window, _| {
-            if window.label() == "main" {
+            if window.label() == "main" || window.label() == "detach-qa" {
                 let Some(status) = window.try_state::<native_glass::NativeGlassStatus>() else { return; };
                 let json = serde_json::to_string(&*status).unwrap();
                 let _ = window.eval(&format!(
@@ -25,11 +27,11 @@ fn main() {
             }
         })
         .on_window_event(|window, event| {
-            if window.label() != "main" { return; }
+            if window.label() != "main" && window.label() != "detach-qa" { return; }
             match event {
                 tauri::WindowEvent::Resized(_) | tauri::WindowEvent::ScaleFactorChanged { .. } =>
                     native_glass::update_windows_shape(window),
-                tauri::WindowEvent::CloseRequested { .. } => window.app_handle().exit(0),
+                tauri::WindowEvent::CloseRequested { .. } if window.label() == "main" => window.app_handle().exit(0),
                 _ => {}
             }
         })
@@ -56,6 +58,17 @@ fn main() {
             app.manage(status);
             window.show()?;
             window.set_focus()?;
+            if std::env::var_os("VIBESHELL_GLASS_QA_DETACHED").is_some() {
+                let detached = tauri::WebviewWindowBuilder::new(app, "detach-qa", tauri::WebviewUrl::External(
+                    "http://localhost:5179/src/test/windows-glass-smoke.html?detached".parse()?))
+                    .title("VibeShell Glass QA - detached")
+                    .inner_size(600.0, 440.0).position(520.0, 240.0)
+                    .transparent(true).decorations(false).shadow(false)
+                    .theme(Some(tauri::Theme::Light)).disable_drag_drop_handler().visible(false).build()?;
+                let status = native_glass::configure_native_glass_window(&detached);
+                eprintln!("DETACHED_GLASS_STATUS={}", serde_json::to_string(&status)?);
+                detached.show()?;
+            }
             Ok(())
         })
         .run(context)

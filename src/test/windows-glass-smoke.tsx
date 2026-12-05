@@ -24,11 +24,12 @@ function setTheme(dark: boolean) {
     root.style.setProperty(`--tokyo-${key}`, value);
   }
 }
-setTheme(true);
+const initialDark = location.search !== '?detached';
+setTheme(initialDark);
 
 function Fixture() {
   const [tree, setTree] = useState<MosaicNode<string> | null>(initial);
-  const [dark, setDark] = useState(true);
+  const [dark, setDark] = useState(initialDark);
   return <div className="app-shell flex h-screen flex-col text-tokyo-fg">
     <header className="titlebar-shell flex shrink-0 items-center gap-4 px-4" style={{ height: 48 }}>
       <strong>VibeShell · Windows glass QA</strong>
