@@ -92,13 +92,24 @@ export async function receiveWindowDrops(
 }
 
 let dragging = false;
+/** Position while still hidden. Showing at the OS default location first
+ * produces a second overlapping window before the drag loop catches up. */
+export async function positionTornOutWindow(): Promise<void> {
+  const native = getCurrentWindow();
+  const [pointer, scale] = await Promise.all([
+    safeInvoke<PointerState>('workspace_pointer_state'), native.scaleFactor(),
+  ]);
+  if (!pointer.success) throw pointer.error;
+  await native.setPosition(physicalPosition(pointer.data.x - 90 * scale, pointer.data.y - 18 * scale));
+}
+
 /** Runs only for the duration of this explicit gesture; no movement-debounce guesses. */
 export async function dragNativeWindow(
   onDrop: (point: { x: number; y: number }) => Promise<void>,
   tearOut = false,
   signal?: AbortSignal
 ): Promise<void> {
-  if (dragging) return;
+  if (dragging || signal?.aborted) return;
   dragging = true;
   const native = getCurrentWindow();
   let releasedInWebview = false;
@@ -109,9 +120,11 @@ export async function dragNativeWindow(
   document.addEventListener('keydown', cancel);
   try {
     const first = await safeInvoke<PointerState>('workspace_pointer_state');
+    if (signal?.aborted) return;
     if (!first.success) throw first.error;
     const original = await native.outerPosition();
     const scale = await native.scaleFactor();
+    if (signal?.aborted) return;
     const offset = tearOut ? { x: 90 * scale, y: 18 * scale }
       : { x: first.data.x - original.x, y: first.data.y - original.y };
     if (tearOut) await native.setPosition(physicalPosition(first.data.x - offset.x, first.data.y - offset.y));
@@ -126,8 +139,21 @@ export async function dragNativeWindow(
         await native.setPosition(physicalPosition(original.x, original.y));
         return;
       }
-      if (!point.primaryDown || releasedInWebview) { await onDrop(point); return; }
+      if (!point.primaryDown || releasedInWebview) {
+        // A mouseup may arrive while the initial native queries were pending.
+        // Use the physical release position, never CSS screenX or a stale poll.
+        if (releasedInWebview) {
+          const latest = await safeInvoke<PointerState>('workspace_pointer_state');
+          if (!latest.success) throw latest.error;
+          point = latest.data;
+        }
+        if (signal?.aborted) return;
+        await native.setPosition(physicalPosition(point.x - offset.x, point.y - offset.y));
+        if (!signal?.aborted) await onDrop(point);
+        return;
+      }
       await native.setPosition(physicalPosition(point.x - offset.x, point.y - offset.y));
+      if (signal?.aborted) return;
       await emitTo('main', PREVIEW_EVENT, { source: native.label, x: point.x, y: point.y });
       await new Promise((resolve) => setTimeout(resolve, 16));
       const current = await safeInvoke<PointerState>('workspace_pointer_state');

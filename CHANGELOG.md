@@ -1,5 +1,13 @@
 # Changelog
 
+## 1.2.2 — 2026-12-07
+
+### Windows glass and workspace stability
+
+- Render a live, GPU-composited blurred desktop background in supported Windows 11 workspace windows, including detached panes; maintain readable foreground text in light and dark themes. Retain the system material fallback when the private compositor capability is unavailable.
+- Fix native caption remnants, competing corner masks, pane overlap and collapsed split layouts during drag and cancel. Position detached windows before showing them.
+- Add native desktop-pixel and WebView drag regression checks. The new live material was verified on Windows 11 build 26300.9974; other builds and mixed-DPI multi-monitor arrangements require further visual validation.
+
 ## 1.2.1 — 2026-12-02
 
 ### CLI approvals and session reuse

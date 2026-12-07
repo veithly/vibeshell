@@ -36,4 +36,14 @@ describe('window material capability negotiation', () => {
       expect(await configureWindowGlass()).toEqual(FALLBACK_GLASS);
     }
   });
+
+  it('negotiates DWM-owned corners without a second CSS mask, and resets on fallback', async () => {
+    invoke.mockResolvedValue({ success: true, data: { nativeGlass: true, roundedWindow: true, nativeCorners: true } });
+    applyWindowGlass(await configureWindowGlass());
+    expect(document.documentElement.dataset.nativeCorners).toBe('true');
+    applyWindowGlass({ nativeGlass: true, roundedWindow: true });
+    expect(document.documentElement.dataset.nativeCorners).toBe('false');
+    applyWindowGlass(FALLBACK_GLASS);
+    expect(document.documentElement.dataset.nativeCorners).toBe('false');
+  });
 });

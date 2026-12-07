@@ -851,6 +851,10 @@
 
 .mosaic-tile {
   margin: 0;
+  min-width: 0;
+  min-height: 0;
+  overflow: hidden;
+  isolation: isolate;
 }
 
 .mosaic-container .mosaic,
@@ -863,7 +867,13 @@
   border: 0;
   border-radius: 0;
   overflow: hidden;
+  min-width: 0;
+  min-height: 0;
 }
+
+.workspace-pane-toolbar { cursor: grab; user-select: none; touch-action: none; }
+.workspace-pane-toolbar .mosaic-window-title { flex: 1; }
+.mosaic-window > .mosaic-window-body { min-width: 0; min-height: 0; }
 
 .mosaic-window.mosaic-window-active {
   box-shadow: inset 0 0 0 1px var(--vibe-hairline);
@@ -872,16 +882,11 @@
 .mosaic-single .mosaic-window .mosaic-window-toolbar { display: none; }
 .mosaic-single .mosaic-window.mosaic-window-active { box-shadow: none; }
 
-/* Mosaic keeps a drag-image template underneath its body. It was previously
-   concealed by an opaque terminal and must not shine through transparent panes.
-   Keep the template rendered offscreen so native drag previews can still use it. */
+/* Workspace panes use a single in-place drop preview, never an HTML5 window
+   snapshot. Hide legacy templates too; offscreen images are unreliable inside
+   a clipped, transparent WebView on Windows. */
 .mosaic-window > .mosaic-preview {
-  top: -10000px;
-  left: -10000px;
-  width: 240px;
-  height: 80px;
-  background: var(--tokyo-bg);
-  pointer-events: none;
+  display: none;
 }
 
 @media (prefers-reduced-transparency: reduce) {
@@ -934,7 +939,6 @@
 /* The draggable divider between panes. */
 .mosaic-split {
   background: var(--tokyo-bg-hl);
-  width: 4px;
 }
 
 .mosaic-split:hover,

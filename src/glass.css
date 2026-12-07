@@ -41,10 +41,10 @@
 /* The entire WebView, including body-portaled menus and dialogs, shares the
    native outer shape. Clipping just app-shell leaves rectangular portal
    backgrounds at the corners. Native hosts also suppress OS frame borders. */
-:root[data-rounded-window='true']:not([data-window-fullscreen='true']) {
+:root[data-rounded-window='true']:not([data-native-corners='true']):not([data-window-fullscreen='true']) {
   --vibe-window-radius: 14px;
 }
-:root[data-rounded-window='true']:not([data-window-fullscreen='true']) body {
+:root[data-rounded-window='true']:not([data-native-corners='true']):not([data-window-fullscreen='true']) body {
   clip-path: inset(0 round var(--vibe-window-radius));
 }
 .app-shell { border-radius: var(--vibe-window-radius); }

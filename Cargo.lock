@@ -6935,13 +6935,14 @@ checksum = "0b928f33d975fc6ad9f86c8f283853ad26bdd5b10b7f1542aa2fa15e2289105a"
 
 [[package]]
 name = "vibeshell-desktop"
-version = "1.2.1"
+version = "1.2.2"
 dependencies = [
  "anyhow",
  "argon2 0.5.3",
  "async-trait",
  "axum",
  "base64 0.21.7",
+ "cc",
  "chrono",
  "directories",
  "env_logger",
@@ -6992,7 +6993,7 @@ dependencies = [
 
 [[package]]
 name = "vibeshell-plugins"
-version = "1.2.1"
+version = "1.2.2"
 dependencies = [
  "serde",
  "serde_json",
@@ -7000,7 +7001,7 @@ dependencies = [
 
 [[package]]
 name = "vshell"
-version = "1.2.1"
+version = "1.2.2"
 dependencies = [
  "anyhow",
  "clap",

@@ -13,7 +13,7 @@ vi.mock('@tauri-apps/api/event', () => ({
 }));
 vi.mock('@tauri-apps/api/window', () => ({ getCurrentWindow: () => mocks.native }));
 vi.mock('./tauri', () => ({ safeInvoke: mocks.invoke }));
-import { dragNativeWindow, receiveWindowDrops, requestDock } from './nativeDock';
+import { dragNativeWindow, positionTornOutWindow, receiveWindowDrops, requestDock } from './nativeDock';
 import { useDetachedOwnership, type TransferSnapshot } from './detach';
 const snapshot: TransferSnapshot = {
   target: { kind: 'terminal', sessionId: 'source', title: 'Shell' },
@@ -99,5 +99,39 @@ describe('native window docking handshake', () => {
     mocks.invoke.mockResolvedValue({ success: true, data: { x: 500, y: 240, primaryDown: true, escapeDown: true } });
     const drop = vi.fn(async () => {}); await dragNativeWindow(drop);
     expect(drop).not.toHaveBeenCalled(); expect(mocks.native.setPosition).toHaveBeenCalledWith(expect.objectContaining({ x: 100, y: 200 }));
+  });
+
+  it('places a hidden tear-out in physical pixels before it is shown', async () => {
+    mocks.native.scaleFactor.mockResolvedValue(1.25);
+    mocks.invoke.mockResolvedValue({ success: true, data: { x: 1390.140625, y: 310.125, primaryDown: true, escapeDown: false } });
+    await positionTornOutWindow();
+    expect(mocks.native.setPosition).toHaveBeenCalledWith(expect.objectContaining({ x: 1278, y: 288 }));
+    expect(mocks.native.startDragging).not.toHaveBeenCalled();
+  });
+
+  it('does not move a window when cancelled during the initial native query', async () => {
+    const controller = new AbortController();
+    mocks.invoke.mockImplementationOnce(async () => {
+      controller.abort();
+      return { success: true, data: { x: 500, y: 240, primaryDown: true, escapeDown: false } };
+    });
+    const drop = vi.fn(async () => {});
+    await dragNativeWindow(drop, true, controller.signal);
+    expect(mocks.native.setPosition).not.toHaveBeenCalled();
+    expect(drop).not.toHaveBeenCalled();
+    expect(document.body).not.toHaveClass('detached-window-dragging');
+  });
+
+  it('refreshes the physical release point when mouseup arrives during initialization', async () => {
+    mocks.invoke.mockResolvedValueOnce({ success: true, data: { x: 500, y: 240, primaryDown: true, escapeDown: false } })
+      .mockResolvedValue({ success: true, data: { x: 810, y: 520, primaryDown: false, escapeDown: false } });
+    mocks.native.outerPosition.mockImplementationOnce(async () => {
+      document.dispatchEvent(new MouseEvent('mouseup', { screenX: 1, screenY: 1 }));
+      return { x: 100, y: 200 };
+    });
+    const drop = vi.fn(async () => {});
+    await dragNativeWindow(drop);
+    expect(drop).toHaveBeenCalledWith(expect.objectContaining({ x: 810, y: 520 }));
+    expect(mocks.native.setPosition).toHaveBeenLastCalledWith(expect.objectContaining({ x: 410, y: 480 }));
   });
 });
