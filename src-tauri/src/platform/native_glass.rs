@@ -193,9 +193,6 @@ mod windows_glass {
     const FRAME_SUBCLASS_ID: usize = 0x5649_4245;
 
     #[link(name = "vibeshell_windows_backdrop", kind = "static")]
-    #[link(name = "d3d11")]
-    #[link(name = "dxgi")]
-    #[link(name = "dcomp")]
     #[link(name = "dwmapi")]
     #[link(name = "comctl32")]
     #[link(name = "advapi32")]

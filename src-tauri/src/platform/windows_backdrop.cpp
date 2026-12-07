@@ -66,6 +66,15 @@ struct Api {
     CreateWindowShared create_window = nullptr;
     SetAttribute set = nullptr;
     GetAttribute get = nullptr;
+    HMODULE d3d_module = nullptr, dcomp_module = nullptr;
+    decltype(&D3D11CreateDevice) create_device = nullptr;
+    decltype(&DCompositionCreateDevice3) create_composition = nullptr;
+
+    ~Api() {
+        // Backdrop releases all COM objects before this owner is destroyed.
+        if (dcomp_module) FreeLibrary(dcomp_module);
+        if (d3d_module) FreeLibrary(d3d_module);
+    }
     bool load() noexcept {
         // These two private exports have different ABIs on old Windows.
         // Unknown future families must keep the documented system fallback.
@@ -83,7 +92,17 @@ struct Api {
         create_window = reinterpret_cast<CreateWindowShared>(GetProcAddress(dwm, MAKEINTRESOURCEA(147)));
         set = reinterpret_cast<SetAttribute>(GetProcAddress(user, "SetWindowCompositionAttribute"));
         get = reinterpret_cast<GetAttribute>(GetProcAddress(user, "GetWindowCompositionAttribute"));
-        return create && update && create_window && set;
+        if (!create || !update || !create_window || !set) return false;
+        // The GPU material is optional, including for headless CLI/test hosts.
+        // Resolve the public device constructors only on a supported GUI path;
+        // a missing constructor must select the system material, not make the
+        // executable fail in the Windows loader before main().
+        d3d_module = LoadLibraryExW(L"d3d11.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+        dcomp_module = LoadLibraryExW(L"dcomp.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+        if (!d3d_module || !dcomp_module) return false;
+        create_device = reinterpret_cast<decltype(create_device)>(GetProcAddress(d3d_module, "D3D11CreateDevice"));
+        create_composition = reinterpret_cast<decltype(create_composition)>(GetProcAddress(dcomp_module, "DCompositionCreateDevice3"));
+        return create_device && create_composition;
     }
 };
 
@@ -152,11 +171,11 @@ struct Backdrop {
     HRESULT create_graph() noexcept {
         HRESULT hr;
 #define TRY_NATIVE(call) do { hr = (call); if (FAILED(hr)) return hr; } while (0)
-        TRY_NATIVE(D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr,
+        TRY_NATIVE(api.create_device(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr,
             D3D11_CREATE_DEVICE_BGRA_SUPPORT, nullptr, 0, D3D11_SDK_VERSION,
             &graphics, nullptr, nullptr));
         TRY_NATIVE(graphics.As(&dxgi));
-        TRY_NATIVE(DCompositionCreateDevice3(dxgi.Get(), IID_PPV_ARGS(&device)));
+        TRY_NATIVE(api.create_composition(dxgi.Get(), IID_PPV_ARGS(&device)));
         TRY_NATIVE(device.As(&effects));
         // Below the WebView, never over its text, controls or input surface.
         TRY_NATIVE(device->CreateTargetForHwnd(hwnd, FALSE, &target));

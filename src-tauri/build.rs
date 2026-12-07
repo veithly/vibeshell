@@ -15,7 +15,7 @@ fn main() {
             .flag_if_supported("/Zl")
             .flag_if_supported("-std=c++17")
             .compile("vibeshell_windows_backdrop");
-        for library in ["d3d11", "dxgi", "dcomp", "dwmapi", "comctl32", "advapi32"] {
+        for library in ["dwmapi", "comctl32", "advapi32"] {
             println!("cargo:rustc-link-lib={library}");
         }
     }

@@ -160,9 +160,11 @@ or obscured child is rejected rather than accidentally sampling the parent.
 
 The final debug executable's dependency list was compared with a link-only
 Tauri control without this shim: both retain the same existing VCRUNTIME DLLs.
-The new native host adds the OS's D3D11/DirectComposition libraries, not MSVCP140
-or an additional C++ exception-runtime requirement. This is not an installer
-or release-packaging test.
+The new native host uses the OS's D3D11/DirectComposition libraries, not MSVCP140
+or an additional C++ exception-runtime requirement. The optional GPU constructors
+are resolved from System32 only when the supported GUI material is initialized;
+headless executables must not acquire a hard dependency on those entry points.
+This is not an installer or release-packaging test.
 
 Also check light/dark appearance, native move/resize, maximize/restore, snap,
 and multi-monitor DPI transitions. These are distinct from DOM-only tests.
