@@ -164,6 +164,11 @@ The new native host uses the OS's D3D11/DirectComposition libraries, not MSVCP14
 or an additional C++ exception-runtime requirement. The optional GPU constructors
 are resolved from System32 only when the supported GUI material is initialized;
 headless executables must not acquire a hard dependency on those entry points.
+Manifest-less Windows integration-test binaries also load System32 comctl32
+5.82, where GetWindowSubclass is exported by ordinal only. The backdrop uses
+a window-owned property rather than that named import for its reentrancy and
+lifetime checks. This preserves compatibility for headless consumers of the
+core library without adding a GUI activation manifest to them.
 This is not an installer or release-packaging test.
 
 Also check light/dark appearance, native move/resize, maximize/restore, snap,

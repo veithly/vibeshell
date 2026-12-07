@@ -21,6 +21,10 @@ namespace {
 using Microsoft::WRL::ComPtr;
 constexpr UINT_PTR SUBCLASS_ID = 0x5642474c;
 constexpr UINT_PTR TIMER_ID = 0x56424754;
+// GetWindowSubclass is ordinal-only in the System32 comctl32 5.82 loaded
+// by manifest-less Rust integration tests. Use an HWND-owned property for
+// identity/lifetime instead of introducing that named loader dependency.
+constexpr wchar_t BACKDROP_PROPERTY[] = L"VibeShell.LiveGpuBackdrop.5642474c";
 constexpr float BLUR_DIP = 18.0f;
 using CreateShared = HRESULT(WINAPI*)(HWND, void*, void**, HTHUMBNAIL*);
 using CreateWindowShared = HRESULT(WINAPI*)(HWND, HWND, DWORD, DWM_THUMBNAIL_PROPERTIES*, void*, void**, HTHUMBNAIL*);
@@ -379,13 +383,13 @@ LRESULT CALLBACK backdrop_proc(HWND hwnd, UINT message, WPARAM wp, LPARAM lp, UI
     auto* backdrop = reinterpret_cast<Backdrop*>(data);
     if (message == WM_NCDESTROY) {
         KillTimer(hwnd, TIMER_ID); RemoveWindowSubclass(hwnd, backdrop_proc, SUBCLASS_ID);
+        RemovePropW(hwnd, BACKDROP_PROPERTY);
         destroy_backdrop(backdrop);
         return DefSubclassProc(hwnd, message, wp, lp);
     }
     if (message == WM_TIMER && wp == TIMER_ID) { backdrop->tick(); return 0; }
     const LRESULT result = DefSubclassProc(hwnd, message, wp, lp);
-    DWORD_PTR current = 0;
-    if (!GetWindowSubclass(hwnd, backdrop_proc, SUBCLASS_ID, &current) || current != data) return result;
+    if (GetPropW(hwnd, BACKDROP_PROPERTY) != reinterpret_cast<HANDLE>(data)) return result;
     if (message == WM_WINDOWPOSCHANGED || message == WM_DPICHANGED || message == WM_DISPLAYCHANGE
         || message == WM_SETTINGCHANGE || message == WM_POWERBROADCAST || message == WM_THEMECHANGED) {
         backdrop->tick(message != WM_WINDOWPOSCHANGED);
@@ -398,18 +402,22 @@ LRESULT CALLBACK backdrop_proc(HWND hwnd, UINT message, WPARAM wp, LPARAM lp, UI
 // the shim needs no C++ exception runtime and does not throw across Rust.
 extern "C" HRESULT vibeshell_attach_live_backdrop(HWND hwnd) noexcept {
     if (!IsWindow(hwnd) || GetWindowThreadProcessId(hwnd, nullptr) != GetCurrentThreadId()) return E_INVALIDARG;
-    DWORD_PTR existing = 0;
-    if (GetWindowSubclass(hwnd, backdrop_proc, SUBCLASS_ID, &existing)) return S_OK;
+    if (GetPropW(hwnd, BACKDROP_PROPERTY)) return S_OK;
     void* memory = HeapAlloc(GetProcessHeap(), 0, sizeof(Backdrop));
     if (!memory) return E_OUTOFMEMORY;
     auto* backdrop = new(memory) Backdrop(hwnd);
     const HRESULT hr = backdrop->initialize();
     if (FAILED(hr)) { destroy_backdrop(backdrop); return hr; }
+    if (!SetPropW(hwnd, BACKDROP_PROPERTY, reinterpret_cast<HANDLE>(backdrop))) {
+        destroy_backdrop(backdrop); return E_FAIL;
+    }
     if (!SetWindowSubclass(hwnd, backdrop_proc, SUBCLASS_ID, reinterpret_cast<DWORD_PTR>(backdrop))) {
+        RemovePropW(hwnd, BACKDROP_PROPERTY);
         destroy_backdrop(backdrop); return E_FAIL;
     }
     if (!SetTimer(hwnd, TIMER_ID, 100, nullptr)) {
         RemoveWindowSubclass(hwnd, backdrop_proc, SUBCLASS_ID);
+        RemovePropW(hwnd, BACKDROP_PROPERTY);
         destroy_backdrop(backdrop); return E_FAIL;
     }
     // The window now owns the backing until WM_NCDESTROY.
