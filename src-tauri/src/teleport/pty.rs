@@ -37,20 +37,30 @@ impl TeleportPty {
         }
         let writer = self.writer.clone();
         let data = data.to_vec();
+        let completed = Arc::new(AtomicBool::new(false));
+        let written = completed.clone();
         let task = tokio::task::spawn_blocking(move || -> Result<()> {
             let mut writer = writer
                 .lock()
                 .map_err(|_| anyhow!("PTY writer lock poisoned"))?;
             writer.write_all(&data)?;
             writer.flush()?;
+            // The child can consume the last input and exit before Tokio
+            // schedules this task's completion. Do not misreport that accepted
+            // write as cancelled merely because the exit monitor runs first.
+            written.store(true, Ordering::Release);
             Ok(())
         });
         tokio::select! {
+            biased;
             result = tokio::time::timeout(Duration::from_secs(10), task) => match result {
                 Ok(result) => result.context("PTY writer task failed")?,
                 Err(_) => { self.kill(); Err(anyhow!("Teleport input timed out; the session was closed, input was not replayed")) }
             },
-            _ = cancelled(self.target.cancellation()) => { self.kill(); Err(anyhow!("Teleport input cancelled")) }
+            _ = cancelled(self.target.cancellation()) => {
+                if completed.load(Ordering::Acquire) { Ok(()) }
+                else { self.kill(); Err(anyhow!("Teleport input cancelled")) }
+            }
         }
     }
 
