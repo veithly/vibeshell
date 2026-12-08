@@ -1,4 +1,5 @@
 import { useEffect, useRef, useImperativeHandle, forwardRef, useCallback, useState } from 'react';
+import { useTranslation } from 'react-i18next';
 import { Terminal as XTerm } from '@xterm/xterm';
 import { FitAddon } from '@xterm/addon-fit';
 import { WebLinksAddon } from '@xterm/addon-web-links';
@@ -16,7 +17,7 @@ import { flushInputBatch } from '../../lib/tauri';
 
 type ConnectionStatus = 'initializing' | 'listening' | 'receiving' | 'error';
 
-interface CliTypingEvent { sessionId: string; text: string }
+interface CliTypingEvent { sessionId: string; text: string; attachmentId?: string }
 
 function fitTerminalIfRenderable(fitAddon: FitAddon, terminalElement: HTMLElement | null): boolean {
   if (!terminalElement?.isConnected) return false;
@@ -181,11 +182,13 @@ export interface TerminalHandle {
 
 export const Terminal = forwardRef<TerminalHandle, TerminalProps>(
   function Terminal({ sessionId, onData }, ref) {
+    const { t } = useTranslation();
     const terminalRef = useRef<HTMLDivElement>(null);
     const xtermRef = useRef<XTerm | null>(null);
     const fitAddonRef = useRef<FitAddon | null>(null);
     const eventUnlistenRef = useRef<(() => void) | null>(null);
-    const [_connectionStatus, setConnectionStatus] = useState<ConnectionStatus>('initializing');
+    const [connectionStatus, setConnectionStatus] = useState<ConnectionStatus>('initializing');
+    const [attachmentAttempt, setAttachmentAttempt] = useState(0);
     const [terminalInitializationFor, setTerminalInitializationFor] = useState<string | null | undefined>(null);
     const [terminalReadyFor, setTerminalReadyFor] = useState<string | null | undefined>(null);
     const receivedDataRef = useRef(false);
@@ -473,12 +476,16 @@ export const Terminal = forwardRef<TerminalHandle, TerminalProps>(
 
       let outputUnlisten: (() => void) | null = null;
       let agentInputUnlisten: (() => void) | null = null;
+      let errorUnlisten: (() => void) | null = null;
       let shouldDetach = false;
       let disposed = false;
+      let outputFailed = false;
+      const attachmentId = crypto.randomUUID();
 
       interface SessionOutputEvent {
         session_id?: string;
         sessionId?: string;
+        attachmentId?: string;
         /** Base64-encoded terminal output (backend coalesces bursts). */
         data: string;
       }
@@ -499,6 +506,8 @@ export const Terminal = forwardRef<TerminalHandle, TerminalProps>(
           const { listen } = await import('@tauri-apps/api/event');
 
           outputUnlisten = await listen<SessionOutputEvent>('session-output', (event) => {
+            if (disposed) return;
+            if (event.payload?.attachmentId && event.payload.attachmentId !== attachmentId) return;
             const payloadSessionId = event.payload?.session_id ?? event.payload?.sessionId;
             if (payloadSessionId === sessionId && event.payload?.data) {
               if (!receivedDataRef.current) {
@@ -515,8 +524,10 @@ export const Terminal = forwardRef<TerminalHandle, TerminalProps>(
           agentInputUnlisten = await listen<CliTypingEvent>(
             'cli-terminal-typing',
             (event) => {
+              if (disposed) return;
               const input = event.payload;
               if (input?.sessionId !== sessionId || !input.text) return;
+              if (input.attachmentId && input.attachmentId !== attachmentId) return;
 
               // Shared-shell input is echoed by the remote PTY. Decorating the
               // cells changes only their presentation, so terminal cursor state
@@ -529,11 +540,20 @@ export const Terminal = forwardRef<TerminalHandle, TerminalProps>(
             }
           );
 
+          errorUnlisten = await listen<{ sessionId: string; attachmentId: string }>('session-output-error', (event) => {
+            if (!disposed && event.payload.sessionId === sessionId && event.payload.attachmentId === attachmentId) {
+              outputFailed = true;
+              setConnectionStatus('error');
+            }
+          });
+
           if (disposed) {
             outputUnlisten();
             agentInputUnlisten();
+            errorUnlisten();
             outputUnlisten = null;
             agentInputUnlisten = null;
+            errorUnlisten = null;
             return;
           }
 
@@ -541,7 +561,7 @@ export const Terminal = forwardRef<TerminalHandle, TerminalProps>(
 
           let attached: boolean;
           if (!isLocalShell) {
-            attached = await attachSession(sessionId);
+            attached = await attachSession(sessionId, attachmentId);
           } else {
             // Local shell: attach replays the buffered output (including the
             // initial prompt) via the session-output event. No need to send a
@@ -551,15 +571,15 @@ export const Terminal = forwardRef<TerminalHandle, TerminalProps>(
 
           if (disposed) {
             if (attached) {
-              const detach = isLocalShell ? detachLocalShellSession : detachSession;
-              await detach(sessionId);
+              if (isLocalShell) await detachLocalShellSession(sessionId);
+              else await detachSession(sessionId, attachmentId);
             }
             return;
           }
 
           shouldDetach = attached;
 
-          setConnectionStatus('listening');
+          setConnectionStatus(attached && !outputFailed ? (receivedDataRef.current ? 'receiving' : 'listening') : 'error');
         } catch (error) {
           if (disposed) return;
           console.error('[Terminal] Failed to set up session output listener:', error);
@@ -576,12 +596,13 @@ export const Terminal = forwardRef<TerminalHandle, TerminalProps>(
         disposed = true;
         outputUnlisten?.();
         agentInputUnlisten?.();
+        errorUnlisten?.();
         if (eventUnlistenRef.current === outputUnlisten) {
           eventUnlistenRef.current = null;
         }
         if (shouldDetach) {
-          const detach = isLocalShell ? detachLocalShellSession : detachSession;
-          detach(sessionId).catch((error) => {
+          const detach = isLocalShell ? detachLocalShellSession(sessionId) : detachSession(sessionId, attachmentId);
+          detach.catch((error) => {
             console.warn('[Terminal] Failed to detach session:', error);
           });
         }
@@ -594,6 +615,7 @@ export const Terminal = forwardRef<TerminalHandle, TerminalProps>(
       attachLocalShellSession,
       detachSession,
       detachLocalShellSession,
+      attachmentAttempt,
     ]);
 
 
@@ -1034,6 +1056,13 @@ export const Terminal = forwardRef<TerminalHandle, TerminalProps>(
 
     return (
       <div className="terminal-mobile-shell relative">
+        {connectionStatus === 'error' && <div role="alert" className="glass-panel flex items-center gap-3 p-2 text-xs text-tokyo-fg">
+          <span>{t('terminalOutput.unavailable')}</span>
+          <button type="button" className="glass-action" onClick={() => {
+            xtermRef.current?.reset();
+            setAttachmentAttempt(attempt => attempt + 1);
+          }}>{t('terminalOutput.retry')}</button>
+        </div>}
         <div
           ref={terminalRef}
           className="terminal-viewport w-full min-h-0 flex-1 relative overflow-hidden"

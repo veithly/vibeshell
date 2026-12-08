@@ -15,7 +15,8 @@ import {
   Store,
   History,
 } from 'lucide-react';
-import { Mosaic, MosaicWindow, type MosaicNode, type MosaicBranch } from 'react-mosaic-component2';
+import { Mosaic, type MosaicNode, type MosaicBranch } from 'react-mosaic-component2';
+import { WorkspacePaneWindow } from './components/WorkspacePaneWindow/WorkspacePaneWindow';
 import 'react-mosaic-component2/react-mosaic-component.css';
 import { cn } from './lib/utils';
 import { safeInvoke } from './lib/tauri';
@@ -1081,14 +1082,15 @@ function App() {
                             const tab = fileTabs.find((candidate) => candidate.id === pane.id);
                             if (!tab) return <div />;
                             return (
-                              <MosaicWindow<string> path={path} title={`${tab.dirty ? '● ' : ''}${tab.name}`} draggable
+                              <WorkspacePaneWindow path={path} title={`${tab.dirty ? '● ' : ''}${tab.name}`} paneId={id}
+                                onPaneDrop={(target, direction, side) => handlePaneDropTab(target, 'file', pane.id, direction, side)}
                                 className={cn('vibe-mosaic-pane--file', activeFileTabId === tab.id && 'mosaic-window-active')}
                                 toolbarControls={[
                                   <button key="detach" type="button" className="pane-chrome-button pane-chrome-detach" aria-label={t('workspaceLayout.detach')} title={t('workspaceLayout.detach')} onClick={() => { void openDetachedWindow({ kind: 'file', sessionId: tab.sessionId, path: tab.path, name: tab.name, size: tab.size }); }}><ExternalLink className="h-3.5 w-3.5" aria-hidden="true" /></button>,
                                   ...(canRemoveTerminalPane ? [<button key="close" type="button" className="pane-chrome-button pane-chrome-close" onClick={() => handleRemoveTerminalPane(id)} aria-label={t('session.removePane', { name: tab.name })} title={t('session.removePane', { name: tab.name })}><X className="h-3.5 w-3.5" aria-hidden="true" /></button>] : []),
                                 ]}>
                                 <PaneDropZone paneId={id}><Suspense fallback={<div className="h-full bg-tokyo-bg" />}><FileWorkspace tab={tab} isActive={activeFileTabId === tab.id} /></Suspense></PaneDropZone>
-                              </MosaicWindow>
+                              </WorkspacePaneWindow>
                             );
                           }
 
@@ -1102,22 +1104,13 @@ function App() {
                               : tab?.pluginId ?? id;
                             const paneTitle = tab ? `${pluginName} · ${tab.serverName}` : pluginName;
                             return (
-                              <MosaicWindow<string>
+                              <WorkspacePaneWindow
                                 path={path}
                                 title={paneTitle}
-                                draggable
+                                paneId={id}
+                                onPaneDrop={(target, direction, side) => handlePaneDropTab(target, 'plugin', pane.id, direction, side)}
+                                icon={<PluginIcon pluginId={tab?.pluginId} name={plugin?.manifest.icon} className="h-4 w-4 flex-shrink-0" />}
                                 className={cn('vibe-mosaic-pane--plugin', activePluginTabId === tab?.id && 'mosaic-window-active')}
-                                renderToolbar={({ title, toolbarControls }) => (
-                                  <div className="plugin-mosaic-toolbar flex h-full min-w-0 flex-1 items-center">
-                                    <div className="mosaic-window-title" title={title}>
-                                      <PluginIcon pluginId={tab?.pluginId} name={plugin?.manifest.icon} className="h-4 w-4 flex-shrink-0" />
-                                      <span className="min-w-0 truncate">{title}</span>
-                                    </div>
-                                    <div className="mosaic-window-controls" onMouseDown={event => event.stopPropagation()}>
-                                      {toolbarControls}
-                                    </div>
-                                  </div>
-                                )}
                                 toolbarControls={canRemoveTerminalPane ? [
                                   <button
                                     key="close"
@@ -1146,17 +1139,18 @@ function App() {
                                     </div>
                                   )}
                                 </PaneDropZone>
-                              </MosaicWindow>
+                              </WorkspacePaneWindow>
                             );
                           }
 
                           const session = sessions.find((s) => s.id === pane.id);
                           const serverName = session?.serverName ?? t('session.localShell');
                           return (
-                            <MosaicWindow<string>
+                            <WorkspacePaneWindow
                               path={path}
                               title={serverName}
-                              draggable
+                              paneId={id}
+                              onPaneDrop={(target, direction, side) => handlePaneDropTab(target, 'session', pane.id, direction, side)}
                               toolbarControls={canRemoveTerminalPane ? [
                                 <button
                                   key="close"
@@ -1193,7 +1187,7 @@ function App() {
                                   </Suspense>
                                 </div>
                               </PaneDropZone>
-                            </MosaicWindow>
+                            </WorkspacePaneWindow>
                           );
                         }}
                       />

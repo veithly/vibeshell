@@ -1,4 +1,5 @@
 {
+  "terminalOutput": { "unavailable": "Terminal output is unavailable. Reattach to this session without replaying commands.", "retry": "Retry attachment" },
   "markdown": { "preview": "Markdown preview", "mode": "Document view", "blockedImage": "Only images inside the document folder load automatically", "loadImage": "Load external image", "image": "Image", "large": "Preview is limited to 512 Ki characters. Switch to Source to read the rest." },
   "customTheme": {
     "title": "Custom CSS · Vibe Coding", "description": "Style the entire app with CSS: colors, fonts, tab shapes, backgrounds and pseudo-elements. Preview first, then apply to save across launches and windows.",

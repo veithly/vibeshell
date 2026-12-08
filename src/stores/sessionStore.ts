@@ -183,13 +183,13 @@ interface SessionStore {
     forceNew?: boolean
   ) => Promise<Session | null>;
   /** Attach to an existing session and start receiving output */
-  attachSession: (sessionId: string) => Promise<boolean>;
+  attachSession: (sessionId: string, attachmentId?: string) => Promise<boolean>;
   /** Attach to a local shell session (replays buffered output) */
   attachLocalShellSession: (sessionId: string) => Promise<boolean>;
   /** Detach a terminal view from a local PTY session. */
   detachLocalShellSession: (sessionId: string) => Promise<boolean>;
   /** Detach from a session */
-  detachSession: (sessionId: string) => Promise<boolean>;
+  detachSession: (sessionId: string, attachmentId?: string) => Promise<boolean>;
   /** Send input data to a session */
   sendInput: (sessionId: string, data: string) => Promise<boolean>;
   /**
@@ -474,10 +474,11 @@ export const useSessionStore = create<SessionStore>((set, get) => ({
     return finishFailure(result.error);
   },
 
-  attachSession: async (sessionId: string) => {
+  attachSession: async (sessionId: string, attachmentId?: string) => {
     const result = await safeInvoke<SessionInfo>('session_attach', {
       request: {
         sessionId: sessionId,
+        attachmentId,
       },
     });
 
@@ -518,10 +519,11 @@ export const useSessionStore = create<SessionStore>((set, get) => ({
     return result.success;
   },
 
-  detachSession: async (sessionId: string) => {
+  detachSession: async (sessionId: string, attachmentId?: string) => {
     const result = await safeInvoke('session_detach', {
       request: {
         sessionId: sessionId,
+        attachmentId,
       },
     });
     if (!result.success) {

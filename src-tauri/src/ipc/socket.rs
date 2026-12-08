@@ -1158,12 +1158,30 @@ impl IpcServer {
 
         // An idle PTY may never write again. Detect the client closing the
         // socket, rather than leaking an attachment or detaching another client.
-        let mut peer = interprocess::TryClone::try_clone(&stream)?;
-        let (closed_tx, mut closed_rx) = tokio::sync::oneshot::channel();
-        std::thread::spawn(move || {
-            let _ = std::io::Read::read(&mut peer, &mut [0]);
-            let _ = closed_tx.send(());
-        });
+        #[cfg(not(windows))]
+        let closed = {
+            let mut peer = interprocess::TryClone::try_clone(&stream)?;
+            let (closed_tx, closed_rx) = tokio::sync::oneshot::channel();
+            std::thread::spawn(move || {
+                let _ = std::io::Read::read(&mut peer, &mut [0]);
+                let _ = closed_tx.send(());
+            });
+            closed_rx
+        };
+        #[cfg(windows)]
+        let closed = async {
+            // A duplicate synchronous Windows handle still shares the pipe's
+            // file object: a pending ReadFile can block its output writes.
+            // Only this server thread probes/uses the handle; never leave a
+            // blocking disconnect read outstanding while forwarding output.
+            loop {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                if !matches!(pipe_bytes_available(&stream), Ok(0)) {
+                    break;
+                }
+            }
+        };
+        tokio::pin!(closed);
         rt_handle.block_on(session.attach());
         log::info!("[IPC] Streaming attach started for session {}", session_id);
 
@@ -1184,7 +1202,7 @@ impl IpcServer {
         loop {
             let message = rt_handle.block_on(async {
                 tokio::select! { biased;
-                    _ = &mut closed_rx => None,
+                    _ = &mut closed => None,
                     shape = typing.recv(), if cli_database.is_none() => Some(shape.map(|text| IpcMessage::CliTyping {session_id: session_id.clone(), text})),
                     bytes = receiver.recv() => Some(bytes.map(|data| IpcMessage::SessionOutput {session_id: session_id.clone(), data})),
                     _ = tokio::time::sleep(std::time::Duration::from_secs(2)) => {
@@ -2621,12 +2639,34 @@ impl IpcClient {
         reader: &mut BufReader<interprocess::local_socket::Stream>,
         deadline: Option<Instant>,
     ) -> Result<IpcMessage> {
+        Self::read_message(reader, deadline, None)?.context("IPC response cancelled")
+    }
+
+    /// A window-owned output stream can close while the PTY is silent. Keep
+    /// partial frames within this call; cancellation never consumes a sibling
+    /// window's stream or changes an active Windows pipe's blocking mode.
+    pub(crate) fn read_stream_message(
+        reader: &mut BufReader<interprocess::local_socket::Stream>,
+        cancelled: &std::sync::atomic::AtomicBool,
+    ) -> Result<Option<IpcMessage>> {
+        Self::read_message(reader, None, Some(cancelled))
+    }
+
+    fn read_message(
+        reader: &mut BufReader<interprocess::local_socket::Stream>,
+        deadline: Option<Instant>,
+        cancelled: Option<&std::sync::atomic::AtomicBool>,
+    ) -> Result<Option<IpcMessage>> {
         let mut line = Vec::new();
+        let polling = deadline.is_some() || cancelled.is_some();
         #[cfg(not(windows))]
-        if deadline.is_some() {
+        if polling {
             reader.get_ref().set_nonblocking(true)?;
         }
         loop {
+            if cancelled.is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Acquire)) {
+                return Ok(None);
+            }
             if deadline.is_some_and(|until| Instant::now() >= until) {
                 anyhow::bail!("VibeShell service did not reply in time. Check the existing session; execution status is unknown. Do not replay the command or open another window.");
             }
@@ -2634,7 +2674,7 @@ impl IpcClient {
             // request. This reader owns the receive side: once peek reports
             // data, one fill_buf can read it without waiting for a whole line.
             #[cfg(windows)]
-            if deadline.is_some() && reader.buffer().is_empty() {
+            if polling && reader.buffer().is_empty() {
                 let available = pipe_bytes_available(reader.get_ref())
                     .context("Service unavailable before replying; do not replay a command with unknown status")?;
                 if available == 0 {
@@ -2646,7 +2686,7 @@ impl IpcClient {
                 Ok([]) => anyhow::bail!("Service closed before replying; update CLI and service together. Do not replay a command with unknown status."),
                 Ok(bytes) => bytes,
                 Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-                Err(e) if deadline.is_some() && e.kind() == io::ErrorKind::WouldBlock => {
+                Err(e) if polling && e.kind() == io::ErrorKind::WouldBlock => {
                     std::thread::sleep(Duration::from_millis(10));
                     continue;
                 }
@@ -2661,10 +2701,12 @@ impl IpcClient {
             }
         }
         #[cfg(not(windows))]
-        if deadline.is_some() {
+        if polling {
             reader.get_ref().set_nonblocking(false)?;
         }
-        serde_json::from_slice(&line).context("Failed to parse IPC response")
+        serde_json::from_slice(&line)
+            .map(Some)
+            .context("Failed to parse IPC response")
     }
 
     /// Cross-process startup election; the OS releases the lock even on a crash.
@@ -2731,6 +2773,10 @@ impl IpcClient {
         socket_name_display()
     }
 }
+
+#[cfg(test)]
+#[path = "streaming_test.rs"]
+mod streaming_test;
 
 #[cfg(test)]
 mod tests {

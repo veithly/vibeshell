@@ -68,7 +68,9 @@ export function sanitizeTree(value: unknown, validIds?: Set<string>): MosaicNode
 }
 
 export function paneAtPoint(x: number, y: number): PanePlacement | null {
-  const pane = document.elementFromPoint?.(x, y)?.closest<HTMLElement>('[data-pane-id]');
+  const hit = document.elementFromPoint?.(x, y);
+  const pane = hit?.closest<HTMLElement>('[data-pane-id]')
+    ?? hit?.closest('.workspace-pane-toolbar')?.closest('.mosaic-window')?.querySelector<HTMLElement>('[data-pane-id]');
   if (!pane?.dataset.paneId) return null;
   const rect = pane.getBoundingClientRect();
   return { paneId: pane.dataset.paneId, side: sideAt(x, y, { x: rect.left, y: rect.top, width: rect.width, height: rect.height }) };

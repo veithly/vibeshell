@@ -89,6 +89,19 @@ jobs:
       - run: cargo fmt --all -- --check
       - run: cargo check --workspace --locked
       - run: cargo test --workspace --locked
+      - name: Diagnose Windows test loader failures
+        if: failure() && runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer\vswhere.exe'
+          $dumpbin = & $vswhere -latest -products '*' -find 'VC\Tools\MSVC\**\bin\Hostx64\x64\dumpbin.exe' | Select-Object -First 1
+          if ($dumpbin) {
+            $tests = Get-ChildItem target/debug -Recurse -Filter 'cloud_sync_webdav_integration_test*.exe' -File -ErrorAction SilentlyContinue
+            foreach ($test in $tests) {
+              Write-Host "PE imports for $($test.FullName)"
+              & $dumpbin /imports $test.FullName
+            }
+          }
       - run: cargo run --locked -p vibeshell-plugins --example export_references -- --check
       - name: iOS simulator compile check
         if: runner.os == 'macOS'
