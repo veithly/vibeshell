@@ -1,5 +1,15 @@
 # Changelog
 
+## 1.2.3 — 2026-12-08
+
+### Reliable shared terminal output
+
+- Start daemon output subscriptions only after the receiving terminal is ready. Replay buffered prompts on every attachment, including tab switches and detached windows, without broadcasting another window's replay.
+- Cancel only the owning window's subscription and ignore stale attachment events. Report output failures and allow reattachment without repeating commands or opening a second SSH session.
+- Avoid a pending synchronous Windows pipe read during streaming output, so an idle observer cannot block subsequent writes.
+- Correct the Teleport PTY final-input/child-exit race that could report successfully written input as cancelled.
+- Includes the Windows live glass and workspace drag fixes prepared for 1.2.2. Upgrade desktop and CLI/daemon together after saving work.
+
 ## 1.2.2 — 2026-12-07
 
 ### Windows glass and workspace stability

@@ -1,7 +1,7 @@
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use std::process::Command;
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{atomic::Ordering, Arc, RwLock};
 use tauri::{AppHandle, Emitter, State};
 
 use crate::ipc::{IpcClient, IpcMessage, IpcSessionInfo};
@@ -11,6 +11,9 @@ use crate::ssh::PtyConfig;
 use crate::storage::Database;
 
 use super::SftpState;
+
+#[path = "remote_output.rs"]
+mod remote_output;
 
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -45,6 +48,14 @@ pub struct SessionIdRequest {
     pub session_id: String,
 }
 
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionAttachmentRequest {
+    pub session_id: String,
+    #[serde(default)]
+    pub attachment_id: Option<String>,
+}
+
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SendInputRequest {
@@ -75,7 +86,7 @@ pub enum SessionAccessMode {
 
 pub struct SessionAccessState {
     mode: RwLock<SessionAccessMode>,
-    remote_forwarders: Mutex<HashSet<String>>,
+    remote_outputs: remote_output::RemoteOutputs,
     local_manager: std::sync::OnceLock<std::sync::Weak<SessionManager>>,
 }
 
@@ -83,7 +94,7 @@ impl SessionAccessState {
     pub fn new(mode: SessionAccessMode) -> Self {
         Self {
             mode: RwLock::new(mode),
-            remote_forwarders: Mutex::new(HashSet::new()),
+            remote_outputs: remote_output::RemoteOutputs::default(),
             local_manager: std::sync::OnceLock::new(),
         }
     }
@@ -117,19 +128,8 @@ impl SessionAccessState {
         }
     }
 
-    fn mark_remote_forwarder_started(&self, session_id: &str) -> bool {
-        let mut started = self
-            .remote_forwarders
-            .lock()
-            .expect("remote forwarder lock poisoned");
-        started.insert(session_id.to_string())
-    }
-
-    fn clear_remote_forwarder(&self, session_id: &str) {
-        self.remote_forwarders
-            .lock()
-            .expect("remote forwarder lock poisoned")
-            .remove(session_id);
+    pub(crate) fn close_window_outputs(&self, label: &str) {
+        self.remote_outputs.close_window(label);
     }
 }
 
@@ -309,80 +309,105 @@ async fn find_remote_reusable_session(server_name: &str) -> Result<Option<Sessio
         .min_by_key(|session| session.created_at))
 }
 
-fn start_remote_session_forwarder(
-    app: AppHandle,
+async fn start_remote_session_forwarder(
+    webview: tauri::WebviewWindow,
     session_id: String,
+    attachment_id: String,
     access_state: Arc<SessionAccessState>,
-) {
-    if !access_state.mark_remote_forwarder_started(&session_id) {
-        return;
-    }
-
+) -> Result<(), String> {
+    let label = webview.label().to_owned();
+    let cancelled = access_state
+        .remote_outputs
+        .begin(&label, &session_id, &attachment_id);
+    let (ready, acknowledged) = tokio::sync::oneshot::channel();
     std::thread::spawn(move || {
+        let mut ready = Some(ready);
         let result = (|| -> Result<(), String> {
-            use std::io::BufRead;
-
             let mut reader = IpcClient::connect_streaming(&IpcMessage::AttachSession {
                 session_id: session_id.clone(),
             })
             .map_err(|e| e.to_string())?;
-
             IpcClient::read_attach_ack(&mut reader).map_err(|error| error.to_string())?;
-
-            let mut line = String::new();
-            loop {
-                line.clear();
-                match reader.read_line(&mut line) {
-                    Ok(0) => break,
-                    Ok(_) => {
-                        let trimmed = line.trim();
-                        if trimmed.is_empty() {
-                            continue;
-                        }
-
-                        match serde_json::from_str::<IpcMessage>(trimmed) {
-                            Ok(IpcMessage::SessionOutput { session_id, data }) => {
-                                emit_session_output_event(&app, &session_id, data);
-                            }
-                            Ok(IpcMessage::CliTyping { session_id, text }) => {
-                                let _ = app.emit(
-                                    "cli-terminal-typing",
-                                    serde_json::json!({"sessionId":session_id,"text":text}),
-                                );
-                            }
-                            Ok(IpcMessage::SessionEnded { .. }) => break,
-                            Ok(_) => {}
-                            Err(err) => {
-                                log::warn!(
-                                    "[RemoteSession] Failed to parse streaming IPC payload for {}: {}",
-                                    session_id,
-                                    err
-                                );
-                            }
+            if cancelled.load(Ordering::Acquire) {
+                return Ok(());
+            }
+            if ready
+                .take()
+                .expect("single attach acknowledgement")
+                .send(Ok(()))
+                .is_err()
+            {
+                return Ok(());
+            }
+            // This stream begins only AFTER this WebView installs its listener.
+            // The daemon atomically sends replay followed by live output. Never
+            // broadcast one window's replay into another window of the session.
+            while let Some(message) = IpcClient::read_stream_message(&mut reader, &cancelled)
+                .map_err(|error| error.to_string())?
+            {
+                if cancelled.load(Ordering::Acquire) {
+                    break;
+                }
+                match message {
+                    IpcMessage::SessionOutput {
+                        session_id: source,
+                        data,
+                    } if source == session_id => {
+                        for chunk in data.chunks(MAX_OUTPUT_EVENT_BYTES) {
+                            webview
+                                .emit_to(
+                                    &label,
+                                    "session-output",
+                                    serde_json::json!({
+                                        "session_id": session_id,
+                                        "attachmentId": attachment_id,
+                                        "data": encode_output_payload(chunk),
+                                    }),
+                                )
+                                .map_err(|error| error.to_string())?;
                         }
                     }
-                    Err(err) => {
-                        return Err(format!(
-                            "Failed to read remote streaming output for {}: {}",
-                            session_id, err
-                        ));
+                    IpcMessage::CliTyping {
+                        session_id: source,
+                        text,
+                    } if source == session_id => {
+                        webview
+                            .emit_to(
+                                &label,
+                                "cli-terminal-typing",
+                                serde_json::json!({"sessionId":session_id,"attachmentId":attachment_id,"text":text}),
+                            )
+                            .map_err(|error| error.to_string())?;
                     }
+                    IpcMessage::SessionEnded { reason } => return Err(reason),
+                    IpcMessage::Error { message } => return Err(message),
+                    _ => {}
                 }
             }
-
             Ok(())
         })();
-
-        if let Err(err) = result {
-            log::warn!(
-                "[RemoteSession] Forwarder for {} stopped with error: {}",
-                session_id,
-                err
-            );
+        if let Some(ready) = ready {
+            let _ = ready.send(Err(result
+                .as_ref()
+                .err()
+                .cloned()
+                .unwrap_or_else(|| "Terminal attachment was cancelled".into())));
+        } else if let Err(error) = &result {
+            if !cancelled.load(Ordering::Acquire) {
+                log::warn!("[RemoteSession] Output stream ended for {session_id}: {error}");
+                let _ = webview.emit_to(&label, "session-output-error", serde_json::json!({
+                    "sessionId":session_id, "attachmentId":attachment_id,
+                    "message":"Terminal output disconnected. Reattach to the existing session; do not replay commands."
+                }));
+            }
         }
-
-        access_state.clear_remote_forwarder(&session_id);
+        access_state
+            .remote_outputs
+            .end(&label, &session_id, &attachment_id);
     });
+    acknowledged
+        .await
+        .map_err(|_| "Terminal output worker stopped before attaching".to_string())?
 }
 
 /// List all active sessions
@@ -450,11 +475,6 @@ pub async fn session_connect(
     if access_state.is_remote() {
         if !request.force_new {
             if let Some(session) = find_remote_reusable_session(&request.server_name).await? {
-                start_remote_session_forwarder(
-                    app,
-                    session.id.clone(),
-                    access_state.inner().clone(),
-                );
                 return Ok(session);
             }
         }
@@ -470,11 +490,6 @@ pub async fn session_connect(
         .await?
         {
             IpcMessage::SessionCreated { session_id } => {
-                start_remote_session_forwarder(
-                    app,
-                    session_id.clone(),
-                    access_state.inner().clone(),
-                );
                 return fetch_remote_session(&session_id).await;
             }
             IpcMessage::Error { message } => return Err(message),
@@ -653,15 +668,18 @@ pub async fn session_attach(
     webview: tauri::WebviewWindow,
     manager: State<'_, Arc<SessionManager>>,
     access_state: State<'_, Arc<SessionAccessState>>,
-    request: SessionIdRequest,
+    request: SessionAttachmentRequest,
 ) -> Result<SessionInfo, String> {
     if access_state.is_remote_session(&request.session_id).await {
+        let info = fetch_remote_session(&request.session_id).await?;
         start_remote_session_forwarder(
-            app,
+            webview,
             request.session_id.clone(),
+            request.attachment_id.unwrap_or_else(|| "legacy".into()),
             access_state.inner().clone(),
-        );
-        return fetch_remote_session(&request.session_id).await;
+        )
+        .await?;
+        return Ok(info);
     }
 
     let session = manager
@@ -683,23 +701,20 @@ pub async fn session_attach(
 /// Detach from a session
 #[tauri::command]
 pub async fn session_detach(
+    webview: tauri::WebviewWindow,
     manager: State<'_, Arc<SessionManager>>,
     access_state: State<'_, Arc<SessionAccessState>>,
-    request: SessionIdRequest,
+    request: SessionAttachmentRequest,
 ) -> Result<(), String> {
     if access_state.is_remote_session(&request.session_id).await {
-        return match ipc_send(IpcMessage::DetachSession {
-            session_id: request.session_id,
-        })
-        .await?
-        {
-            IpcMessage::Ok => Ok(()),
-            IpcMessage::Error { message } => Err(message),
-            other => Err(format!(
-                "Unexpected IPC response while detaching session: {:?}",
-                other
-            )),
-        };
+        // Closing our own stream balances its server attachment. A separate
+        // DetachSession message could decrement another window/CLI's count.
+        access_state.remote_outputs.end(
+            webview.label(),
+            &request.session_id,
+            request.attachment_id.as_deref().unwrap_or("legacy"),
+        );
+        return Ok(());
     }
 
     let session = manager

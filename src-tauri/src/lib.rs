@@ -241,6 +241,9 @@ pub fn run() {
             }
             if matches!(event, tauri::WindowEvent::Destroyed) {
                 platform::forget_window(window);
+                if let Some(access) = window.try_state::<Arc<SessionAccessState>>() {
+                    access.close_window_outputs(window.label());
+                }
             }
             #[cfg(target_os = "macos")]
             if matches!(

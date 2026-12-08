@@ -1,5 +1,5 @@
 import { StrictMode } from 'react';
-import { act, cleanup, render, waitFor } from '@testing-library/react';
+import { act, cleanup, fireEvent, render, waitFor } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { Terminal } from './Terminal';
 
@@ -23,6 +23,10 @@ const mocks = vi.hoisted(() => {
   });
   const noOpAsync = vi.fn(async () => true);
   const noOp = vi.fn();
+  const attachSession = vi.fn(async (_id: string, _attachment?: string) => true);
+  const detachSession = vi.fn(async (_id: string, _attachment?: string) => true);
+  const write = vi.fn();
+  const reset = vi.fn();
 
   const completionState = {
     items: [],
@@ -59,10 +63,10 @@ const mocks = vi.hoisted(() => {
     sendInput: noOpAsync,
     sendInputFast: noOp,
     resizeSession: noOpAsync,
-    attachSession: noOpAsync,
+    attachSession,
     attachLocalShellSession,
     detachLocalShellSession: noOpAsync,
-    detachSession: noOpAsync,
+    detachSession,
     sendLocalShellInput: noOpAsync,
     sendLocalShellInputFast: noOp,
     resizeLocalShellSession: noOpAsync,
@@ -81,6 +85,10 @@ const mocks = vi.hoisted(() => {
     attachLocalShellSession,
     noOpAsync,
     noOp,
+    attachSession,
+    detachSession,
+    write,
+    reset,
     completionState,
     completionActions,
     storeState,
@@ -120,7 +128,8 @@ vi.mock('@xterm/xterm', () => ({
     attachCustomKeyEventHandler() {}
     onData() { return { dispose: vi.fn() }; }
     onResize() { return { dispose: vi.fn() }; }
-    write() {}
+    write(data: unknown) { mocks.write(data); }
+    reset() { mocks.reset(); }
     writeln() {}
     paste() {}
     focus() {}
@@ -154,6 +163,8 @@ vi.mock('@xterm/addon-webgl', () => ({
 vi.mock('@tauri-apps/api/event', () => ({
   listen: mocks.listen,
 }));
+
+vi.mock('react-i18next', () => ({ useTranslation: () => ({ t: (key: string) => key }) }));
 
 vi.mock('../../stores/sessionStore', () => ({
   useSessionStore: (selector: (state: typeof mocks.storeState) => unknown) => selector(mocks.storeState),
@@ -237,6 +248,12 @@ describe('Terminal lifecycle', () => {
     mocks.registerDecoration.mockClear();
     mocks.attachLocalShellSession.mockClear();
     mocks.flushInputBatch.mockClear();
+    mocks.attachSession.mockReset().mockResolvedValue(true);
+    mocks.detachSession.mockReset().mockResolvedValue(true);
+    mocks.write.mockClear();
+    mocks.reset.mockClear();
+    mocks.noOp.mockClear();
+    mocks.storeState.sessions[0].sessionType = 'local';
     mocks.listen.mockImplementation(async (eventName, handler) => {
       mocks.operations.push('listen');
       mocks.listeners.set(eventName, handler);
@@ -303,6 +320,65 @@ describe('Terminal lifecycle', () => {
     expect(() => flushAnimationFrames()).not.toThrow();
     expect(mocks.construct).not.toHaveBeenCalled();
     expect(mocks.attachLocalShellSession).not.toHaveBeenCalled();
+  });
+
+  it('receives immediate SSH replay after listener registration and detaches its own mount', async () => {
+    mocks.storeState.sessions[0].sessionType = 'ssh';
+    mocks.attachSession.mockImplementation(async () => {
+      expect(mocks.listeners.has('session-output')).toBe(true);
+      mocks.listeners.get('session-output')?.({ payload: { session_id: 'agent-session', data: btoa('remote prompt') } });
+      return true;
+    });
+    const view = render(<Terminal sessionId="agent-session" />);
+    await act(async () => { flushAnimationFrames(); });
+    await waitFor(() => expect(mocks.attachSession).toHaveBeenCalledOnce());
+    const token = mocks.attachSession.mock.calls[0][1];
+    expect(token).toEqual(expect.any(String));
+    expect(mocks.write).toHaveBeenCalledOnce();
+    expect(Array.from(mocks.write.mock.calls[0][0] as Uint8Array)).toEqual(Array.from(new TextEncoder().encode('remote prompt')));
+    view.unmount();
+    expect(mocks.detachSession).toHaveBeenCalledWith('agent-session', token);
+  });
+
+  it('shows failed attachment and retries only the output subscription, not commands', async () => {
+    mocks.storeState.sessions[0].sessionType = 'ssh';
+    mocks.attachSession.mockResolvedValueOnce(false).mockResolvedValue(true);
+    const view = render(<Terminal sessionId="agent-session" />);
+    await act(async () => { flushAnimationFrames(); });
+    const alert = await view.findByRole('alert');
+    fireEvent.click(alert.querySelector('button')!);
+    await waitFor(() => expect(mocks.attachSession).toHaveBeenCalledTimes(2));
+    expect(mocks.attachSession.mock.calls[0][1]).not.toEqual(mocks.attachSession.mock.calls[1][1]);
+    expect(mocks.reset).toHaveBeenCalledOnce();
+    expect(mocks.noOp).not.toHaveBeenCalled();
+    expect(view.queryByRole('alert')).not.toBeInTheDocument();
+  });
+
+  it('ignores stale stream failures but exposes a failure of the current mount', async () => {
+    mocks.storeState.sessions[0].sessionType = 'ssh';
+    const view = render(<Terminal sessionId="agent-session" />);
+    await act(async () => { flushAnimationFrames(); });
+    await waitFor(() => expect(mocks.attachSession).toHaveBeenCalledOnce());
+    const token = mocks.attachSession.mock.calls[0][1];
+    act(() => mocks.listeners.get('session-output')?.({ payload: { session_id: 'agent-session', attachmentId: 'old', data: btoa('stale replay') } }));
+    expect(mocks.write).not.toHaveBeenCalled();
+    act(() => mocks.listeners.get('session-output-error')?.({ payload: { sessionId: 'agent-session', attachmentId: 'old' } }));
+    expect(view.queryByRole('alert')).not.toBeInTheDocument();
+    act(() => mocks.listeners.get('session-output-error')?.({ payload: { sessionId: 'agent-session', attachmentId: token } }));
+    expect(view.getByRole('alert')).toBeInTheDocument();
+  });
+
+  it('cleans up the exact attachment that finishes after unmount', async () => {
+    mocks.storeState.sessions[0].sessionType = 'ssh';
+    let finish: (value: boolean) => void = () => {};
+    mocks.attachSession.mockImplementationOnce(() => new Promise(resolve => { finish = resolve; }));
+    const view = render(<Terminal sessionId="agent-session" />);
+    await act(async () => { flushAnimationFrames(); });
+    await waitFor(() => expect(mocks.attachSession).toHaveBeenCalledOnce());
+    const token = mocks.attachSession.mock.calls[0][1];
+    view.unmount();
+    await act(async () => { finish(true); });
+    expect(mocks.detachSession).toHaveBeenCalledWith('agent-session', token);
   });
 
   it('does not fit xterm while its layout container has no renderable size', async () => {

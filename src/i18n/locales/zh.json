@@ -1,4 +1,5 @@
 {
+  "terminalOutput": { "unavailable": "终端输出已中断。可重新挂接当前会话，请勿重复执行命令。", "retry": "重新挂接" },
   "markdown": { "preview": "Markdown 预览", "mode": "文档视图", "blockedImage": "仅自动加载文档目录内的图片", "loadImage": "加载外部图片", "image": "图片", "large": "预览最多显示 512 Ki 字符，其余内容请切换到源码查看。" },
   "customTheme": {
     "title": "自定义 CSS · Vibe Coding", "description": "用 CSS 改造整个应用：颜色、字体、标签形状、背景图和伪元素。先预览，再应用保存，重启后保留并同步到独立窗口。",
