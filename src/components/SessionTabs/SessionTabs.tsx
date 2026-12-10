@@ -672,7 +672,7 @@ export function SessionTabs({ onNewSession, onReconnectSession, onOpenSessionInW
           onStartRecording={() => handleStartRecording(contextMenu.session)}
           onStopRecording={() => handleStopRecording(contextMenu.session)}
           onReconnect={() => handleReconnect(contextMenu.session)}
-          onOpenInWindow={onOpenSessionInWindow ? () => onOpenSessionInWindow(contextMenu.session) : undefined}
+          onOpenInWindow={onOpenSessionInWindow && !contextMenu.session.restoreFailed ? () => onOpenSessionInWindow(contextMenu.session) : undefined}
           onClose={() => setContextMenu(null)}
         />
       )}

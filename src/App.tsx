@@ -199,8 +199,8 @@ function App() {
   }, [fetchPlugins]);
 
   useEffect(() => {
-    void Promise.all([fetchServers(), fetchGroups()]);
-  }, [fetchServers, fetchGroups]);
+    void fetchGroups();
+  }, [fetchGroups]);
 
   useEffect(() => {
     if (!runtimeCapabilities.desktopUpdater) return;
@@ -235,8 +235,8 @@ function App() {
     if (!sessionBootstrapRef.current) {
       sessionBootstrapRef.current = (async () => {
         try {
-          const capabilities = await loadRuntimeCapabilities();
-          await fetchSessions();
+          // Profile IDs must be available before reconnecting by display name.
+          const [capabilities] = await Promise.all([loadRuntimeCapabilities(), fetchServers(), fetchSessions()]);
           if ('__TAURI_INTERNALS__' in window) {
             await syncRemoteSessions();
             const restored = await restoreWorkspaceLayout(capabilities.localShell);
@@ -296,7 +296,7 @@ function App() {
       }
       document.removeEventListener('visibilitychange', handleVisibilityChange);
     };
-  }, [createLocalShellSession, fetchSessions, loadRuntimeCapabilities, syncRemoteSessions]);
+  }, [createLocalShellSession, fetchServers, fetchSessions, loadRuntimeCapabilities, syncRemoteSessions]);
 
   useEffect(() => {
     if (!('__TAURI_INTERNALS__' in window)) return;
@@ -590,7 +590,7 @@ function App() {
 
   const resolveServerForSession = useCallback(async (session: Session) => {
     let server = servers.find((candidate) =>
-      candidate.id === session.serverId || candidate.name === session.serverName
+      candidate.id === session.serverId || (!session.restoreFailed && candidate.name === session.serverName)
     );
 
     if (server) {
@@ -599,7 +599,7 @@ function App() {
 
     await fetchServers();
     server = useServerStore.getState().servers.find((candidate) =>
-      candidate.id === session.serverId || candidate.name === session.serverName
+      candidate.id === session.serverId || (!session.restoreFailed && candidate.name === session.serverName)
     );
 
     return server ?? null;
@@ -1067,7 +1067,12 @@ function App() {
                   </div>
                 ))}
                 <div className={cn('min-h-0 flex-1 flex-col', terminalAreaHidden ? 'hidden' : 'flex')}>
-                  {sessions.length > 0 || mosaicTree !== null ? (
+                  {!workspaceReady ? (
+                    <div role="status" className="flex h-full items-center justify-center gap-2 text-sm text-tokyo-comment">
+                      <Loader2 className="h-4 w-4 animate-spin" aria-hidden="true" />
+                      {t('workspaceLayout.restoring')}
+                    </div>
+                  ) : sessions.length > 0 || mosaicTree !== null ? (
                     <>
                     <div className={cn('mosaic-container relative min-h-0 flex-1', !canRemoveTerminalPane && 'mosaic-single')}>
                       <Mosaic<string>
@@ -1077,7 +1082,7 @@ function App() {
                         zeroStateView={<div className="workspace-return-zone flex h-full items-center justify-center p-8 text-center text-sm text-tokyo-comment">{t(workspaceReady ? 'workspaceLayout.empty' : 'common.loading')}</div>}
                         renderTile={(id: string, path: MosaicBranch[]) => {
                           const pane = parsePaneId(id);
-                          if (detachedOwners[id] || !workspaceReady) return <div className="h-full bg-tokyo-bg" />;
+                          if (detachedOwners[id]) return <div className="h-full bg-tokyo-bg" />;
                           if (pane.kind === 'file') {
                             const tab = fileTabs.find((candidate) => candidate.id === pane.id);
                             if (!tab) return <div />;
@@ -1172,7 +1177,14 @@ function App() {
                                     if (pane.id !== activeSessionId) setActiveSession(pane.id);
                                   }}
                                 >
-                                  <Suspense fallback={<div className="h-full bg-tokyo-bg" />}>
+                                  {session?.restoreFailed ? (
+                                    <div className="flex h-full flex-col items-center justify-center gap-3 p-4 text-center text-sm text-tokyo-comment">
+                                      <p role="alert">{t('workspaceLayout.reconnectFailed', { name: serverName })}</p>
+                                      <button type="button" className="glass-dialog-action" onClick={() => void handleReconnectSession(session)}>
+                                        {t('session.reconnect')}
+                                      </button>
+                                    </div>
+                                  ) : <Suspense fallback={<div className="h-full bg-tokyo-bg" />}>
                                     <Terminal
                                       ref={(handle: TerminalHandle | null) => {
                                         if (handle) {
@@ -1184,7 +1196,7 @@ function App() {
                                       sessionId={pane.id}
                                       onData={handleData}
                                     />
-                                  </Suspense>
+                                  </Suspense>}
                                 </div>
                               </PaneDropZone>
                             </WorkspacePaneWindow>
@@ -1200,7 +1212,7 @@ function App() {
                         onClose={() => setIsPerformanceOpen(false)}
                       />
                     )}
-                    {activeSession && (
+                    {activeSession && !activeSession.restoreFailed && (
                       <SessionPluginDock
                         sessionId={activeSession.id}
                         sessionType={activeSession.sessionType}
@@ -1212,12 +1224,12 @@ function App() {
                     )}
                     </>
                   ) : (
-                    <div className="h-full bg-tokyo-bg" aria-label={t('session.localShell')} />
+                    <div className="flex h-full items-center justify-center text-sm text-tokyo-comment">{t('session.noActiveSessionDesc')}</div>
                   )}
                 </div>
               </div>
 
-              {!activeSession?.container && <SftpPanel
+              {!activeSession?.container && !activeSession?.restoreFailed && <SftpPanel
                 ref={sftpPanelRef}
                 sessionId={activeSession?.id}
                 sessionType={activeSession?.sessionType}

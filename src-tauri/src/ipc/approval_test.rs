@@ -48,7 +48,8 @@ impl server::Handler for Recorder {
         ch: ChannelId,
         session: &mut server::Session,
     ) -> Result<(), Self::Error> {
-        session.channel_success(ch)
+        session.channel_success(ch)?;
+        session.data(ch, b"fixture$ ".to_vec())
     }
     async fn data(
         &mut self,
@@ -88,16 +89,11 @@ fn next(reader: &mut BufReader<Stream>) -> Result<IpcMessage> {
     IpcClient::read_response(reader, Some(Instant::now() + TEST_WAIT))
 }
 
-#[test]
-fn cli_approval_on_both_owners_never_writes_before_review_or_duplicates_a_session() -> Result<()> {
-    let temp = tempfile::tempdir()?;
-    let db = Arc::new(Database::new_at(temp.path().join("cli.db"))?);
-    db.set_setting(
-        crate::mcp::guard::GUARD_CONFIG_KEY,
-        r#"{"customPatterns":["review-me"]}"#,
-    )?;
-    let manager = Arc::new(SessionManager::new(db.clone()));
-    let rt = tokio::runtime::Runtime::new()?;
+fn loopback_shell(
+    temp: &tempfile::TempDir,
+    db: &Database,
+    rt: &tokio::runtime::Runtime,
+) -> Result<(Arc<FingerprintStore>, mpsc::Receiver<Vec<u8>>)> {
     let (writes, written) = mpsc::channel();
     let mut ssh = Recorder(writes);
     let listener = rt.block_on(tokio::net::TcpListener::bind(("127.0.0.1", 0)))?;
@@ -119,7 +115,6 @@ fn cli_approval_on_both_owners_never_writes_before_review_or_duplicates_a_sessio
         key.algorithm().as_ref(),
         None,
     )?;
-    manager.set_fingerprint_store(trust);
     rt.spawn(async move {
         ssh.run_on_socket(
             Arc::new(server::Config {
@@ -131,6 +126,60 @@ fn cli_approval_on_both_owners_never_writes_before_review_or_duplicates_a_sessio
         .await
         .unwrap()
     });
+
+    Ok((trust, written))
+}
+
+#[test]
+fn desktop_restart_reopens_saved_pty_with_prompt_and_working_input() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let db = Arc::new(Database::new_at(temp.path().join("desktop.db"))?);
+    let rt = tokio::runtime::Runtime::new()?;
+    let (trust, written) = loopback_shell(&temp, &db, &rt)?;
+    let mut previous = None;
+    for _ in 0..2 {
+        let manager = SessionManager::new(db.clone());
+        manager.set_fingerprint_store(trust.clone());
+        let info = rt
+            .block_on(crate::commands::session::open_saved_desktop_shell(
+                &manager, "fixture",
+            ))
+            .map_err(anyhow::Error::msg)?;
+        assert_eq!(info.state, crate::session::SessionState::Connected);
+        assert_ne!(previous.as_ref(), Some(&info.id));
+        let session = rt.block_on(manager.resolve(&info.id))?;
+        previous = Some(info.id);
+        rt.block_on(async {
+            let (replay, mut live) = session.subscribe_with_replay().await;
+            let mut prompt = replay.concat();
+            tokio::time::timeout(TEST_WAIT, async {
+                while prompt.len() < b"fixture$ ".len() {
+                    prompt.extend(live.recv().await.unwrap());
+                }
+            })
+            .await
+            .expect("missing terminal prompt");
+            assert_eq!(prompt, b"fixture$ ");
+            session.write_to_ssh(b"restored\r").await
+        })?;
+        assert_eq!(written.recv_timeout(TEST_WAIT)?, b"restored\r");
+        rt.block_on(manager.kill_all())?;
+    }
+    Ok(())
+}
+
+#[test]
+fn cli_approval_on_both_owners_never_writes_before_review_or_duplicates_a_session() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let db = Arc::new(Database::new_at(temp.path().join("cli.db"))?);
+    db.set_setting(
+        crate::mcp::guard::GUARD_CONFIG_KEY,
+        r#"{"customPatterns":["review-me"]}"#,
+    )?;
+    let manager = Arc::new(SessionManager::new(db.clone()));
+    let rt = tokio::runtime::Runtime::new()?;
+    let (trust, written) = loopback_shell(&temp, &db, &rt)?;
+    manager.set_fingerprint_store(trust);
 
     let send = |message, ui| -> Result<BufReader<Stream>> {
         let (mut client, peer) = pair()?;

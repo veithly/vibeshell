@@ -37,6 +37,25 @@ describe('AgentApprovalDialog', () => {
 
   afterEach(() => cleanup());
 
+  it('opens a modal, allows once and advances to a separately deniable CLI command', async () => {
+    const first = useAgentApprovalStore.getState().queue[0];
+    useAgentApprovalStore.setState({ queue: [first, { ...first, id: 'second', command: 'second command' }] });
+    render(<AgentApprovalDialog />);
+    expect(screen.getByRole('alertdialog').closest('dialog')).toHaveAttribute('open');
+    expect(screen.getByRole('button', { name: 'agentApproval.deny' })).toHaveFocus();
+    expect(mocks.safeInvoke).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByRole('button', { name: 'agentApproval.approveOnce' }));
+    await screen.findByText('second command');
+    const deny = screen.getByRole('button', { name: 'agentApproval.deny' });
+    expect(deny).toHaveFocus();
+    fireEvent.click(deny);
+    await waitFor(() => expect(screen.queryByRole('alertdialog')).toBeNull());
+    expect(mocks.safeInvoke.mock.calls).toEqual([
+      ['resolve_agent_approval', { request: { id: first.id, approved: true } }],
+      ['resolve_agent_approval', { request: { id: 'second', approved: false } }],
+    ]);
+  });
+
   it('keeps the backdrop inert and Escape denies the focused request', async () => {
     const { container } = render(<AgentApprovalDialog />);
     fireEvent.click(container.querySelector('.glass-scrim')!);
