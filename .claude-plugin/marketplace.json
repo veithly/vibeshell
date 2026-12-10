@@ -7,12 +7,12 @@
   },
   "metadata": {
     "description": "Official VibeShell coding-agent skill",
-    "version": "1.2.3"
+    "version": "1.2.4"
   },
   "plugins": [
     {
       "name": "vibeshell",
-      "version": "1.2.3",
+      "version": "1.2.4",
       "description": "Operate saved SSH servers with the native VibeShell CLI",
       "source": "./",
       "strict": false,
