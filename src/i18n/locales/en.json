@@ -8,6 +8,8 @@
   },
   "localFiles": { "open": "Open files", "openFailed": "Could not open file", "preview": "Preview", "source": "Source", "split": "Source and preview" },
   "workspaceLayout": {
+    "restoring": "Restoring workspace and reconnecting to servers…",
+    "reconnectFailed": "Could not reconnect to {{name}}. Check your network or credentials and try again.",
     "restoreFailed": "Could not restore the previous layout",
     "quitWithoutLayout": "The latest window layout could not be saved. Quit using the previously saved layout? Cancel to stay in the app.",
     "save": "Save window layout",

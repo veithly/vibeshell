@@ -430,7 +430,8 @@ pub async fn session_list(
     Ok(sessions)
 }
 
-/// Create a new session for a server by name (without connecting)
+/// Open a new authenticated shell for a saved profile on its session owner.
+/// Do not reuse another tab here: restoration already matched surviving PTYs.
 #[tauri::command]
 pub async fn session_create(
     manager: State<'_, Arc<SessionManager>>,
@@ -456,8 +457,17 @@ pub async fn session_create(
         }
     }
 
+    open_saved_desktop_shell(&manager, &request.server_name).await
+}
+
+pub(crate) async fn open_saved_desktop_shell(
+    manager: &SessionManager,
+    server_name: &str,
+) -> Result<SessionInfo, String> {
+    // Match the daemon's CreateSession path. create_by_name only allocates a
+    // Connecting placeholder, with neither an SSH transport nor an input reader.
     let session = manager
-        .create_by_name(&request.server_name)
+        .create_saved(server_name, Some(PtyConfig::default()))
         .await
         .map_err(|e| e.to_string())?;
 

@@ -128,6 +128,8 @@ export interface Session {
   createdAt: number;
   /** Error message if state is 'error' */
   errorMessage?: string;
+  /** A failed workspace restore has no PTY. Keep its retry tab across syncs. */
+  restoreFailed?: boolean;
   /** Session type: SSH or Local Shell */
   sessionType: SessionType;
   /** What the local PTY is being used for. SSH sessions omit this. */
@@ -170,7 +172,7 @@ interface SessionStore {
   clearError: () => void;
 
   // Tauri backend integration
-  /** Connect to a server by name and create a session (without full SSH connection) */
+  /** Open an independent SSH shell using the owner's saved credentials. */
   connectSession: (serverName: string) => Promise<Session | null>;
   /** Connect to a server with credentials and start SSH session */
   connectWithCredentials: (
@@ -325,6 +327,10 @@ export const useSessionStore = create<SessionStore>((set, get) => ({
       },
     });
 
+    if (result.success && result.data.state !== 'connected') {
+      set({ loading: false, error: 'Saved SSH session did not connect' });
+      return null;
+    }
     if (result.success) {
       const session = mapSessionInfo(result.data);
 
@@ -570,6 +576,10 @@ export const useSessionStore = create<SessionStore>((set, get) => ({
   },
 
   killSession: async (sessionId: string) => {
+    if (get().getSession(sessionId)?.restoreFailed) {
+      get().removeSession(sessionId);
+      return true;
+    }
     const result = await safeInvoke('session_kill', {
       request: {
         sessionId: sessionId,
@@ -620,8 +630,8 @@ export const useSessionStore = create<SessionStore>((set, get) => ({
     if (result.success) {
       // A full SSH refresh must not discard independent local PTYs.
       const sessions: Session[] = [
-        ...get().sessions.filter((session) => session.sessionType === 'local'),
-        ...result.data.map(mapSessionInfo),
+        ...get().sessions.filter((session) => session.sessionType === 'local' || session.restoreFailed),
+        ...result.data.filter((s) => s.state === 'connected').map(mapSessionInfo),
       ];
 
       useFileWorkspaceStore
@@ -686,6 +696,7 @@ export const useSessionStore = create<SessionStore>((set, get) => ({
       );
       let changed = false;
       const merged = state.sessions.flatMap((session) => {
+        if (session.restoreFailed) return [session];
         if (session.sessionType === 'local') {
           const backend = backendLocalById?.get(session.id);
           if (!backend) return [session];
@@ -715,8 +726,10 @@ export const useSessionStore = create<SessionStore>((set, get) => ({
         return [session];
       });
 
+      // Never reintroduce an obsolete Connecting/disconnected runtime after
+      // workspace recovery replaced it. Existing tabs still receive all states.
       const newSessions = backendSessions
-        .filter((info) => !knownSshIds.has(info.id))
+        .filter((info) => info.state === 'connected' && !knownSshIds.has(info.id))
         .map(mapSessionInfo);
       const newLocalSessions = localResult.success
         ? localResult.data.filter((info) => !knownLocalIds.has(info.id)).map(mapLocalSessionInfo)

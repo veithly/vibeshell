@@ -1,6 +1,6 @@
 {
   "name": "vibeshell",
-  "version": "1.2.3",
+  "version": "1.2.4",
   "description": "Native SSH, SFTP, and remote server workflows through VibeShell.",
   "author": {
     "name": "VibeShell"
