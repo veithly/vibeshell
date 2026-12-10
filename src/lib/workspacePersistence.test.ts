@@ -1,6 +1,7 @@
 // @vitest-environment jsdom
 import { beforeEach, describe, expect, it, vi } from 'vitest';
-import { readWorkspaceLayout, remapWorkspace, saveWorkspaceLayout, type WorkspaceLayout } from './workspacePersistence';
+import { readWorkspaceLayout, remapWorkspace, restoreWorkspaceLayout, saveWorkspaceLayout, type WorkspaceLayout } from './workspacePersistence';
+import { useServerStore, type Server } from '../stores/serverStore';
 import { useSessionStore, type Session } from '../stores/sessionStore';
 import { useFileWorkspaceStore } from '../stores/fileWorkspaceStore';
 import { usePluginWorkspaceStore } from '../stores/pluginWorkspaceStore';
@@ -22,12 +23,73 @@ function fixture(): WorkspaceLayout {
 
 describe('persistent workspace identity', () => {
   beforeEach(() => {
+    vi.restoreAllMocks();
     vi.unstubAllGlobals();
     const values = new Map<string, string>();
     vi.stubGlobal('localStorage', { getItem: (key: string) => values.get(key) ?? null, setItem: (key: string, value: string) => values.set(key, value), removeItem: (key: string) => values.delete(key) });
-    useSessionStore.setState({ sessions: [], activeSessionId: null });
+    useSessionStore.setState({ ...useSessionStore.getInitialState() });
+    useServerStore.setState({ servers: [{ id: 'server', name: 'Host' }, { id: 'second', name: 'Other' }] as Server[] });
     useFileWorkspaceStore.setState({ tabs: [], activeTabId: null });
     usePluginWorkspaceStore.setState({ tabs: [], activeTabId: null, panels: {} });
+  });
+  const persist = (layout: WorkspaceLayout) => localStorage.setItem('vibeshell.workspace-layout.v2', JSON.stringify(layout));
+
+  it('reconnects every missing shell in parallel, preserving split order and exact live PTYs', async () => {
+    const live = { ...session, id: 'kept', state: 'connected' as const };
+    const other = { ...live, id: 'b', serverId: 'second', serverName: 'Other' };
+    const saved = fixture();
+    saved.sessions.push(live, { ...other, id: 'previous-b' });
+    persist(saved);
+    useSessionStore.setState({ sessions: [live] });
+    let finish!: (value: Session) => void;
+    const slow = new Promise<Session>((resolve) => { finish = resolve; });
+    const open = vi.spyOn(useSessionStore.getState(), 'connectSession').mockImplementation((name) =>
+      name === 'Host' ? slow : Promise.resolve(other));
+    const result = restoreWorkspaceLayout(false);
+    expect(open.mock.calls).toEqual([['Host'], ['Other']]);
+    finish({ ...live, id: 'fresh' });
+    const { layout, warnings } = await result;
+    expect(warnings).toEqual([]);
+    expect(useSessionStore.getState().sessions.map((s) => s.id)).toEqual(['fresh', 'kept', 'b']);
+    expect(layout?.activeSessionId).toBe('fresh');
+    expect(layout?.files[0].sessionId).toBe('fresh');
+    expect(layout?.detached[0].target.sessionId).toBe('fresh');
+  });
+
+  it.each(['connecting', 'disconnected', 'error'] as const)('never reuses a %s session as a working terminal', async (state) => {
+    persist(fixture());
+    useSessionStore.setState({ sessions: [{ ...session, id: 'old', state }] });
+    const open = vi.spyOn(useSessionStore.getState(), 'connectSession').mockResolvedValue({ ...session, state: 'connected' });
+    const { layout } = await restoreWorkspaceLayout(false);
+    expect(open).toHaveBeenCalledWith('Host');
+    expect(layout?.activeSessionId).toBe('new');
+    expect(useSessionStore.getState().sessions.map((s) => s.id)).toEqual(['new']);
+  });
+
+  it('keeps a retry tab instead of attaching a phantom PTY, and restores the other server', async () => {
+    const saved = fixture();
+    const other = { ...session, id: 'other', serverId: 'second', serverName: 'Other', state: 'connected' as const };
+    saved.sessions.push({ ...other, id: 'previous-b' });
+    persist(saved);
+    vi.spyOn(useSessionStore.getState(), 'connectSession').mockResolvedValueOnce(null).mockResolvedValueOnce(other);
+    const { layout, warnings } = await restoreWorkspaceLayout(false);
+    expect(warnings).toEqual(['Host']);
+    expect(useSessionStore.getState().sessions).toMatchObject([
+      { serverName: 'Host', state: 'error', restoreFailed: true }, other,
+    ]);
+    expect(layout?.detached).toEqual([]);
+    expect(layout?.files).toEqual([]);
+    expect(layout?.plugins).toEqual([]);
+  });
+
+  it('does not open a host shell for a lost container or a different server with a reused name', async () => {
+    const saved = fixture();
+    saved.sessions = [{ ...saved.sessions[0], isContainer: true }, { ...session, id: 'removed', serverId: 'deleted' }];
+    persist(saved);
+    const open = vi.spyOn(useSessionStore.getState(), 'connectSession');
+    const { layout } = await restoreWorkspaceLayout(false);
+    expect(open).not.toHaveBeenCalled();
+    expect(layout?.sessions).toEqual([]);
   });
   it('remaps all session, file, plugin, focus and detached references while preserving ratios', () => {
     const next = remapWorkspace(fixture(), new Map([['old', session]]));

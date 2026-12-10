@@ -85,6 +85,29 @@ describe('agentApprovalStore', () => {
     expect(useAgentApprovalStore.getState().queue).toEqual([earlierRequest, request]);
   });
 
+  it('recovers missed pushes and removes withdrawn requests without refocusing unchanged ones', async () => {
+    const { refresh } = useAgentApprovalStore.getState();
+    mocks.safeInvoke.mockResolvedValue({ success: true, data: { pending: [request] } });
+    await refresh();
+    const visible = useAgentApprovalStore.getState().queue;
+    expect(visible).toEqual([request]);
+    await refresh();
+    expect(useAgentApprovalStore.getState().queue).toBe(visible);
+    mocks.safeInvoke.mockResolvedValueOnce({ success: true, data: { pending: [] } });
+    await refresh();
+    expect(useAgentApprovalStore.getState().queue).toEqual([]);
+  });
+
+  it('does not drop a new request when a stale empty poll completes', async () => {
+    const { initialize, refresh } = useAgentApprovalStore.getState();
+    await initialize();
+    mocks.safeInvoke.mockResolvedValueOnce({ success: true, data: { pending: [] } });
+    const poll = refresh();
+    mocks.listeners.get('agent-approval-request')?.({ payload: request });
+    await poll;
+    expect(useAgentApprovalStore.getState().queue).toEqual([request]);
+  });
+
   it('does not resurrect a request resolved while the status snapshot is in flight', async () => {
     let finishStatus: ((value: unknown) => void) | undefined;
     mocks.safeInvoke.mockImplementationOnce(

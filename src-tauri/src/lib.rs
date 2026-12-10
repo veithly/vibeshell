@@ -354,17 +354,30 @@ pub fn run() {
                     Arc::new(mcp::AgentApprovalManager::with_auto_approve_until(
                         Arc::new(move |event| match event {
                             mcp::ApprovalEvent::Request(request) => {
-                                let _ = approval_handle.emit_to(
-                                    "main",
-                                    "agent-approval-request",
-                                    request,
-                                );
+                                if approval_handle
+                                    .emit_to("main", "agent-approval-request", request)
+                                    .is_err()
+                                {
+                                    log::warn!("Could not deliver command approval event to main");
+                                }
                                 if let Some(window) = approval_handle.get_webview_window("main") {
                                     let _ = window.show();
                                     let _ = window.unminimize();
-                                    let _ = window.request_user_attention(Some(
-                                        tauri::UserAttentionType::Critical,
-                                    ));
+                                    let _ = window.set_focus();
+                                    if !window.is_focused().unwrap_or(false) {
+                                        // Windows can decline foreground activation from a CLI
+                                        // process. Raise the review without pinning the app or
+                                        // changing an existing always-on-top preference.
+                                        #[cfg(target_os = "windows")]
+                                        if matches!(window.is_always_on_top(), Ok(false))
+                                            && window.set_always_on_top(true).is_ok()
+                                        {
+                                            let _ = window.set_always_on_top(false);
+                                        }
+                                        let _ = window.request_user_attention(Some(
+                                            tauri::UserAttentionType::Critical,
+                                        ));
+                                    }
                                 }
                             }
                             mcp::ApprovalEvent::Resolved(resolved) => {

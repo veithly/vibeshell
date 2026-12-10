@@ -1,5 +1,13 @@
 # Changelog
 
+## 1.2.4 — 2026-12-10
+
+### Command approvals and SSH recovery
+
+- Bring the desktop review dialog forward when a command needs a decision. Recover missed requests and remove withdrawn requests without approving anything automatically.
+- Restore live SSH terminals on restart and reconnect missing shells with saved credentials. Show progress and offer a retry when a connection cannot be restored.
+- Includes the Windows workspace and terminal output fixes described in 1.2.2 and 1.2.3. Save work and upgrade the desktop and CLI together; a new SSH shell cannot resume a terminated remote process.
+
 ## 1.2.3 — 2026-12-08
 
 ### Reliable shared terminal output

@@ -8,9 +8,10 @@ interface TestSession {
   id: string;
   serverId: string;
   serverName: string;
-  state: 'connected';
+  state: 'connected' | 'error';
+  restoreFailed?: boolean;
   createdAt: number;
-  sessionType: 'local';
+  sessionType: 'local' | 'ssh';
   purpose: 'shell' | 'coding_agent';
   cwd?: string;
   agentId?: string;
@@ -454,6 +455,14 @@ describe('App workspace actions', () => {
     rerender(<App />);
     expect(screen.getByRole('menuitem', {name: 'workspaceChanges.title'})).toBeDisabled();
     expect(screen.getByRole('button', {name: 'sidebar.history'})).toBeEnabled();
+  });
+
+  it('shows a reconnect action rather than mounting a blank terminal after a failed restore', async () => {
+    testState.sessions = [codingAgentSession({ sessionType: 'ssh', purpose: 'shell', state: 'error', restoreFailed: true })];
+    render(<App />);
+    expect(await screen.findByRole('button', { name: 'session.reconnect' })).toBeEnabled();
+    expect(screen.getByText('workspaceLayout.reconnectFailed')).toBeInTheDocument();
+    expect(screen.queryByTestId('terminal-session-1')).not.toBeInTheDocument();
   });
 
   it('opens performance below the terminal without creating a workspace tab, then toggles closed', async () => {

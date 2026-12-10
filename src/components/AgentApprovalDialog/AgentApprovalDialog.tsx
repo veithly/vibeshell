@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useId, useRef, useState } from 'react';
+import { useCallback, useEffect, useId, useLayoutEffect, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { AlertTriangle, Clock, ShieldX, ShieldCheck } from 'lucide-react';
 import { cn } from '../../lib/utils';
@@ -21,6 +21,7 @@ export function AgentApprovalDialog() {
   const resolvingIds = useAgentApprovalStore((s) => s.resolvingIds);
   const error = useAgentApprovalStore((s) => s.error);
   const initialize = useAgentApprovalStore((s) => s.initialize);
+  const refresh = useAgentApprovalStore((s) => s.refresh);
   const approveOnce = useAgentApprovalStore((s) => s.approveOnce);
   const deny = useAgentApprovalStore((s) => s.deny);
   const approveWithAutoConfirm = useAgentApprovalStore((s) => s.approveWithAutoConfirm);
@@ -28,6 +29,7 @@ export function AgentApprovalDialog() {
 
   const titleId = useId();
   const descriptionId = useId();
+  const dialogRef = useRef<HTMLDialogElement>(null);
   const denyButtonRef = useRef<HTMLButtonElement>(null);
   const expiredWindowHandledRef = useRef<number | null>(null);
   const [now, setNow] = useState(Date.now());
@@ -36,7 +38,18 @@ export function AgentApprovalDialog() {
 
   useEffect(() => {
     void initialize();
-  }, [initialize]);
+    if (!('__TAURI_INTERNALS__' in window)) return;
+    // The CLI keeps waiting even if a minimized WebView missed the push.
+    const check = () => { void refresh(); };
+    const timer = window.setInterval(check, 3000);
+    window.addEventListener('focus', check);
+    document.addEventListener('visibilitychange', check);
+    return () => {
+      window.clearInterval(timer);
+      window.removeEventListener('focus', check);
+      document.removeEventListener('visibilitychange', check);
+    };
+  }, [initialize, refresh]);
 
   useEffect(() => {
     if (!autoApproveUntil) return;
@@ -55,18 +68,22 @@ export function AgentApprovalDialog() {
     }
   }, [autoApproveUntil, cancelAutoApprove, now]);
 
-  useEffect(() => {
-    if (request) {
-      const timer = setTimeout(() => denyButtonRef.current?.focus(), 50);
-      return () => clearTimeout(timer);
-    }
-  }, [request]);
+  useLayoutEffect(() => {
+    const dialog = dialogRef.current;
+    if (!dialog) return;
+    // The browser top layer sits above workspace overlays and makes the
+    // terminal inert, so keystrokes cannot leak into the shell underneath.
+    if (typeof dialog.showModal === 'function') dialog.showModal();
+    else dialog.open = true;
+    denyButtonRef.current?.focus();
+    return () => { if (dialog.open) dialog.close?.(); };
+  }, [request?.id]);
 
   const handleKeyDown = useCallback(
     (e: React.KeyboardEvent) => {
+      e.stopPropagation();
       if (request && e.key === 'Escape') {
         e.preventDefault();
-        e.stopPropagation();
         void deny(request.id);
       }
     },
@@ -100,19 +117,19 @@ export function AgentApprovalDialog() {
       )}
 
       {request && (
-        <div
-          className="responsive-dialog-layer fixed inset-0 z-[60] flex items-center justify-center"
+        <dialog
+          ref={dialogRef}
+          role="alertdialog"
+          aria-modal="true"
+          aria-labelledby={titleId}
+          aria-describedby={descriptionId}
+          className="responsive-dialog-layer fixed inset-0 z-[100] m-0 flex h-full max-h-none w-full max-w-none items-center justify-center border-0 bg-transparent text-inherit backdrop:bg-transparent"
           onKeyDown={handleKeyDown}
+          onCancel={(event) => { event.preventDefault(); void deny(request.id); }}
         >
           <div className="glass-scrim absolute inset-0" />
 
-          <div
-            role="alertdialog"
-            aria-modal="true"
-            aria-labelledby={titleId}
-            aria-describedby={descriptionId}
-            className="responsive-dialog-panel glass-dialog glass-form relative mx-4 flex w-full min-w-0 max-w-lg flex-col overflow-hidden"
-          >
+          <div className="responsive-dialog-panel glass-dialog glass-form relative mx-4 flex w-full min-w-0 max-w-lg flex-col overflow-hidden">
             <header className="flex shrink-0 items-start gap-3 border-b border-tokyo-bg-hl px-5 py-4">
               <span className="rounded-lg border border-tokyo-red/30 bg-tokyo-red/10 p-2 text-tokyo-red">
                 <AlertTriangle className="h-5 w-5" aria-hidden="true" />
@@ -183,7 +200,7 @@ export function AgentApprovalDialog() {
               </button>
             </footer>
           </div>
-        </div>
+        </dialog>
       )}
     </>
   );

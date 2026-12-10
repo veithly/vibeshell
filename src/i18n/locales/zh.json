@@ -8,6 +8,8 @@
   },
   "localFiles": { "open": "打开文件", "openFailed": "无法打开文件", "preview": "预览", "source": "源码", "split": "源码与预览" },
   "workspaceLayout": {
+    "restoring": "正在恢复工作区并重新连接服务器…",
+    "reconnectFailed": "无法自动连接到 {{name}}。请检查网络或登录凭据后重试。",
     "restoreFailed": "无法恢复上次布局，基础功能仍可使用",
     "quitWithoutLayout": "无法保存最新窗口布局。仍然退出并保留上次保存的布局吗？取消可返回应用。",
     "save": "保存窗口布局",

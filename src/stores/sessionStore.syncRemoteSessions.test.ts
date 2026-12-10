@@ -52,6 +52,27 @@ describe('sessionStore.syncRemoteSessions', () => {
     expect(useFileWorkspaceStore.getState().activeTabId).toBeNull();
   });
 
+  it('does not attach a placeholder or revive it on sync; retry tabs close locally', async () => {
+    const stale = { id: 'stale', server_id: 'host', server_name: 'Host', state: 'connecting', created_at: 1, clients: 0 };
+    safeInvokeMock.mockResolvedValueOnce({ success: true, data: stale });
+    expect(await useSessionStore.getState().connectSession('Host')).toBeNull();
+    expect(useSessionStore.getState().sessions).toEqual([]);
+    const retry = {
+      id: 'retry-one', serverId: 'host', serverName: 'Host', state: 'error' as const,
+      sessionType: 'ssh' as const, createdAt: 1, restoreFailed: true,
+    };
+    useSessionStore.setState({ sessions: [retry], activeSessionId: retry.id });
+    safeInvokeMock.mockImplementation(async (command) => ({
+      success: true, data: command === 'session_list' ? [stale] : [],
+    }));
+    await useSessionStore.getState().syncRemoteSessions();
+    expect(useSessionStore.getState().sessions).toEqual([retry]);
+    safeInvokeMock.mockClear();
+    expect(await useSessionStore.getState().killSession(retry.id)).toBe(true);
+    expect(safeInvokeMock).not.toHaveBeenCalled();
+    expect(useSessionStore.getState().sessions).toEqual([]);
+  });
+
   it('retires file tabs for sessions omitted by a full backend refresh', async () => {
     openFileForSession('stale-session');
     openFileForSession('live-session');
