@@ -26,13 +26,17 @@ use std::{
 const WAIT: Duration = Duration::from_secs(12);
 
 #[derive(Clone)]
-struct Fixture(Arc<AtomicUsize>);
+struct Fixture {
+    auth: Arc<AtomicUsize>,
+    client_key: Option<russh::keys::PublicKey>,
+    destination: Option<u16>,
+}
 
 impl server::Server for Fixture {
     type Handler = Peer;
     fn new_client(&mut self, _: Option<std::net::SocketAddr>) -> Peer {
         Peer {
-            auth: self.0.clone(),
+            fixture: self.clone(),
             channels: HashMap::new(),
             shell: None,
             size: (0, 0),
@@ -41,7 +45,7 @@ impl server::Server for Fixture {
 }
 
 struct Peer {
-    auth: Arc<AtomicUsize>,
+    fixture: Fixture,
     channels: HashMap<ChannelId, Channel<server::Msg>>,
     shell: Option<ChannelId>,
     size: (u32, u32),
@@ -54,12 +58,56 @@ impl server::Handler for Peer {
         user: &str,
         password: &str,
     ) -> Result<server::Auth, Self::Error> {
-        self.auth.fetch_add(1, Ordering::SeqCst);
-        Ok(if user == "fixture" && password == " test fixture " {
-            server::Auth::Accept
-        } else {
-            server::Auth::reject()
-        })
+        self.fixture.auth.fetch_add(1, Ordering::SeqCst);
+        Ok(
+            if self.fixture.client_key.is_none()
+                && user == "fixture"
+                && password == " test fixture "
+            {
+                server::Auth::Accept
+            } else {
+                server::Auth::reject()
+            },
+        )
+    }
+    async fn auth_publickey(
+        &mut self,
+        user: &str,
+        key: &russh::keys::PublicKey,
+    ) -> Result<server::Auth, Self::Error> {
+        self.fixture.auth.fetch_add(1, Ordering::SeqCst);
+        Ok(
+            if user == "fixture" && self.fixture.client_key.as_ref() == Some(key) {
+                server::Auth::Accept
+            } else {
+                server::Auth::reject()
+            },
+        )
+    }
+    async fn channel_open_direct_tcpip(
+        &mut self,
+        channel: Channel<server::Msg>,
+        host: &str,
+        port: u32,
+        _: &str,
+        _: u32,
+        reply: server::ChannelOpenHandle,
+        _: &mut server::Session,
+    ) -> Result<(), Self::Error> {
+        // The fixture can only bridge to this test's own second listener.
+        if host != "127.0.0.1" || self.fixture.destination.map(u32::from) != Some(port) {
+            reply
+                .reject(russh::ChannelOpenFailure::AdministrativelyProhibited)
+                .await;
+            return Ok(());
+        }
+        let mut target = tokio::net::TcpStream::connect(("127.0.0.1", port as u16)).await?;
+        reply.accept().await;
+        tokio::spawn(async move {
+            let mut origin = channel.into_stream();
+            let _ = tokio::io::copy_bidirectional(&mut origin, &mut target).await;
+        });
+        Ok(())
     }
     async fn channel_open_session(
         &mut self,
@@ -249,17 +297,21 @@ fn expect_output(terminal: &Terminal, expected: &[u8]) {
     assert_eq!(seen, expected);
 }
 
-#[test]
-fn saved_profile_trust_pty_resize_sftp_and_reconnect() {
-    let root = tempfile::tempdir().unwrap();
-    let backend = Backend::open_at(root.path()).unwrap();
-    let rt = tokio::runtime::Runtime::new().unwrap();
+fn serve(
+    rt: &tokio::runtime::Runtime,
+    client_key: Option<russh::keys::PublicKey>,
+    destination: Option<u16>,
+) -> (u16, Arc<AtomicUsize>, String) {
     let socket = rt
         .block_on(tokio::net::TcpListener::bind(("127.0.0.1", 0)))
         .unwrap();
     let port = socket.local_addr().unwrap().port();
     let auth = Arc::new(AtomicUsize::new(0));
-    let mut fixture = Fixture(auth.clone());
+    let mut fixture = Fixture {
+        auth: auth.clone(),
+        client_key,
+        destination,
+    };
     let key: russh::keys::PrivateKey = Ed25519Keypair::from_seed(&rand::random()).into();
     let fingerprint = key
         .public_key()
@@ -277,6 +329,15 @@ fn saved_profile_trust_pty_resize_sftp_and_reconnect() {
             .await
             .unwrap();
     });
+    (port, auth, fingerprint)
+}
+
+#[test]
+fn saved_profile_trust_pty_resize_sftp_and_reconnect() {
+    let root = tempfile::tempdir().unwrap();
+    let backend = Backend::open_at(root.path()).unwrap();
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let (port, auth, fingerprint) = serve(&rt, None, None);
     let profile = backend
         .add_profile(AddServerSpec {
             name: "fixture".into(),
@@ -471,4 +532,138 @@ fn isolated_profiles_do_not_share_ssh_keys_or_credentials() {
         "beta fixture"
     );
     assert!(Backend::open_at(std::path::Path::new("relative")).is_err());
+}
+
+#[test]
+fn jump_and_target_have_independent_identity_auth_and_teardown() {
+    use crate::ipc::{runtime_services::dispatch, RuntimeRequest};
+    use crate::storage::{TunnelConfig, TunnelInfo, TunnelType};
+    use russh::keys::ssh_key::{Cipher, Kdf, LineEnding};
+    use std::io::Read;
+
+    let root = tempfile::tempdir().unwrap();
+    let backend = Backend::open_at(root.path()).unwrap();
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let user_key: russh::keys::PrivateKey = Ed25519Keypair::from_seed(&rand::random()).into();
+    let (target_port, target_auth, target_fp) =
+        serve(&rt, Some(user_key.public_key().clone()), None);
+    let (jump_port, jump_auth, jump_fp) = serve(&rt, None, Some(target_port));
+    let jump = backend
+        .add_profile(AddServerSpec {
+            name: "gateway".into(),
+            host: "127.0.0.1".into(),
+            port: jump_port,
+            username: "fixture".into(),
+            auth_type: "password".into(),
+            credential: Some(" test fixture ".into()),
+            ..Default::default()
+        })
+        .unwrap();
+    let encrypted = user_key
+        .encrypt_with(
+            Cipher::Aes256Ctr,
+            Kdf::Bcrypt {
+                salt: rand::random::<[u8; 16]>().to_vec(),
+                rounds: 4,
+            },
+            rand::random(),
+            "fixture passphrase",
+        )
+        .unwrap()
+        .to_openssh(LineEnding::LF)
+        .unwrap();
+    let target = backend
+        .add_profile(AddServerSpec {
+            name: "target".into(),
+            host: "127.0.0.1".into(),
+            port: target_port,
+            username: "fixture".into(),
+            jump_host_id: Some(jump.id.clone()),
+            auth_type: "key_with_passphrase".into(),
+            credential: Some(encrypted.to_string()),
+            passphrase: Some("fixture passphrase".into()),
+            ..Default::default()
+        })
+        .unwrap();
+    let terminal = backend
+        .launch(Target::Saved(target.id.clone()), 87, 29)
+        .unwrap();
+    for (expected_port, expected_fp) in [(jump_port, jump_fp), (target_port, target_fp)] {
+        match next(&terminal) {
+            BackendEvent::HostKey {
+                port, fingerprint, ..
+            } => {
+                assert_eq!(port, expected_port);
+                assert_eq!(fingerprint, expected_fp);
+            }
+            other => panic!("missing host approval: {other:?}"),
+        }
+        assert_eq!(target_auth.load(Ordering::SeqCst), 0);
+        terminal.trust(true).unwrap();
+    }
+    let id = match next(&terminal) {
+        BackendEvent::Connected { id } => id,
+        other => panic!("failed encrypted key login through test gateway: {other:?}"),
+    };
+    expect_output(&terminal, b"pty:87x29");
+    assert_eq!(target_auth.load(Ordering::SeqCst), 1);
+    assert_eq!(jump_auth.load(Ordering::SeqCst), 2);
+    let dispatch = |request| rt.block_on(dispatch(&backend.sessions, request)).unwrap();
+    let recording = dispatch(RuntimeRequest::RecordingStart {
+        session_id: id,
+        server_id: target.id,
+    });
+    terminal.send(b"recording fixture".to_vec()).unwrap();
+    expect_output(&terminal, b"recording fixture");
+    terminal.close().unwrap();
+    assert!(matches!(next(&terminal), BackendEvent::Closed));
+    let row = backend
+        .database()
+        .recording_get(recording.as_str().unwrap())
+        .unwrap()
+        .unwrap();
+    assert!(std::path::Path::new(&row.file_path).starts_with(root.path().join("recordings")));
+    assert!(row.ended_at.is_some());
+
+    // Run a local forward through the now-trusted fixture gateway. Only its
+    // specific loopback target is accepted; the target never receives auth.
+    let terminal = backend
+        .launch(Target::Saved(jump.id.clone()), 80, 24)
+        .unwrap();
+    let id = match next(&terminal) {
+        BackendEvent::Connected { id } => id,
+        other => panic!("failed gateway login: {other:?}"),
+    };
+    expect_output(&terminal, b"pty:80x24");
+    let config = TunnelConfig {
+        id: String::new(),
+        server_id: jump.id,
+        tunnel_type: TunnelType::Local,
+        local_host: "127.0.0.1".into(),
+        local_port: 0,
+        remote_host: Some("127.0.0.1".into()),
+        remote_port: Some(target_port),
+        auto_start: false,
+        enabled: true,
+    };
+    let info: TunnelInfo = serde_json::from_value(dispatch(RuntimeRequest::TunnelStart {
+        session_id: id.clone(),
+        config,
+    }))
+    .unwrap();
+    let mut probe = std::net::TcpStream::connect(("127.0.0.1", info.config.local_port)).unwrap();
+    probe.set_read_timeout(Some(WAIT)).unwrap();
+    let mut hello = [0; 8];
+    probe.read_exact(&mut hello).unwrap();
+    assert_eq!(&hello, b"SSH-2.0-");
+    drop(probe);
+    terminal.close().unwrap();
+    assert!(matches!(next(&terminal), BackendEvent::Closed));
+    assert_eq!(
+        dispatch(RuntimeRequest::TunnelList {
+            session_id: Some(id)
+        }),
+        serde_json::json!([])
+    );
+    assert_eq!(target_auth.load(Ordering::SeqCst), 1);
 }
