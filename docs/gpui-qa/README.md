@@ -15,7 +15,14 @@ cargo fmt --manifest-path gpui-desktop/Cargo.toml --all -- --check
 cargo check --manifest-path gpui-desktop/Cargo.toml --locked --workspace --all-targets
 cargo test --manifest-path gpui-desktop/Cargo.toml --locked --workspace
 cargo build --manifest-path gpui-desktop/Cargo.toml --locked --bin vibeshell-gpui
+cargo test --manifest-path gpui-desktop/Cargo.toml --locked -p vibeshell-gpui --features ui-tests
 ```
+
+The `ui-tests` feature runs synthetic GPUI events against production views,
+not a system window manager. For a focused SSH regression use
+`cargo test --manifest-path gpui-desktop/Cargo.toml --locked -p vibeshell-native-core --lib loopback`.
+This uses the **library** test build's temporary key and a loopback server.
+It doesn't authenticate against an installed profile or open a visible UI.
 
 The [additional workflow](../../.github/workflows/gpui-desktop.yml) lists
 Linux prerequisites, uses native Windows, macOS and Linux runners, and does

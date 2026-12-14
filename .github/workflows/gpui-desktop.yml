@@ -61,6 +61,8 @@ jobs:
         run: cargo test --manifest-path gpui-desktop/Cargo.toml --locked --workspace
       - name: Link the desktop binary
         run: cargo build --manifest-path gpui-desktop/Cargo.toml --locked --bin vibeshell-gpui
+      - name: Synthetic GPUI event and hit-test fixtures
+        run: cargo test --manifest-path gpui-desktop/Cargo.toml --locked -p vibeshell-gpui --features ui-tests
       - name: Exercise GPUI window movement in an isolated X11 display
         if: runner.os == 'Linux'
         timeout-minutes: 4
