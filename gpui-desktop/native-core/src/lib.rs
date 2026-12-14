@@ -59,3 +59,6 @@ pub use backend::{Backend, BackendEvent, Profile, Target, Terminal};
 
 mod files;
 pub use files::{Sftp, SftpCommand, SftpEntry, SftpResponse};
+
+#[cfg(test)]
+mod loopback;
