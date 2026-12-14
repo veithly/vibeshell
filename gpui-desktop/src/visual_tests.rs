@@ -50,6 +50,7 @@ fn capture_workspace() {
     cx.update(|cx| {
         panels::init(cx);
         cx.set_global(Theme("paper-white".into()));
+        cx.set_global(crate::terminal::Preferences::default());
     });
 
     for (w, h) in [(1200, 800), (800, 600)] {
