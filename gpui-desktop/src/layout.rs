@@ -1,11 +1,12 @@
 //! Workspace layout state. The renderer never applies a temporary 0/100 split
 //! while dragging: a preview is a revision-bound plan, not a mutation.
+use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 
 pub type PageId = u64;
 pub const MAX_PANES: usize = 9;
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub enum Axis {
     Horizontal,
     Vertical,
@@ -19,7 +20,7 @@ pub enum Edge {
     Bottom,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub enum Node {
     Pane(PageId),
     Split {
@@ -38,6 +39,7 @@ pub enum LayoutError {
     DuplicatePage,
     PaneLimit,
     InvalidRatio,
+    InvalidPath,
     StalePlan,
     RevisionExhausted,
 }
@@ -126,6 +128,33 @@ impl Layout {
         })
     }
 
+    /// Resize the split at this path without changing page ownership.
+    /// A false step selects the first child, true selects the second.
+    pub fn resize(&mut self, path: &[bool], first_share: u16) -> Result<(), LayoutError> {
+        let mut node = &mut self.root;
+        for &second_child in path {
+            let Node::Split { first, second, .. } = node else {
+                return Err(LayoutError::InvalidPath);
+            };
+            node = if second_child { second } else { first };
+        }
+        let Node::Split {
+            first_share: share, ..
+        } = node
+        else {
+            return Err(LayoutError::InvalidPath);
+        };
+        let next = first_share.clamp(1000, 9000);
+        if *share != next {
+            self.revision = self
+                .revision
+                .checked_add(1)
+                .ok_or(LayoutError::RevisionExhausted)?;
+            *share = next;
+        }
+        Ok(())
+    }
+
     pub fn commit(&mut self, plan: DropPlan) -> Result<(), LayoutError> {
         if self.revision != plan.revision || self.root != plan.before {
             return Err(LayoutError::StalePlan);
@@ -161,14 +190,14 @@ impl Node {
         }
     }
 
-    fn contains(&self, id: PageId) -> bool {
+    pub(crate) fn contains(&self, id: PageId) -> bool {
         match self {
             Self::Pane(this) => *this == id,
             Self::Split { first, second, .. } => first.contains(id) || second.contains(id),
         }
     }
 
-    fn remove(self, id: PageId) -> (Option<Self>, bool) {
+    pub(crate) fn remove(self, id: PageId) -> (Option<Self>, bool) {
         match self {
             Self::Pane(this) if this == id => (None, true),
             Self::Pane(_) => (Some(self), false),
@@ -327,5 +356,25 @@ mod tests {
         ));
         let p = l.plan_move(8, 0, Edge::Top).unwrap();
         l.commit(p).unwrap();
+    }
+    #[test]
+    fn resize_clamps_preserves_children_and_invalidates_drop() {
+        let original = split(Axis::Vertical, 6500, Node::Pane(1), Node::Pane(2));
+        let mut l = Layout::new(original).unwrap();
+        let plan = l.plan_move(1, 2, Edge::Left).unwrap();
+        assert_eq!(l.resize(&[true], 5000), Err(LayoutError::InvalidPath));
+        l.resize(&[], 0).unwrap();
+        assert_eq!(
+            l.root(),
+            &split(Axis::Vertical, 1000, Node::Pane(1), Node::Pane(2))
+        );
+        assert_eq!(l.commit(plan), Err(LayoutError::StalePlan));
+        l.resize(&[], 10000).unwrap();
+        let encoded = serde_json::to_string(l.root()).unwrap();
+        let restored = Layout::new(serde_json::from_str(&encoded).unwrap()).unwrap();
+        assert_eq!(
+            restored.root(),
+            &split(Axis::Vertical, 9000, Node::Pane(1), Node::Pane(2))
+        );
     }
 }
