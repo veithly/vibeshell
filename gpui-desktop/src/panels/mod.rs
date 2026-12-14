@@ -3,6 +3,8 @@
 mod files;
 mod paths;
 mod profile;
+mod settings;
+use settings::{FilePreferences, TerminalPreferences};
 
 use crate::theme::{Palette, palette};
 use files::Files;
@@ -16,6 +18,10 @@ use vibeshell_native_core::AddServerSpec;
 
 pub fn init(cx: &mut App) {
     gpui_base::init(cx);
+    cx.set_global(FilePreferences {
+        show_hidden: true,
+        wrap: false,
+    });
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -30,6 +36,12 @@ pub enum PanelEvent {
     Close,
     Theme(String),
     AddProfile(AddServerSpec),
+    TerminalSettings {
+        font_family: String,
+        font_size: f32,
+        cursor_style: String,
+        scrollback: usize,
+    },
 }
 
 pub struct Panels {
@@ -39,6 +51,8 @@ pub struct Panels {
     profile: Option<ProfileForm>,
     show_hidden: bool,
     wrap: bool,
+    update_wrap: bool,
+    terminal: TerminalPreferences,
 }
 
 impl EventEmitter<PanelEvent> for Panels {}
@@ -114,14 +128,30 @@ fn row() -> Div {
 }
 
 impl Panels {
-    pub fn new(_cx: &mut Context<Self>) -> Self {
+    pub fn new(cx: &mut Context<Self>) -> Self {
+        cx.observe_global::<FilePreferences>(|this, cx| {
+            let prefs = *cx.global::<FilePreferences>();
+            if this.show_hidden != prefs.show_hidden {
+                this.files.clear_selection();
+                this.show_hidden = prefs.show_hidden;
+            }
+            if this.wrap != prefs.wrap {
+                this.wrap = prefs.wrap;
+                this.update_wrap = true;
+            }
+            cx.notify();
+        })
+        .detach();
+        let prefs = *cx.global::<FilePreferences>();
         Self {
             page: Page::Files,
             theme: "paper-white".into(),
             files: Files::default(),
             profile: None,
-            show_hidden: true,
-            wrap: false,
+            show_hidden: prefs.show_hidden,
+            wrap: prefs.wrap,
+            update_wrap: false,
+            terminal: TerminalPreferences::default(),
         }
     }
 
@@ -132,6 +162,7 @@ impl Panels {
         }
         self.page = page;
         self.theme = theme.to_string();
+        settings::input_colors(theme, cx);
         cx.notify();
     }
 
@@ -151,90 +182,14 @@ impl Panels {
         self.profile = None;
         cx.emit(PanelEvent::Close);
     }
-
-    fn settings(&self, p: Palette, cx: &mut Context<Self>) -> impl IntoElement {
-        let mut pane = div()
-            .id("preferences")
-            .size_full()
-            .overflow_y_scroll()
-            .flex()
-            .flex_col()
-            .gap(px(12.))
-            .p(px(16.))
-            .child(div().font_weight(FontWeight::SEMIBOLD).child("Appearance"));
-        for (id, label) in [
-            ("paper-white", "Day Glass"),
-            ("warm-ivory", "Warm Ivory"),
-            ("ink-black", "Night Glass"),
-            ("violet-black", "Violet Black"),
-            ("cyan-black", "Cyan Black"),
-        ] {
-            let swatch = palette(id);
-            let active = id == self.theme;
-            pane = pane.child(
-                row()
-                    .id(id)
-                    .role(Role::Button)
-                    .aria_label(label)
-                    .cursor_pointer()
-                    .flex_none()
-                    .p(px(10.))
-                    .rounded_lg()
-                    .bg(swatch.bg)
-                    .border_1()
-                    .border_color(if active { p.accent } else { p.bg_hl })
-                    .child(div().size(px(16.)).rounded_full().bg(swatch.accent))
-                    .child(div().flex_1().text_color(swatch.fg).child(label))
-                    .when(active, |row| {
-                        row.child(div().text_color(swatch.fg).child("Selected"))
-                    })
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.theme = id.into();
-                        cx.emit(PanelEvent::Theme(id.into()));
-                        cx.notify();
-                    })),
-            );
-        }
-        pane.child(
-            div()
-                .mt(px(12.))
-                .font_weight(FontWeight::SEMIBOLD)
-                .child("Files · this window"),
-        )
-        .child(
-            row()
-                .child(button(
-                    cx,
-                    p,
-                    if self.show_hidden {
-                        "Hide dotfiles"
-                    } else {
-                        "Show dotfiles"
-                    },
-                    |this, _, _| {
-                        this.show_hidden = !this.show_hidden;
-                        this.files.clear_selection();
-                    },
-                ))
-                .child(button(
-                    cx,
-                    p,
-                    if self.wrap {
-                        "Disable word wrap"
-                    } else {
-                        "Enable word wrap"
-                    },
-                    |this, window, cx| {
-                        this.wrap = !this.wrap;
-                        this.files.set_wrap(this.wrap, window, cx);
-                    },
-                )),
-        )
-    }
 }
 
 impl Render for Panels {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if self.update_wrap {
+            self.files.set_wrap(self.wrap, window, cx);
+            self.update_wrap = false;
+        }
         let p = palette(&self.theme);
         let (title, body) = match self.page {
             Page::Files => (

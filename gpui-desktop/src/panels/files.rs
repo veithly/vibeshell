@@ -4,8 +4,8 @@ use super::{Panels, button, field, input, paths, row};
 use crate::theme::Palette;
 use directories::UserDirs;
 use gpui::{
-    App, ClipboardItem, Context, Div, Entity, ExternalPaths, PathPromptOptions, Role, Timer,
-    Window, div, prelude::*, px, uniform_list,
+    ClipboardItem, Context, Div, Entity, ExternalPaths, Focusable, PathPromptOptions, Role, Window,
+    div, prelude::*, px, uniform_list,
 };
 use gpui_base::input::{Editor, EditorState, InputEvent, InputState};
 use std::{path::PathBuf, sync::mpsc::TryRecvError, time::Duration};
@@ -148,7 +148,9 @@ impl Panels {
                     Ok(result) => break result,
                     Err(TryRecvError::Disconnected) => break Err("File service stopped.".into()),
                     Err(TryRecvError::Empty) => {
-                        Timer::after(Duration::from_millis(40)).await;
+                        cx.background_executor()
+                            .timer(Duration::from_millis(40))
+                            .await;
                         if !this
                             .read_with(cx, |this, _| this.files.generation == generation)
                             .unwrap_or(false)
@@ -733,7 +735,7 @@ impl Panels {
                 uniform_list(
                     "file-list",
                     count,
-                    cx.processor(move |this, range, _, cx| {
+                    cx.processor(move |this, range: std::ops::Range<usize>, _, cx| {
                         range
                             .filter_map(|row| {
                                 let index = *visible.get(row)?;
@@ -776,16 +778,18 @@ impl Panels {
                                         )
                                         .child(div().w(px(78.)).text_color(p.fg_dark).child(size))
                                         .child(div().w(px(48.)).text_color(p.fg_dark).child(mode))
-                                        .on_click(cx.listener(move |this, event, _, cx| {
-                                            if this.files.ready() {
-                                                this.files.selected = Some(index);
-                                                this.files.notice = None;
-                                                if event.click_count() == 2 {
-                                                    this.open(cx);
+                                        .on_click(cx.listener(
+                                            move |this, event: &gpui::ClickEvent, _, cx| {
+                                                if this.files.ready() {
+                                                    this.files.selected = Some(index);
+                                                    this.files.notice = None;
+                                                    if event.click_count() == 2 {
+                                                        this.open(cx);
+                                                    }
+                                                    cx.notify();
                                                 }
-                                                cx.notify();
-                                            }
-                                        })),
+                                            },
+                                        )),
                                 )
                             })
                             .collect::<Vec<_>>()
