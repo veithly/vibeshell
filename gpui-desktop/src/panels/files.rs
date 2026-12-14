@@ -1,0 +1,838 @@
+//! The browser and editor share the same session-bound queue. No fallback
+//! to a local file operation is ever attempted on a remote error.
+use super::{Panels, button, field, input, paths, row};
+use crate::theme::Palette;
+use directories::UserDirs;
+use gpui::{
+    App, ClipboardItem, Context, Div, Entity, ExternalPaths, PathPromptOptions, Role, Timer,
+    Window, div, prelude::*, px, uniform_list,
+};
+use gpui_base::input::{Editor, EditorState, InputEvent, InputState};
+use std::{path::PathBuf, sync::mpsc::TryRecvError, time::Duration};
+use vibeshell_native_core::{
+    Sftp, SftpCommand as Command, SftpEntry as Entry, SftpResponse as Response,
+};
+
+#[derive(Default)]
+pub(super) struct Files {
+    generation: u64,
+    id: String,
+    session: Option<Sftp>,
+    location: String,
+    entries: Vec<Entry>,
+    selected: Option<usize>,
+    busy: Option<&'static str>,
+    notice: Option<Result<String, String>>,
+    prompt: Option<Prompt>,
+    document: Option<Document>,
+}
+
+struct Document {
+    path: String,
+    original: String,
+    editor: Option<Entity<EditorState>>,
+    dirty: bool,
+}
+
+enum Prompt {
+    Path(Entity<InputState>),
+    Mkdir(Entity<InputState>),
+    Rename(Entry, Entity<InputState>),
+    Delete(Entry),
+    Upload(PathBuf, String),
+    Discard,
+}
+
+impl Files {
+    pub(super) fn dirty(&self) -> bool {
+        self.document.as_ref().is_some_and(|d| d.dirty)
+    }
+
+    pub(super) fn clear_selection(&mut self) {
+        self.selected = None;
+    }
+
+    pub(super) fn set_wrap(&self, wrap: bool, window: &mut Window, cx: &mut Context<Panels>) {
+        if let Some(view) = self.document.as_ref().and_then(|d| d.editor.as_ref()) {
+            view.update(cx, |view, cx| view.set_soft_wrap(wrap, window, cx));
+        }
+    }
+
+    pub(super) fn is_local(&self) -> bool {
+        self.session.as_ref().is_some_and(Sftp::is_local)
+    }
+
+    fn selected(&self) -> Option<&Entry> {
+        self.entries.get(self.selected?)
+    }
+
+    fn ready(&self) -> bool {
+        self.session.is_some() && self.busy.is_none() && self.prompt.is_none()
+    }
+
+    fn target(&self, name: &str) -> Result<String, String> {
+        let path = paths::child(&self.location, name)?;
+        if self.entries.iter().any(|entry| entry.path == path) {
+            return Err("That name is already in use. Choose another.".into());
+        }
+        Ok(path)
+    }
+}
+
+impl Panels {
+    pub fn set_sftp(
+        &mut self,
+        session_id: String,
+        sftp: Option<Sftp>,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if self.files.id == session_id && self.files.session.is_some() == sftp.is_some() {
+            return true;
+        }
+        if self.files.dirty() {
+            self.request_discard(cx);
+            return false;
+        }
+        self.files = Files {
+            generation: self.files.generation.wrapping_add(1),
+            id: session_id,
+            session: sftp,
+            location: ".".into(),
+            ..Default::default()
+        };
+        if self.files.session.is_some() {
+            self.list(".".into(), cx);
+        }
+        cx.notify();
+        true
+    }
+
+    pub(super) fn request_discard(&mut self, cx: &mut Context<Self>) {
+        if self.files.busy.is_none() && self.files.dirty() {
+            self.files.prompt = Some(Prompt::Discard);
+            cx.notify();
+        }
+    }
+
+    fn fail(&mut self, error: impl Into<String>, cx: &mut Context<Self>) {
+        self.files.notice = Some(Err(error.into()));
+        cx.notify();
+    }
+
+    fn request(
+        &mut self,
+        label: &'static str,
+        command: Command,
+        cx: &mut Context<Self>,
+        done: impl FnOnce(&mut Self, Response, &mut Context<Self>) + 'static,
+    ) {
+        if self.files.busy.is_some() {
+            return;
+        }
+        let Some(session) = self.files.session.as_ref() else {
+            return;
+        };
+        let receiver = match session.request(command) {
+            Ok(receiver) => receiver,
+            Err(error) => return self.fail(error, cx),
+        };
+        self.files.busy = Some(label);
+        self.files.notice = None;
+        let generation = self.files.generation;
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            // The native service owns the I/O worker. Never block a GPUI
+            // executor on a synchronous receive, especially during transfers.
+            let result = loop {
+                match receiver.try_recv() {
+                    Ok(result) => break result,
+                    Err(TryRecvError::Disconnected) => break Err("File service stopped.".into()),
+                    Err(TryRecvError::Empty) => {
+                        Timer::after(Duration::from_millis(40)).await;
+                        if !this
+                            .read_with(cx, |this, _| this.files.generation == generation)
+                            .unwrap_or(false)
+                        {
+                            return;
+                        }
+                    }
+                }
+            };
+            let _ = this.update(cx, |this, cx| {
+                if this.files.generation != generation {
+                    return;
+                }
+                this.files.busy = None;
+                match result {
+                    Ok(response) => done(this, response, cx),
+                    Err(error) => this.fail(error, cx),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn list(&mut self, path: String, cx: &mut Context<Self>) {
+        self.request(
+            "Loading…",
+            Command::List(path),
+            cx,
+            |this, response, cx| {
+                let Response::Entries(entries) = response else {
+                    return this.fail("Unexpected listing response.", cx);
+                };
+                let Some(cwd) = this.files.session.as_ref().and_then(Sftp::cwd) else {
+                    return this.fail("Could not resolve directory.", cx);
+                };
+                this.files.location = cwd;
+                this.files.entries = entries;
+                this.files.selected = None;
+                this.files.prompt = None;
+            },
+        );
+    }
+
+    fn refresh(&mut self, cx: &mut Context<Self>) {
+        self.list(self.files.location.clone(), cx);
+    }
+
+    fn mutate(&mut self, command: Command, cx: &mut Context<Self>) {
+        self.request("Working…", command, cx, |this, response, cx| {
+            if matches!(response, Response::Done) {
+                this.files.prompt = None;
+                this.refresh(cx);
+            } else {
+                this.fail("Unexpected file operation response.", cx);
+            }
+        });
+    }
+
+    fn open(&mut self, cx: &mut Context<Self>) {
+        let Some(entry) = self.files.selected() else {
+            return;
+        };
+        if entry.is_dir {
+            return self.list(entry.path.clone(), cx);
+        }
+        if entry.size > paths::MAX_EDIT_BYTES as u64 {
+            return self.fail("Editor limit: 1 MiB. Download this file instead.", cx);
+        }
+        let path = entry.path.clone();
+        self.request(
+            "Opening…",
+            Command::Read(path.clone()),
+            cx,
+            move |this, response, cx| {
+                let Response::Data(data) = response else {
+                    return this.fail("Unexpected read response.", cx);
+                };
+                match paths::text(data) {
+                    Ok(original) => {
+                        this.files.document = Some(Document {
+                            path,
+                            original,
+                            editor: None,
+                            dirty: false,
+                        })
+                    }
+                    Err(error) => this.fail(error, cx),
+                }
+            },
+        );
+    }
+
+    /// Re-read before any overwrite. This catches changes since opening, but
+    /// isn't a compare-and-swap: SFTP does not provide that guarantee.
+    fn save(&mut self, cx: &mut Context<Self>) {
+        let Some(doc) = &self.files.document else {
+            return;
+        };
+        if !doc.dirty || !self.files.ready() {
+            return;
+        }
+        let Some(editor) = &doc.editor else {
+            return;
+        };
+        let edited = editor.read(cx).value().to_string();
+        if edited.len() > paths::MAX_EDIT_BYTES || edited.contains('\0') {
+            return self.fail(
+                "Save requires UTF-8 text up to 1 MiB without NUL bytes.",
+                cx,
+            );
+        }
+        let path = doc.path.clone();
+        self.request(
+            "Checking for changes…",
+            Command::Read(path.clone()),
+            cx,
+            move |this, response, cx| {
+                let Some(doc) = &this.files.document else {
+                    return;
+                };
+                let Response::Data(current) = response else {
+                    return this.fail("Unexpected read response.", cx);
+                };
+                if current != doc.original.as_bytes() {
+                    return this.fail(
+                        "File changed on disk. Your edits are intact. Copy them before reopening.",
+                        cx,
+                    );
+                }
+                this.request(
+                    "Saving…",
+                    Command::Write {
+                        path,
+                        data: edited.as_bytes().to_vec(),
+                    },
+                    cx,
+                    move |this, response, cx| {
+                        if !matches!(response, Response::Done) {
+                            return this.fail("Unexpected save response.", cx);
+                        }
+                        if let Some(doc) = &mut this.files.document {
+                            // A user may continue editing while the write is in flight.
+                            doc.dirty = doc
+                                .editor
+                                .as_ref()
+                                .is_some_and(|e| e.read(cx).value().as_ref() != edited);
+                            doc.original = edited;
+                            if let Some(entry) =
+                                this.files.entries.iter_mut().find(|e| e.path == doc.path)
+                            {
+                                entry.size = doc.original.len() as u64;
+                            }
+                            this.files.notice = Some(Ok(if doc.dirty {
+                                "Saved earlier changes. New edits remain."
+                            } else {
+                                "Saved."
+                            }
+                            .into()));
+                        }
+                    },
+                );
+            },
+        );
+    }
+
+    fn offer_upload(&mut self, paths: &[PathBuf], cx: &mut Context<Self>) {
+        if !self.files.ready() || self.files.document.is_some() {
+            return;
+        }
+        let [local] = paths else {
+            return self.fail("Select a single file to upload.", cx);
+        };
+        let Some(name) = local.file_name().and_then(|n| n.to_str()) else {
+            return self.fail("Select a file with a UTF-8 name.", cx);
+        };
+        match self.files.target(name) {
+            Ok(remote) => {
+                self.files.prompt = Some(Prompt::Upload(local.clone(), remote));
+                self.files.notice = None;
+            }
+            Err(error) => self.fail(error, cx),
+        }
+        cx.notify();
+    }
+
+    fn upload(&mut self, cx: &mut Context<Self>) {
+        let generation = self.files.generation;
+        self.files.busy = Some("Selecting a file…");
+        let picker = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: false,
+            prompt: Some("Choose file".into()),
+        });
+        cx.spawn(async move |this, cx| {
+            let picked = picker.await;
+            let _ = this.update(cx, |this, cx| {
+                if this.files.generation != generation {
+                    return;
+                }
+                this.files.busy = None;
+                match picked {
+                    Ok(Ok(Some(paths))) => this.offer_upload(&paths, cx),
+                    Ok(Ok(None)) => (),
+                    _ => this.fail("The system file picker is unavailable.", cx),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn download(&mut self, cx: &mut Context<Self>) {
+        let Some(entry) = self.files.selected() else {
+            return;
+        };
+        let Some(dirs) = UserDirs::new() else {
+            return self.fail("Home directory unavailable.", cx);
+        };
+        let remote = entry.path.clone();
+        let generation = self.files.generation;
+        let picker = cx.prompt_for_new_path(
+            dirs.download_dir().unwrap_or_else(|| dirs.home_dir()),
+            Some(paths::download_name(&entry.name)),
+        );
+        self.files.busy = Some("Selecting a destination…");
+        cx.spawn(async move |this, cx| {
+            let picked = picker.await;
+            let _ = this.update(cx, |this, cx| {
+                if this.files.generation != generation {
+                    return;
+                }
+                this.files.busy = None;
+                match picked {
+                    Ok(Ok(Some(local))) => this.request(
+                        "Downloading…",
+                        Command::Download { remote, local },
+                        cx,
+                        |this, result, cx| {
+                            if matches!(result, Response::Done) {
+                                this.files.notice = Some(Ok("Download complete.".into()));
+                            } else {
+                                this.fail("Unexpected download response.", cx);
+                            }
+                        },
+                    ),
+                    Ok(Ok(None)) => (),
+                    _ => this.fail("The system save dialog is unavailable.", cx),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn confirm(&mut self, cx: &mut Context<Self>) {
+        let Some(prompt) = self.files.prompt.as_ref() else {
+            return;
+        };
+        if self.files.busy.is_some() {
+            return;
+        }
+        let name = |field: &Entity<InputState>| field.read(cx).value().to_string();
+        let operation = match prompt {
+            Prompt::Path(input) => {
+                let path = name(input);
+                if path.is_empty() || path.chars().any(char::is_control) {
+                    return self.fail("Enter a valid directory path.", cx);
+                }
+                return self.list(path, cx);
+            }
+            Prompt::Rename(entry, input) => {
+                self.files.target(&name(input)).map(|to| Command::Rename {
+                    from: entry.path.clone(),
+                    to,
+                })
+            }
+            Prompt::Mkdir(input) => self.files.target(&name(input)).map(Command::Mkdir),
+            Prompt::Delete(entry) => Ok(if entry.is_dir {
+                Command::Rmdir(entry.path.clone())
+            } else {
+                Command::RemoveFile(entry.path.clone())
+            }),
+            Prompt::Upload(local, remote) => Ok(Command::Upload {
+                local: local.clone(),
+                remote: remote.clone(),
+            }),
+            Prompt::Discard => {
+                self.files.document = None;
+                self.files.prompt = None;
+                self.files.notice = None;
+                cx.notify();
+                return;
+            }
+        };
+        match operation {
+            Ok(command) => self.mutate(command, cx),
+            Err(error) => self.fail(error, cx),
+        }
+    }
+
+    fn prompt_input(
+        &mut self,
+        name: &'static str,
+        initial: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Entity<InputState> {
+        let input = field(name, initial, false, window, cx);
+        cx.subscribe(&input, |this, input, event: &InputEvent, cx| {
+            let text = match &this.files.prompt {
+                Some(Prompt::Path(field) | Prompt::Mkdir(field) | Prompt::Rename(_, field)) => {
+                    field
+                }
+                _ => return,
+            };
+            if text == &input && matches!(event, InputEvent::PressEnter { .. }) {
+                this.confirm(cx);
+            }
+        })
+        .detach();
+        window.focus(&input.read(cx).focus_handle(cx), cx);
+        self.files.notice = None;
+        input
+    }
+
+    fn prompt_view(&self, p: Palette, cx: &mut Context<Self>) -> Div {
+        let Some(prompt) = &self.files.prompt else {
+            return div();
+        };
+        let (title, action, text) = match prompt {
+            Prompt::Delete(entry) => (
+                format!("Delete {}? This cannot be undone.", entry.path),
+                "Confirm delete",
+                None,
+            ),
+            Prompt::Discard => ("Discard unsaved changes?".into(), "Discard", None),
+            Prompt::Path(field) => ("Go to directory".into(), "Go", Some(field)),
+            Prompt::Mkdir(field) => ("Folder name".into(), "Create", Some(field)),
+            Prompt::Rename(_, field) => ("New name".into(), "Apply", Some(field)),
+            Prompt::Upload(local, remote) => (
+                format!("Copy {} to {}?", local.display(), remote),
+                "Confirm upload",
+                None,
+            ),
+        };
+        div()
+            .flex()
+            .flex_col()
+            .flex_none()
+            .gap(px(6.))
+            .p(px(10.))
+            .rounded_md()
+            .border_1()
+            .border_color(p.bg_hl)
+            .child(title)
+            .when_some(text, |pane, text| pane.child(row().child(input(text, p))))
+            .child(
+                row()
+                    .child(
+                        button(cx, p, action, |this, _, cx| this.confirm(cx)).text_color(
+                            if matches!(prompt, Prompt::Delete(_) | Prompt::Discard) {
+                                p.red
+                            } else {
+                                p.accent
+                            },
+                        ),
+                    )
+                    .child(button(cx, p, "Cancel", |this, _, _| {
+                        this.files.prompt = None;
+                        this.files.notice = None;
+                    })),
+            )
+    }
+
+    fn editor_view(&mut self, window: &mut Window, p: Palette, cx: &mut Context<Self>) -> Div {
+        let wrap = self.wrap;
+        let Some(doc) = self.files.document.as_mut() else {
+            return div();
+        };
+        let editor = doc
+            .editor
+            .get_or_insert_with(|| {
+                let editor = cx.new(|cx| {
+                    EditorState::new(window, cx)
+                        .default_value(doc.original.clone())
+                        .line_number(true)
+                        .soft_wrap(wrap)
+                        .folding(false)
+                        .autocorrect(false)
+                });
+                cx.subscribe(&editor, |this, editor, event: &InputEvent, cx| {
+                    if matches!(event, InputEvent::Change)
+                        && let Some(doc) = &mut this.files.document
+                        && doc.editor.as_ref() == Some(&editor)
+                    {
+                        doc.dirty = editor.read(cx).value().as_ref() != doc.original;
+                        this.files.notice = None;
+                        cx.notify();
+                    }
+                })
+                .detach();
+                window.focus(&editor.read(cx).focus_handle(cx), cx);
+                editor
+            })
+            .clone();
+        let header = div().flex_none().truncate().child(format!(
+            "{}{}",
+            if doc.dirty { "● " } else { "" },
+            doc.path
+        ));
+        let dirty = doc.dirty;
+        let mut body = div()
+            .flex_1()
+            .min_h_0()
+            .flex()
+            .flex_col()
+            .gap(px(8.))
+            .child(header);
+        if self.files.ready() {
+            body = body.child(
+                row()
+                    .when(dirty, |bar| {
+                        bar.child(
+                            button(cx, p, "Save", |this, _, cx| this.save(cx)).text_color(p.accent),
+                        )
+                    })
+                    .child(button(cx, p, "Copy text", |this, _, cx| {
+                        if let Some(editor) =
+                            this.files.document.as_ref().and_then(|d| d.editor.as_ref())
+                        {
+                            cx.write_to_clipboard(ClipboardItem::new_string(
+                                editor.read(cx).value().to_string(),
+                            ));
+                            this.files.notice = Some(Ok("Text copied.".into()));
+                        }
+                    }))
+                    .child(button(cx, p, "Back to files", |this, _, cx| {
+                        if this.files.dirty() {
+                            this.request_discard(cx);
+                        } else {
+                            this.files.document = None;
+                            this.files.notice = None;
+                        }
+                    })),
+            );
+        }
+        body.child(
+            div()
+                .flex_1()
+                .min_h_0()
+                .min_w_0()
+                .overflow_hidden()
+                .p(px(6.))
+                .rounded_md()
+                .bg(p.bg_dark)
+                .font_family(if cfg!(target_os = "windows") {
+                    "Consolas"
+                } else if cfg!(target_os = "macos") {
+                    "Menlo"
+                } else {
+                    "monospace"
+                })
+                .line_height(px(19.))
+                .child(Editor::new(&editor)),
+        )
+    }
+
+    fn controls(&self, p: Palette, cx: &mut Context<Self>) -> Div {
+        let mut controls = row()
+            .flex_none()
+            .child(button(cx, p, "Home", |this, _, cx| {
+                this.list(".".into(), cx)
+            }))
+            .child(button(cx, p, "Up", |this, _, cx| {
+                this.list(paths::parent(&this.files.location), cx)
+            }))
+            .child(button(cx, p, "Refresh", |this, _, cx| this.refresh(cx)))
+            .child(button(cx, p, "Go to…", |this, w, cx| {
+                let path = this.files.location.clone();
+                this.files.prompt = Some(Prompt::Path(this.prompt_input("Path", &path, w, cx)));
+            }))
+            .child(button(cx, p, "Copy path", |this, _, cx| {
+                let path = this
+                    .files
+                    .selected()
+                    .map(|entry| &entry.path)
+                    .unwrap_or(&this.files.location);
+                cx.write_to_clipboard(ClipboardItem::new_string(path.clone()));
+                this.files.notice = Some(Ok("Path copied.".into()));
+            }))
+            .child(button(cx, p, "New folder", |this, w, cx| {
+                this.files.prompt = Some(Prompt::Mkdir(this.prompt_input("Name", "", w, cx)));
+            }))
+            .child(button(cx, p, "Upload", |this, _, cx| this.upload(cx)));
+        if let Some(entry) = self.files.selected() {
+            controls = controls
+                .child(
+                    button(
+                        cx,
+                        p,
+                        if entry.is_dir { "Open" } else { "Edit" },
+                        |this, _, cx| this.open(cx),
+                    )
+                    .text_color(p.accent),
+                )
+                .when(!entry.is_dir, |bar| {
+                    bar.child(button(cx, p, "Download", |this, _, cx| this.download(cx)))
+                })
+                .child(button(cx, p, "Rename", |this, w, cx| {
+                    if let Some(entry) = this.files.selected().cloned() {
+                        let input = this.prompt_input("Name", &entry.name, w, cx);
+                        this.files.prompt = Some(Prompt::Rename(entry, input));
+                    }
+                }))
+                .child(
+                    button(cx, p, "Delete", |this, _, _| {
+                        this.files.prompt = this.files.selected().cloned().map(Prompt::Delete);
+                        this.files.notice = None;
+                    })
+                    .text_color(p.red),
+                );
+        }
+        controls
+    }
+
+    fn directory_view(&self, p: Palette, cx: &mut Context<Self>) -> Div {
+        let visible: Vec<usize> = self
+            .files
+            .entries
+            .iter()
+            .enumerate()
+            .filter(|(_, entry)| self.show_hidden || !entry.name.starts_with('.'))
+            .map(|(i, _)| i)
+            .collect();
+        let count = visible.len();
+        div()
+            .flex_1()
+            .min_h_0()
+            .flex()
+            .flex_col()
+            .gap(px(8.))
+            .on_drop(cx.listener(|this, paths: &ExternalPaths, _, cx| {
+                this.offer_upload(paths.paths(), cx)
+            }))
+            .child(
+                div()
+                    .flex_none()
+                    .truncate()
+                    .text_color(p.fg_dark)
+                    .child(self.files.location.clone()),
+            )
+            .when(self.files.ready(), |pane| pane.child(self.controls(p, cx)))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .flex_none()
+                    .text_size(px(12.))
+                    .text_color(p.fg_dark)
+                    .border_b_1()
+                    .border_color(p.bg_hl)
+                    .px(px(8.))
+                    .pb(px(6.))
+                    .child(div().flex_1().child(format!("Name ({count})")))
+                    .child(div().w(px(78.)).child("Size"))
+                    .child(div().w(px(48.)).child("Mode")),
+            )
+            .when(
+                count == 0 && self.files.busy.is_none() && self.files.notice.is_none(),
+                |pane| {
+                    pane.child(
+                        div()
+                            .p(px(16.))
+                            .text_color(p.fg_dark)
+                            .child("No visible files. Drop a file here to upload."),
+                    )
+                },
+            )
+            .child(
+                uniform_list(
+                    "file-list",
+                    count,
+                    cx.processor(move |this, range, _, cx| {
+                        range
+                            .filter_map(|row| {
+                                let index = *visible.get(row)?;
+                                let entry = this.files.entries.get(index)?;
+                                let mode = entry
+                                    .permissions
+                                    .map(|mode| format!("{:04o}", mode & 0o7777))
+                                    .unwrap_or_else(|| "–".into());
+                                let size = if entry.is_dir {
+                                    "–".into()
+                                } else {
+                                    paths::size_label(entry.size)
+                                };
+                                Some(
+                                    div()
+                                        .id(("file", index))
+                                        .w_full()
+                                        .h(px(29.))
+                                        .px(px(8.))
+                                        .role(Role::ListItem)
+                                        .aria_label(entry.name.clone())
+                                        .flex()
+                                        .items_center()
+                                        .rounded_md()
+                                        .cursor_pointer()
+                                        .when(Some(index) == this.files.selected, |r| r.bg(p.bg_hl))
+                                        .hover(move |r| r.bg(p.bg_hl))
+                                        .child(
+                                            div()
+                                                .w(px(16.))
+                                                .text_color(p.accent)
+                                                .child(if entry.is_dir { "▸" } else { " " }),
+                                        )
+                                        .child(
+                                            div()
+                                                .flex_1()
+                                                .min_w_0()
+                                                .truncate()
+                                                .child(entry.name.clone()),
+                                        )
+                                        .child(div().w(px(78.)).text_color(p.fg_dark).child(size))
+                                        .child(div().w(px(48.)).text_color(p.fg_dark).child(mode))
+                                        .on_click(cx.listener(move |this, event, _, cx| {
+                                            if this.files.ready() {
+                                                this.files.selected = Some(index);
+                                                this.files.notice = None;
+                                                if event.click_count() == 2 {
+                                                    this.open(cx);
+                                                }
+                                                cx.notify();
+                                            }
+                                        })),
+                                )
+                            })
+                            .collect::<Vec<_>>()
+                    }),
+                )
+                .flex_1()
+                .min_h_0()
+                .w_full(),
+            )
+    }
+
+    pub(super) fn file_view(
+        &mut self,
+        window: &mut Window,
+        p: Palette,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let mut body = div()
+            .size_full()
+            .min_h_0()
+            .flex()
+            .flex_col()
+            .gap(px(8.))
+            .p(px(10.));
+        if self.files.session.is_none() {
+            return body.child(
+                div()
+                    .text_color(p.fg_dark)
+                    .child("Open a connected session to browse files."),
+            );
+        }
+        if let Some(busy) = self.files.busy {
+            body = body.child(div().flex_none().text_color(p.fg_dark).child(busy));
+        } else if self.files.prompt.is_some() {
+            body = body.child(self.prompt_view(p, cx));
+        }
+        if let Some(notice) = &self.files.notice {
+            let (color, text) = match notice {
+                Ok(s) => (p.green, s),
+                Err(s) => (p.red, s),
+            };
+            body = body.child(div().flex_none().text_color(color).child(text.clone()));
+        }
+        if self.files.document.is_some() {
+            body.child(self.editor_view(window, p, cx))
+        } else {
+            body.child(self.directory_view(p, cx))
+        }
+    }
+}
