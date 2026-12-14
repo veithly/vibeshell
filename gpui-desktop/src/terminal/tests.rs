@@ -117,3 +117,22 @@ fn pane_relayout_emits_columns_then_rows_only_on_change(cx: &mut TestAppContext)
     cx.run_until_parked();
     assert!(events.borrow().sizes.is_empty());
 }
+
+#[gpui::test]
+fn settings_reflow_the_pane_without_losing_shell_state(cx: &mut TestAppContext) {
+    let (term, _, cx) = setup(cx);
+    cx.simulate_resize(size(px(640.), px(400.)));
+    cx.run_until_parked();
+    term.update(cx, |term, cx| {
+        term.set_settings("JetBrains Mono", 14., "block", 1_000, cx);
+        term.feed(b"\x1b[?2004hprompt", cx);
+        term.set_settings("Consolas", 20., "bar", 20_000, cx);
+    });
+    cx.run_until_parked();
+    cx.read_entity(&term, |term, _| {
+        assert_eq!(term.dimensions().1, 14);
+        assert!(term.engine.screen().bracketed_paste());
+        assert_eq!(term.engine.screen().contents(), "prompt");
+        assert_eq!(term.cursor_style, "bar");
+    });
+}

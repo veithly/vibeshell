@@ -4,6 +4,9 @@ mod engine;
 mod ime;
 mod paint;
 mod palette;
+mod preferences;
+
+pub use preferences::Preferences;
 
 use std::ops::Range;
 
@@ -15,9 +18,6 @@ use gpui::{
     prelude::*, px,
 };
 use palette::Palette;
-
-const FONT_SIZE: f32 = 14.;
-const LINE_HEIGHT: f32 = 20.;
 
 #[derive(Debug)]
 pub enum TerminalEvent {
@@ -33,6 +33,9 @@ pub struct Terminal {
     engine: Engine,
     palette: Palette,
     font: Font,
+    font_size: f32,
+    cursor_style: String,
+    pristine: bool,
     bounds: Bounds<Pixels>,
     column_width: Pixels,
     scroll_remainder: f32,
@@ -51,9 +54,10 @@ impl Focusable for Terminal {
 }
 
 impl Terminal {
-    pub fn new(cx: &mut Context<Self>) -> Self {
+    fn resolve_font(requested: &str, cx: &App) -> Font {
         let families = cx.text_system().all_font_names();
         let family = [
+            requested,
             "JetBrains Mono",
             "SF Mono",
             "Menlo",
@@ -65,13 +69,21 @@ impl Terminal {
         .into_iter()
         .find(|name| families.iter().any(|f| f == name))
         .unwrap_or("monospace");
+        font(family.to_owned())
+    }
+
+    pub fn new(cx: &mut Context<Self>) -> Self {
+        let settings = Preferences::default();
         Self {
             focus: cx.focus_handle(),
             engine: Engine::default(),
             palette: Palette::named("paper-white"),
-            font: font(family),
+            font: Self::resolve_font(&settings.font_family, cx),
+            font_size: settings.font_size,
+            cursor_style: settings.cursor_style,
+            pristine: true,
             bounds: Bounds::default(),
-            column_width: px(FONT_SIZE * 0.6),
+            column_width: px(settings.font_size * 0.6),
             scroll_remainder: 0.,
             anchor: None,
             selection: None,
@@ -80,6 +92,36 @@ impl Terminal {
             preedit: String::new(),
             preedit_selection: 0..0,
         }
+    }
+
+    pub fn set_settings(
+        &mut self,
+        font_family: &str,
+        font_size: f32,
+        cursor_style: &str,
+        scrollback: usize,
+        cx: &mut Context<Self>,
+    ) {
+        self.font = Self::resolve_font(font_family, cx);
+        if font_size.is_finite() {
+            self.font_size = font_size.clamp(10., 24.);
+        }
+        self.cursor_style = match cursor_style {
+            "bar" | "underline" => cursor_style,
+            _ => "block",
+        }
+        .to_owned();
+        // vt100 fixes the history limit at construction. Never reset a live
+        // parser to apply preferences: it may be mid-escape or inside a TUI.
+        if self.pristine {
+            let (columns, rows) = self.dimensions();
+            self.engine = Engine::with_history(columns, rows, scrollback);
+        }
+        cx.notify();
+    }
+
+    fn line_height(&self) -> Pixels {
+        px((self.font_size * 1.4).round())
     }
 
     pub fn set_theme(&mut self, name: &str, cx: &mut Context<Self>) {
@@ -95,6 +137,7 @@ impl Terminal {
         if bytes.is_empty() {
             return;
         }
+        self.pristine = false;
         let alternate = self.engine.screen().alternate_screen();
         let replies = self.engine.feed(bytes);
         if alternate != self.engine.screen().alternate_screen() {
@@ -112,9 +155,9 @@ impl Terminal {
         self.bounds = bounds;
         let text = window.text_system();
         let id = text.resolve_font(&self.font);
-        self.column_width = text.layout_width(id, px(FONT_SIZE), 'M').max(px(1.));
+        self.column_width = text.layout_width(id, px(self.font_size), 'M').max(px(1.));
         let columns = (bounds.size.width / self.column_width).floor() as u16;
-        let rows = (bounds.size.height / px(LINE_HEIGHT)).floor() as u16;
+        let rows = (bounds.size.height / self.line_height()).floor() as u16;
         if self.engine.resize(columns, rows) {
             self.clear_selection();
             cx.emit(TerminalEvent::Resize(columns, rows));
@@ -200,7 +243,7 @@ impl Terminal {
     fn cell_at(&self, point: Point<Pixels>) -> Position {
         let (cols, rows) = self.dimensions();
         let col = ((point.x - self.bounds.left()) / self.column_width).floor() as u16;
-        let row = ((point.y - self.bounds.top()) / px(LINE_HEIGHT)).floor() as u16;
+        let row = ((point.y - self.bounds.top()) / self.line_height()).floor() as u16;
         (row.min(rows - 1), col.min(cols - 1))
     }
 
@@ -295,7 +338,7 @@ impl Terminal {
     }
 
     fn scroll(&mut self, event: &ScrollEvent, _: &mut Window, cx: &mut Context<Self>) {
-        let height = px(LINE_HEIGHT);
+        let height = self.line_height();
         self.scroll_remainder += event.delta.pixel_delta(height).y / height;
         let rows = self.scroll_remainder.trunc() as isize;
         self.scroll_remainder -= rows as f32;
@@ -320,7 +363,11 @@ impl Terminal {
                 self.input(key.repeat(rows.unsigned_abs().min(64)), cx);
             }
         } else {
-            self.engine.scroll(rows);
+            self.engine.scroll(if event.modifiers.alt {
+                rows.saturating_mul(5)
+            } else {
+                rows
+            });
             self.clear_selection();
             cx.notify();
         }

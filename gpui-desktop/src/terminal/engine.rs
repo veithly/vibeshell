@@ -4,7 +4,7 @@ use std::io::Write;
 
 use vt100::{Callbacks, MouseProtocolEncoding, MouseProtocolMode, Parser, Screen};
 
-const HISTORY_LINES: usize = 10_000;
+pub(super) const HISTORY_LINES: usize = 10_000;
 pub(super) type Position = (u16, u16);
 
 #[derive(Default)]
@@ -45,16 +45,20 @@ pub(super) struct Engine(Parser<Replies>);
 
 impl Default for Engine {
     fn default() -> Self {
-        Self(Parser::new_with_callbacks(
-            24,
-            80,
-            HISTORY_LINES,
-            Replies::default(),
-        ))
+        Self::with_history(80, 24, HISTORY_LINES)
     }
 }
 
 impl Engine {
+    pub fn with_history(columns: u16, rows: u16, lines: usize) -> Self {
+        Self(Parser::new_with_callbacks(
+            rows,
+            columns,
+            lines.clamp(1_000, 100_000),
+            Replies::default(),
+        ))
+    }
+
     pub fn feed(&mut self, bytes: &[u8]) -> Vec<u8> {
         self.0.process(bytes);
         std::mem::take(&mut self.0.callbacks_mut().0)

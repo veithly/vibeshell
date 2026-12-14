@@ -1,4 +1,4 @@
-use super::{FONT_SIZE, LINE_HEIGHT, Position, Terminal};
+use super::{Position, Terminal};
 use gpui::{
     App, Bounds, Pixels, TextAlign, TextRun, UnderlineStyle, Window, fill, point, px, rgb, size,
 };
@@ -25,9 +25,9 @@ impl Terminal {
         Bounds::new(
             point(
                 self.bounds.left() + self.column_width * f32::from(col),
-                self.bounds.top() + px(LINE_HEIGHT * f32::from(row)),
+                self.bounds.top() + self.line_height() * f32::from(row),
             ),
-            size(self.column_width * f32::from(width), px(LINE_HEIGHT)),
+            size(self.column_width * f32::from(width), self.line_height()),
         )
     }
 
@@ -69,12 +69,13 @@ impl Terminal {
             strikethrough: None,
         };
         let force_width = text.is_ascii().then_some(self.column_width);
-        let line = window
-            .text_system()
-            .shape_line(text.into(), px(FONT_SIZE), &[run], force_width);
+        let line =
+            window
+                .text_system()
+                .shape_line(text.into(), px(self.font_size), &[run], force_width);
         let _ = line.paint(
             bounds.origin,
-            px(LINE_HEIGHT),
+            self.line_height(),
             TextAlign::Left,
             None,
             window,
@@ -112,7 +113,7 @@ impl Terminal {
                 if selected.as_ref().is_some_and(|s| s.contains(&pos)) {
                     bg = p.selection;
                 }
-                if show_cursor && focused && pos == cursor {
+                if show_cursor && focused && pos == cursor && self.cursor_style == "block" {
                     fg = p.bg;
                     bg = p.accent;
                 }
@@ -161,7 +162,13 @@ impl Terminal {
                 );
             }
         }
-        if show_cursor && !focused {
+        if show_cursor && focused && self.cursor_style == "bar" {
+            let rect = self.cell_bounds(cursor, 1);
+            window.paint_quad(fill(
+                Bounds::new(rect.origin, size(px(2.), rect.size.height)),
+                rgb(p.accent),
+            ));
+        } else if show_cursor && (!focused || self.cursor_style == "underline") {
             let rect = self.cell_bounds(cursor, 1);
             window.paint_quad(fill(
                 Bounds::new(
