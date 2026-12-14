@@ -1,0 +1,517 @@
+use crate::{
+    Dialog, Session, Tab, Theme, Workspace, chrome,
+    layout::{Layout, Node, PageId},
+    panels::{Page, PanelEvent, Panels},
+    snapshot::{self, SavedTab, Snapshot},
+    theme::palette,
+};
+use gpui::{App, Context, Entity, KeyDownEvent, WeakEntity, Window, div, prelude::*, px};
+use gpui_base::input::{InputEvent, InputState};
+use std::time::Duration;
+use vibeshell_native_core::{Backend, Target};
+
+impl Workspace {
+    pub(crate) fn new(
+        backend: Result<Backend, String>,
+        owner: Option<WeakEntity<Self>>,
+        snapshot: Result<Option<Snapshot>, String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let focus = cx.focus_handle();
+        focus.focus(window, cx);
+        let panels = cx.new(Panels::new);
+        crate::configure_panel(&panels, cx);
+        cx.observe_global::<crate::terminal::Preferences>(|this, cx| {
+            crate::configure_panel(&this.panels, cx)
+        })
+        .detach();
+        let search =
+            cx.new(|cx| InputState::new(window, cx).placeholder("Search servers and shells"));
+        cx.subscribe(&search, |_, _, event: &InputEvent, cx| {
+            if matches!(event, InputEvent::Change) {
+                cx.notify();
+            }
+        })
+        .detach();
+        cx.subscribe_in(
+            &panels,
+            window,
+            |this, panels, event: &PanelEvent, window, cx| {
+                match event {
+                    PanelEvent::Close if this.dialog == Some(Dialog::AddProfile) => {
+                        this.show_launcher(true, window, cx)
+                    }
+                    PanelEvent::Close => this.dismiss(window, cx),
+                    PanelEvent::Theme(name) => cx.set_global(Theme(name.clone())),
+                    PanelEvent::TerminalSettings { .. } => {
+                        this.notice = crate::preferences(event, cx)
+                    }
+                    PanelEvent::AddProfile(spec) => {
+                        let backend = this.backend.clone();
+                        let spec = spec.clone();
+                        let panels = panels.downgrade();
+                        cx.spawn(async move |_, cx| {
+                            let result = cx
+                                .background_spawn(async move {
+                                    backend.and_then(|b| b.add_profile(spec).map(|_| ()))
+                                })
+                                .await;
+                            let _ = panels.update(cx, |p, cx| p.profile_result(result, cx));
+                        })
+                        .detach();
+                    }
+                }
+                cx.notify();
+            },
+        )
+        .detach();
+        cx.observe_global::<Theme>(|this, cx| {
+            this.changed(cx);
+        })
+        .detach();
+        cx.observe_window_activation(window, |this, window, cx| {
+            if !window.is_window_active() {
+                this.cancel_gesture(cx);
+            } else {
+                this.focus_returned(window, cx);
+            }
+        })
+        .detach();
+        let handle = cx.weak_entity();
+        window.on_window_should_close(cx, move |window, cx| {
+            handle
+                .update(cx, |this, cx| this.allow_close(window, cx))
+                .unwrap_or(true)
+        });
+        let (restore, notice) = match snapshot {
+            Ok(s) => (s.filter(|s| !s.tabs.is_empty()), None),
+            Err(message) => (
+                None,
+                Some(format!("Could not read the previous workspace: {message}")),
+            ),
+        };
+        Self {
+            focus,
+            window_drag: Default::default(),
+            backend,
+            panels,
+            search,
+            profiles: vec![],
+            grid: true,
+            ssh: false,
+            dialog: restore.as_ref().map(|_| Dialog::Restore),
+            notice,
+            tabs: vec![],
+            active: None,
+            groups: vec![],
+            next_id: 1,
+            dock: Default::default(),
+            owner,
+            detached: Default::default(),
+            opening: None,
+            restore,
+            save_task: None,
+        }
+    }
+
+    pub(crate) fn current(&self) -> Option<&Entity<Session>> {
+        self.tabs
+            .iter()
+            .find(|t| Some(t.id) == self.active)
+            .map(|t| &t.session)
+    }
+
+    pub(crate) fn make_tab(id: PageId, session: Entity<Session>, cx: &mut Context<Self>) -> Tab {
+        let observation = cx.observe(&session, |_, _, cx| cx.notify());
+        Tab {
+            id,
+            session,
+            _observation: observation,
+        }
+    }
+
+    fn snapshot(&self, cx: &App) -> Snapshot {
+        let tabs = self
+            .tabs
+            .iter()
+            .map(|t| Self::saved_tab(t, cx))
+            .chain(self.detached.values().cloned())
+            .collect();
+        let mut groups: Vec<_> = self.groups.iter().map(|g| g.root().clone()).collect();
+        groups.extend(self.detached.keys().copied().map(Node::Pane));
+        Snapshot {
+            theme: cx.global::<Theme>().0.clone(),
+            tabs,
+            active: self.active,
+            groups,
+        }
+    }
+
+    pub(crate) fn saved_tab(tab: &Tab, cx: &App) -> SavedTab {
+        SavedTab {
+            id: tab.id,
+            profile_id: match &tab.session.read(cx).target {
+                Target::Local => None,
+                Target::Saved(id) => Some(id.clone()),
+            },
+        }
+    }
+
+    pub(crate) fn changed(&mut self, cx: &mut Context<Self>) {
+        cx.notify();
+        if self.owner.is_some() || self.restore.is_some() {
+            return;
+        }
+        // Coalesce pointer-driven ratio changes and flush synchronously before exit.
+        self.save_task = Some(cx.spawn(async move |weak, cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(400))
+                .await;
+            let _ = weak.update(cx, |this, cx| {
+                if let Err(error) = snapshot::save(&this.snapshot(cx)) {
+                    this.notice = Some(format!("Could not save workspace: {error}"));
+                    cx.notify();
+                }
+            });
+        }));
+    }
+
+    pub(crate) fn restore_tabs(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Result<(), String> {
+        let Some(saved) = self.restore.as_ref() else {
+            return Ok(());
+        };
+        let profiles = if saved.tabs.iter().any(|t| t.profile_id.is_some()) {
+            self.backend.as_ref().map_err(Clone::clone)?.profiles()?
+        } else {
+            vec![]
+        };
+        // Resolve every profile before opening even the first channel.
+        let targets = saved
+            .tabs
+            .iter()
+            .map(|t| {
+                let (title, target) = if let Some(id) = &t.profile_id {
+                    let profile = profiles
+                        .iter()
+                        .find(|p| p.id == *id)
+                        .ok_or("A saved server no longer exists. Start a new workspace instead.")?;
+                    (profile.name.clone(), Target::Saved(id.clone()))
+                } else {
+                    ("Local Shell".to_owned(), Target::Local)
+                };
+                Ok::<_, String>((t.id, title, target))
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        let mut tabs = vec![];
+        let mut groups = saved
+            .groups
+            .iter()
+            .cloned()
+            .map(Layout::new)
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|_| "Invalid layout")?;
+        for (id, title, target) in targets {
+            if !groups.iter().any(|g| g.root().contains(id)) {
+                groups.push(single(id));
+            }
+            let session = Session::open(title, target, &self.backend, window, cx)?;
+            tabs.push(Self::make_tab(id, session, cx));
+        }
+        self.tabs = tabs;
+        self.groups = groups;
+        self.active = saved.active.or_else(|| self.tabs.first().map(|t| t.id));
+        self.restore = None;
+        self.dismiss(window, cx);
+        self.changed(cx);
+        Ok(())
+    }
+
+    pub(crate) fn launch(
+        &mut self,
+        title: String,
+        target: Target,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.tabs.len() + self.detached.len() >= 100 {
+            self.notice = Some("Close a tab before opening another session (100 maximum).".into());
+            cx.notify();
+            return;
+        }
+        match Session::open(title, target, &self.backend, window, cx) {
+            Ok(session) => {
+                let mut id = self.next_id;
+                while self.tabs.iter().any(|t| t.id == id) || self.detached.contains_key(&id) {
+                    id += 1;
+                }
+                self.next_id = id + 1;
+                self.tabs.push(Self::make_tab(id, session, cx));
+                self.groups.push(single(id));
+                self.active = Some(id);
+                self.dismiss(window, cx);
+                self.changed(cx);
+            }
+            Err(message) => {
+                self.notice = Some(message);
+                cx.notify();
+            }
+        }
+    }
+
+    pub(crate) fn reconnect(&mut self, id: PageId, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(tab) = self.tabs.iter_mut().find(|t| t.id == id) else {
+            return;
+        };
+        let session = tab.session.read(cx);
+        if !session.ended || session.dirty(cx) {
+            return;
+        }
+        match Session::open(
+            session.title.clone(),
+            session.target.clone(),
+            &self.backend,
+            window,
+            cx,
+        ) {
+            Ok(session) => {
+                *tab = Self::make_tab(id, session, cx);
+                self.activate(id, window, cx);
+            }
+            Err(message) => {
+                self.notice = Some(message);
+                cx.notify();
+            }
+        }
+    }
+
+    pub(crate) fn activate(&mut self, id: PageId, window: &mut Window, cx: &mut Context<Self>) {
+        self.active = Some(id);
+        self.refocus(window, cx);
+        self.changed(cx);
+    }
+
+    pub(crate) fn refocus(&self, window: &mut Window, cx: &mut App) {
+        if let Some(session) = self.current() {
+            session.read(cx).focus_terminal(window, cx);
+        } else {
+            self.focus.focus(window, cx);
+        }
+    }
+
+    pub(crate) fn dismiss(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.dialog = None;
+        self.notice = None;
+        self.refocus(window, cx);
+        cx.notify();
+    }
+
+    pub(crate) fn remove_tab(
+        &mut self,
+        id: PageId,
+        cx: &mut Context<Self>,
+    ) -> Option<Entity<Session>> {
+        let index = self.tabs.iter().position(|t| t.id == id)?;
+        let tab = self.tabs.remove(index);
+        let sibling = self.remove_from_group(id);
+        if self.active == Some(id) {
+            self.active =
+                sibling.or_else(|| self.tabs.get(index).or(self.tabs.last()).map(|t| t.id));
+        }
+        self.changed(cx);
+        Some(tab.session)
+    }
+
+    pub(crate) fn remove_from_group(&mut self, id: PageId) -> Option<PageId> {
+        let index = self.groups.iter().position(|g| g.root().contains(id))?;
+        let (next, _) = self.groups.remove(index).root().clone().remove(id);
+        if let Some(next) = next {
+            let first = self.tabs.iter().find(|t| next.contains(t.id)).map(|t| t.id);
+            self.groups.insert(
+                index,
+                Layout::new(next).expect("removal preserves layout invariants"),
+            );
+            first
+        } else {
+            None
+        }
+    }
+
+    pub(crate) fn ask_close(&mut self, id: PageId, window: &mut Window, cx: &mut Context<Self>) {
+        if self.owner.is_some() {
+            self.request_close(window, cx);
+            return;
+        }
+        if self.opening.is_some() {
+            return;
+        }
+        if let Some(tab) = self.tabs.iter().find(|t| t.id == id) {
+            if tab.session.read(cx).dirty(cx) {
+                self.notice = Some(
+                    "Save or discard the file in the editor before closing its session.".into(),
+                );
+            } else {
+                self.dialog = Some(Dialog::Close(id));
+                self.focus.focus(window, cx);
+            }
+            cx.notify();
+        }
+    }
+
+    fn allow_close(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        self.cancel_gesture(cx);
+        if self.owner.is_some() {
+            return self.return_to_owner(cx);
+        }
+        if !self.detached.is_empty() || self.opening.is_some() {
+            self.notice =
+                Some("Return all detached windows to this workspace before quitting.".into());
+        } else if self.panels.read(cx).is_dirty()
+            || self.tabs.iter().any(|t| t.session.read(cx).dirty(cx))
+        {
+            self.notice = Some("Finish saving or discard pending edits before quitting.".into());
+        } else if self.tabs.is_empty() {
+            return true;
+        } else {
+            self.dialog = Some(Dialog::Quit);
+            self.focus.focus(window, cx);
+        }
+        cx.notify();
+        false
+    }
+
+    pub(crate) fn request_close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.allow_close(window, cx) {
+            window.remove_window();
+        }
+    }
+
+    pub(crate) fn confirm_quit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.save_task = None;
+        if self.dialog != Some(Dialog::SaveFailed)
+            && let Err(error) = snapshot::save(&self.snapshot(cx))
+        {
+            self.notice = Some(error);
+            self.dialog = Some(Dialog::SaveFailed);
+            cx.notify();
+            return;
+        }
+        window.remove_window();
+    }
+
+    pub(crate) fn panel(&mut self, page: Page, window: &mut Window, cx: &mut Context<Self>) {
+        if page != Page::Connect
+            && let Some(current) = self.current()
+        {
+            current.update(cx, |s, cx| s.show(page, &self.backend, cx));
+            return;
+        }
+        self.dialog = Some(if page == Page::Connect {
+            Dialog::AddProfile
+        } else {
+            Dialog::Settings
+        });
+        let theme = cx.global::<Theme>().0.clone();
+        self.panels.update(cx, |p, cx| p.show(page, &theme, cx));
+        self.focus.focus(window, cx);
+        cx.notify();
+    }
+
+    fn keys(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        let key = event.keystroke.key.as_str();
+        let m = event.keystroke.modifiers;
+        if key == "escape" {
+            if self.dock.active() {
+                self.cancel_gesture(cx);
+            } else if matches!(
+                self.dialog,
+                Some(
+                    Dialog::Launcher
+                        | Dialog::Close(_)
+                        | Dialog::Quit
+                        | Dialog::SaveFailed
+                        | Dialog::Settings
+                )
+            ) {
+                self.dismiss(window, cx);
+            } else {
+                return;
+            }
+        } else if self.dialog.is_some() {
+            return;
+        } else if m.platform || (m.control && m.shift) {
+            match key {
+                "t" if self.owner.is_none() => self.show_launcher(false, window, cx),
+                "w" if self.active.is_some() => self.ask_close(self.active.unwrap(), window, cx),
+                "," => self.panel(Page::Settings, window, cx),
+                "o" if self.owner.is_none() => self.show_launcher(true, window, cx),
+                _ => return,
+            }
+        } else if m.control && key == "tab" && self.tabs.len() > 1 {
+            let count = self.tabs.len();
+            let active = self
+                .tabs
+                .iter()
+                .position(|t| Some(t.id) == self.active)
+                .unwrap_or_default();
+            let next = (active + if m.shift { count - 1 } else { 1 }) % count;
+            self.activate(self.tabs[next].id, window, cx);
+        } else {
+            return;
+        }
+        cx.stop_propagation();
+        window.prevent_default();
+    }
+}
+
+pub(crate) fn single(id: PageId) -> Layout {
+    Layout::new(Node::Pane(id)).expect("one leaf is a valid layout")
+}
+
+impl Render for Workspace {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let p = palette(&cx.global::<Theme>().0);
+        let mut frame = chrome::frame(cx)
+            .track_focus(&self.focus)
+            .text_size(px(14.))
+            .bg(p.bg)
+            .text_color(p.fg)
+            .capture_key_down(cx.listener(Self::keys))
+            .on_mouse_move(cx.listener(Self::pointer_moved))
+            .on_mouse_up(gpui::MouseButton::Left, cx.listener(Self::pointer_up))
+            .on_mouse_up_out(gpui::MouseButton::Left, cx.listener(Self::pointer_up))
+            .child(self.toolbar(window, p, cx))
+            .child(self.content(p, cx));
+        if let Some(dialog) = self.dialog {
+            frame = frame.child(self.modal(dialog, p, cx));
+        }
+        if let Some(notice) = self.notice.clone() {
+            frame = frame.child(
+                div()
+                    .id("notice")
+                    .absolute()
+                    .bottom(px(14.))
+                    .left(px(14.))
+                    .right(px(14.))
+                    .p_3()
+                    .rounded_lg()
+                    .border_1()
+                    .border_color(p.red)
+                    .text_color(p.red)
+                    .bg(p.bg)
+                    .occlude()
+                    .cursor_pointer()
+                    .child(notice)
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.notice = None;
+                        cx.notify();
+                    })),
+            );
+        }
+        frame.children(chrome::resize_handles(window))
+    }
+}

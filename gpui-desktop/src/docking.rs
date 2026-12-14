@@ -1,0 +1,687 @@
+//! Tab dragging and OS caption dragging are distinct gestures. Preview is
+//! calculated from measured rectangles, never by temporarily mutating layout.
+use crate::{
+    Workspace, chrome,
+    icon::{self, icon},
+    launcher::tool,
+    layout::{Axis, Edge, Layout, Node, PageId},
+    panels::Page,
+    theme::Palette,
+    workspace::single,
+};
+use gpui::{
+    Bounds, Context, CursorStyle, Div, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
+    Pixels, Point, Size, Window, WindowBounds, canvas, div, point, prelude::*, px, relative, size,
+};
+use std::{cell::RefCell, collections::BTreeMap, rc::Rc};
+
+type Rect = Bounds<Pixels>;
+type Position = Point<Pixels>;
+
+#[derive(Default)]
+struct Geometry {
+    tabs: BTreeMap<PageId, Rect>,
+    panes: BTreeMap<PageId, Rect>,
+    splits: BTreeMap<Vec<bool>, Rect>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Destination {
+    Split(PageId, Edge),
+    Reorder(PageId, bool),
+    Detach,
+}
+
+enum Gesture {
+    Tab {
+        source: PageId,
+        origin: Position,
+        moved: bool,
+    },
+    Divider {
+        group: usize,
+        path: Vec<bool>,
+        axis: Axis,
+        bounds: Rect,
+    },
+}
+
+#[derive(Default)]
+pub(crate) struct Dock {
+    geometry: Rc<RefCell<Geometry>>,
+    gesture: Option<Gesture>,
+    preview: Option<Destination>,
+    focus_on_return: bool,
+}
+
+impl Dock {
+    pub(crate) fn active(&self) -> bool {
+        self.gesture.is_some()
+    }
+
+    fn measuring(&self, store: impl Fn(&mut Geometry, Rect) + 'static) -> impl IntoElement + use<> {
+        let geometry = self.geometry.clone();
+        canvas(
+            move |bounds, _, _| store(&mut geometry.borrow_mut(), bounds),
+            |_, _, _, _| {},
+        )
+        .absolute()
+        .inset_0()
+    }
+
+    fn destination(
+        &self,
+        source: PageId,
+        pos: Position,
+        viewport: Size<Pixels>,
+    ) -> Option<Destination> {
+        if pos.y < px(4.) || pos.x < px(0.) || pos.x > viewport.width || pos.y > viewport.height {
+            return Some(Destination::Detach);
+        }
+        let rects = self.geometry.borrow();
+        for (id, rect) in &rects.tabs {
+            if *id != source && rect.contains(&pos) {
+                return Some(Destination::Reorder(*id, pos.x >= rect.center().x));
+            }
+        }
+        for (id, rect) in &rects.panes {
+            if *id != source
+                && rect.contains(&pos)
+                && let Some(edge) = edge_at(*rect, pos)
+            {
+                return Some(Destination::Split(*id, edge));
+            }
+        }
+        None
+    }
+}
+
+fn edge_at(rect: Rect, pos: Position) -> Option<Edge> {
+    if rect.size.width <= px(0.) || rect.size.height <= px(0.) || !rect.contains(&pos) {
+        return None;
+    }
+    let x = (pos.x - rect.left()) / rect.size.width;
+    let y = (pos.y - rect.top()) / rect.size.height;
+    [
+        (x, Edge::Left),
+        (1. - x, Edge::Right),
+        (y, Edge::Top),
+        (1. - y, Edge::Bottom),
+    ]
+    .into_iter()
+    .min_by(|a, b| a.0.total_cmp(&b.0))
+    .filter(|(distance, _)| *distance <= 0.25)
+    .map(|(_, edge)| edge)
+}
+
+impl Workspace {
+    pub(crate) fn cancel_gesture(&mut self, cx: &mut Context<Self>) {
+        self.window_drag.reset();
+        if self.dock.gesture.take().is_some() {
+            self.dock.preview = None;
+            cx.notify();
+        }
+    }
+
+    fn active_group(&self) -> Option<usize> {
+        self.groups
+            .iter()
+            .position(|g| self.active.is_some_and(|id| g.root().contains(id)))
+    }
+
+    pub(crate) fn pointer_moved(
+        &mut self,
+        mouse: &MouseMoveEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if mouse.pressed_button != Some(MouseButton::Left) {
+            self.cancel_gesture(cx);
+            return;
+        }
+        let Some(gesture) = self.dock.gesture.as_mut() else {
+            return;
+        };
+        match gesture {
+            Gesture::Tab {
+                source,
+                origin,
+                moved,
+            } => {
+                let delta = mouse.position - *origin;
+                if !*moved && delta.x.abs().max(delta.y.abs()) < px(5.) {
+                    return;
+                }
+                *moved = true;
+                let source = *source;
+                let destination =
+                    self.dock
+                        .destination(source, mouse.position, window.viewport_size());
+                if destination != self.dock.preview {
+                    self.dock.preview = destination;
+                    cx.notify();
+                }
+            }
+            Gesture::Divider {
+                group,
+                path,
+                axis,
+                bounds,
+            } => {
+                let share = match axis {
+                    Axis::Horizontal => (mouse.position.x - bounds.left()) / bounds.size.width,
+                    Axis::Vertical => (mouse.position.y - bounds.top()) / bounds.size.height,
+                };
+                if let Some(group) = self.groups.get_mut(*group)
+                    && group.resize(path, (share * 10_000.) as u16).is_ok()
+                {
+                    self.changed(cx);
+                }
+            }
+        }
+    }
+
+    pub(crate) fn pointer_up(
+        &mut self,
+        mouse: &MouseUpEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(gesture) = self.dock.gesture.take() else {
+            return;
+        };
+        self.dock.preview = None;
+        cx.notify();
+        if let Gesture::Tab { source, moved, .. } = gesture {
+            if !moved {
+                self.activate(source, window, cx);
+                return;
+            }
+            match self
+                .dock
+                .destination(source, mouse.position, window.viewport_size())
+            {
+                Some(Destination::Split(target, edge)) => {
+                    if self.split(source, target, edge) {
+                        self.activate(source, window, cx);
+                    } else {
+                        self.notice = Some(
+                            "Cannot move this pane. A group may contain at most nine panes.".into(),
+                        );
+                    }
+                }
+                Some(Destination::Reorder(target, after)) => {
+                    if let (Some(from), Some(to)) = (
+                        self.tabs.iter().position(|t| t.id == source),
+                        self.tabs.iter().position(|t| t.id == target),
+                    ) {
+                        let tab = self.tabs.remove(from);
+                        self.tabs
+                            .insert(to + usize::from(after) - usize::from(from < to), tab);
+                        self.changed(cx);
+                    }
+                }
+                Some(Destination::Detach) => self.detach(source, window, cx),
+                None => {}
+            }
+        }
+    }
+
+    /// Validate and commit the destination before removing any page from its
+    /// previous group. A rejected plan leaves all groups untouched.
+    fn split(&mut self, source: PageId, target: PageId, edge: Edge) -> bool {
+        let Some(group) = self.groups.iter_mut().find(|g| g.root().contains(target)) else {
+            return false;
+        };
+        if group.root().contains(source) {
+            let Ok(plan) = group.plan_move(source, target, edge) else {
+                return false;
+            };
+            return group.commit(plan).is_ok();
+        }
+        let Ok(plan) = group.plan_add(source, target, edge) else {
+            return false;
+        };
+        let mut combined = Layout::new(group.root().clone()).expect("validated layout");
+        // Validate on a fresh copy, then replace once the old group was pruned.
+        // Keep the real revision counter for plans on a resized group.
+        std::mem::swap(group, &mut combined);
+        if combined.commit(plan).is_err() {
+            std::mem::swap(group, &mut combined);
+            return false;
+        }
+        self.remove_from_group(source);
+        *self
+            .groups
+            .iter_mut()
+            .find(|g| g.root().contains(target))
+            .expect("target retained") = combined;
+        true
+    }
+
+    pub(crate) fn toolbar(&self, window: &Window, p: Palette, cx: &Context<Self>) -> Div {
+        *self.dock.geometry.borrow_mut() = Geometry::default();
+        let detached = self.owner.is_some();
+        let mut bar = div()
+            .w_full()
+            .h(px(chrome::HEIGHT))
+            .flex_none()
+            .flex()
+            .items_center()
+            .bg(p.bg_dark)
+            .border_b_1()
+            .border_color(p.bg_hl)
+            .child(chrome::gutter(cx).w(px(
+                if cfg!(target_os = "macos") && !window.is_fullscreen() {
+                    84.
+                } else {
+                    8.
+                },
+            )));
+        if !self.tabs.is_empty() {
+            let mut rail = div()
+                .id("tabs")
+                .flex()
+                .min_w_0()
+                .items_center()
+                .gap(px(4.))
+                .overflow_x_scroll();
+            for t in &self.tabs {
+                let id = t.id;
+                let session = t.session.read(cx);
+                let color = if session.ended {
+                    p.red
+                } else if session.connected.is_some() {
+                    p.green
+                } else {
+                    p.yellow
+                };
+                let active = self.active == Some(id);
+                let mut tab = div()
+                    .id(("tab", id))
+                    .relative()
+                    .flex()
+                    .flex_none()
+                    .items_center()
+                    .gap(px(6.))
+                    .px(px(10.))
+                    .h(px(36.))
+                    .rounded(px(12.))
+                    .border_1()
+                    .border_color(gpui::transparent_black())
+                    .when(active, |d| d.bg(p.bg).border_color(p.bg_hl).shadow_sm())
+                    .hover(move |d| d.bg(p.bg_hl))
+                    .child(self.dock.measuring(move |geo, b| {
+                        geo.tabs.insert(id, b);
+                    }))
+                    .child(div().size(px(7.)).rounded_full().bg(color))
+                    .child(
+                        div()
+                            .w(px(112.))
+                            .overflow_hidden()
+                            .whitespace_nowrap()
+                            .text_ellipsis()
+                            .child(session.title.clone()),
+                    )
+                    .when(!detached, |d| {
+                        d.on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |s, mouse: &MouseDownEvent, _, _| {
+                                if s.opening.is_none() {
+                                    s.dock.gesture = Some(Gesture::Tab {
+                                        source: id,
+                                        origin: mouse.position,
+                                        moved: false,
+                                    });
+                                }
+                            }),
+                        )
+                    });
+                if !detached {
+                    tab = tab.child(
+                        div()
+                            .id(("close", id))
+                            .aria_label("Close session")
+                            .size(px(18.))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .rounded_md()
+                            .cursor_pointer()
+                            .hover(move |d| d.bg(p.red).text_color(p.on_accent))
+                            .child(icon(icon::CLOSE, 13.))
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                            .on_click(cx.listener(move |s, _, w, cx| s.ask_close(id, w, cx))),
+                    );
+                }
+                if let Some(Destination::Reorder(target, after)) = self.dock.preview
+                    && target == id
+                {
+                    tab = tab.child(
+                        div()
+                            .absolute()
+                            .top_0()
+                            .bottom_0()
+                            .w(px(3.))
+                            .bg(p.accent)
+                            .map(|d| if after { d.right_0() } else { d.left_0() }),
+                    );
+                }
+                rail = rail.child(tab);
+            }
+            bar = bar.child(rail);
+        }
+        if !detached {
+            bar = bar.child(
+                tool("New session", icon::ADD, p)
+                    .on_click(cx.listener(|s, _, w, cx| s.show_launcher(false, w, cx))),
+            );
+        }
+        bar = bar.child(chrome::gutter(cx).flex_1().min_w(px(48.)));
+        if detached {
+            bar = bar.child(
+                tool("Return to main window", icon::BACK, p)
+                    .on_click(cx.listener(|s, _, w, cx| s.request_close(w, cx))),
+            );
+        } else if let Some(id) = self.active {
+            bar = bar.child(
+                tool("Open in a separate window", icon::OUT, p)
+                    .on_click(cx.listener(move |s, _, w, cx| s.detach(id, w, cx))),
+            );
+            if self.current().is_some_and(|s| s.read(cx).ended) {
+                bar = bar.child(
+                    crate::button("Reconnect", p, false)
+                        .on_click(cx.listener(move |s, _, w, cx| s.reconnect(id, w, cx))),
+                );
+            }
+        }
+        let available = self
+            .current()
+            .is_some_and(|s| s.read(cx).connected.is_some());
+        bar.child(
+            tool("Files", icon::FILES, p)
+                .when(!available, |d| d.opacity(0.45).cursor_default())
+                .when(available, |d| {
+                    d.on_click(cx.listener(|s, _, w, cx| s.panel(Page::Files, w, cx)))
+                }),
+        )
+        .child(
+            tool("Settings", icon::SETTINGS, p)
+                .on_click(cx.listener(|s, _, w, cx| s.panel(Page::Settings, w, cx))),
+        )
+        .child(chrome::controls(window, p, cx))
+    }
+
+    pub(crate) fn content(&mut self, p: Palette, cx: &Context<Self>) -> Div {
+        let area = div()
+            .relative()
+            .flex_1()
+            .min_h_0()
+            .min_w_0()
+            .overflow_hidden()
+            .flex()
+            .items_center()
+            .justify_center();
+        if let Some(group) = self.active_group() {
+            let tree = self.groups[group].root();
+            area.child(self.render_node(tree, vec![], group, p, cx))
+        } else if self.owner.is_some() {
+            area.child("Moving session…")
+        } else {
+            area.flex_col()
+                .gap_3()
+                .text_color(p.fg_dark)
+                .child("Drag a window here to return its tab, or open a new session.")
+                .child(
+                    crate::button("Open a connection", p, true)
+                        .on_click(cx.listener(|s, _, w, cx| s.show_launcher(false, w, cx))),
+                )
+        }
+    }
+
+    fn render_node(
+        &self,
+        node: &Node,
+        path: Vec<bool>,
+        group: usize,
+        p: Palette,
+        cx: &Context<Self>,
+    ) -> Div {
+        let base = div()
+            .size_full()
+            .min_w_0()
+            .min_h_0()
+            .overflow_hidden()
+            .relative();
+        match node {
+            Node::Pane(id) => {
+                let id = *id;
+                let Some(session) = self
+                    .tabs
+                    .iter()
+                    .find(|t| t.id == id)
+                    .map(|t| t.session.clone())
+                else {
+                    return base;
+                };
+                let split = !path.is_empty();
+                let mut pane = base
+                    .border_1()
+                    .border_color(if self.active == Some(id) && split {
+                        p.accent
+                    } else {
+                        p.bg_hl
+                    })
+                    .child(self.dock.measuring(move |geo, b| {
+                        geo.panes.insert(id, b);
+                    }))
+                    .child(session)
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |s, _, _, cx| {
+                            if s.active != Some(id) {
+                                s.active = Some(id);
+                                s.changed(cx);
+                            }
+                        }),
+                    );
+                if let Some(Destination::Split(target, edge)) = self.dock.preview
+                    && id == target
+                {
+                    let overlay = div()
+                        .absolute()
+                        .border_2()
+                        .border_color(p.accent)
+                        .bg(p.accent.opacity(0.18));
+                    pane = pane.child(match edge {
+                        Edge::Left => overlay.left_0().top_0().h_full().w(relative(0.5)),
+                        Edge::Right => overlay.right_0().top_0().h_full().w(relative(0.5)),
+                        Edge::Top => overlay.left_0().top_0().w_full().h(relative(0.5)),
+                        Edge::Bottom => overlay.left_0().bottom_0().w_full().h(relative(0.5)),
+                    });
+                }
+                pane
+            }
+            Node::Split {
+                axis,
+                first_share,
+                first,
+                second,
+            } => {
+                let axis = *axis;
+                let horizontal = axis == Axis::Horizontal;
+                let share = relative(f32::from(*first_share) / 10_000.);
+                let mut a = path.clone();
+                a.push(false);
+                let mut b = path.clone();
+                b.push(true);
+                let key = path.clone();
+                let first = self
+                    .render_node(first, a, group, p, cx)
+                    .flex_none()
+                    .map(|d| if horizontal { d.w(share) } else { d.h(share) });
+                let second = self.render_node(second, b, group, p, cx).flex_1();
+                let divider = div()
+                    .absolute()
+                    .occlude()
+                    .hover(move |s| s.bg(p.accent))
+                    .map(|d| {
+                        if horizontal {
+                            d.left(share)
+                                .ml(px(-3.))
+                                .top_0()
+                                .w(px(6.))
+                                .h_full()
+                                .cursor(CursorStyle::ResizeLeftRight)
+                        } else {
+                            d.top(share)
+                                .mt(px(-3.))
+                                .left_0()
+                                .h(px(6.))
+                                .w_full()
+                                .cursor(CursorStyle::ResizeUpDown)
+                        }
+                    })
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |s, _, _, cx| {
+                            if let Some(bounds) =
+                                s.dock.geometry.borrow().splits.get(&path).copied()
+                            {
+                                s.dock.gesture = Some(Gesture::Divider {
+                                    group,
+                                    path: path.clone(),
+                                    axis,
+                                    bounds,
+                                });
+                                cx.stop_propagation();
+                            }
+                        }),
+                    );
+                base.flex()
+                    .when(!horizontal, |d| d.flex_col())
+                    .child(self.dock.measuring(move |geo, b| {
+                        geo.splits.insert(key.clone(), b);
+                    }))
+                    .child(first)
+                    .child(second)
+                    .child(divider)
+            }
+        }
+    }
+
+    fn detach(&mut self, id: PageId, window: &mut Window, cx: &mut Context<Self>) {
+        if self.owner.is_some() || self.opening.is_some() || self.dialog.is_some() {
+            return;
+        }
+        self.cancel_gesture(cx);
+        self.opening = Some(id);
+        let owner = cx.weak_entity();
+        let backend = self.backend.clone();
+        let mut options = chrome::options(cx);
+        let bounds = window.bounds();
+        let origin = point(bounds.left() + px(32.), bounds.top() + px(32.));
+        options.window_bounds = Some(WindowBounds::Windowed(Bounds::new(
+            origin,
+            size(px(880.), px(640.)),
+        )));
+        let opening = cx.open_window(options, move |window, cx| {
+            let destination =
+                cx.new(|cx| Self::new(backend, Some(owner.clone()), Ok(None), window, cx));
+            let receiver = destination.downgrade();
+            // This callback is registered on the receiver itself. An open error,
+            // early close or missing source leaves the original entity in place.
+            window.on_next_frame(move |window, cx| {
+                let _ = receiver.update(cx, |to, cx| {
+                    let transferred = owner
+                        .update(cx, |from, cx| {
+                            if from.opening != Some(id) {
+                                return None;
+                            }
+                            from.opening = None;
+                            let tab = from.tabs.iter().find(|t| t.id == id)?;
+                            from.detached.insert(id, Self::saved_tab(tab, cx));
+                            from.remove_tab(id, cx)
+                        })
+                        .ok()
+                        .flatten();
+                    let Some(session) = transferred else {
+                        window.remove_window();
+                        return;
+                    };
+                    to.tabs.push(Self::make_tab(id, session, cx));
+                    to.groups.push(single(id));
+                    to.activate(id, window, cx);
+                });
+            });
+            destination
+        });
+        cx.spawn(async move |owner, cx| {
+            if let Err(error) = opening.await {
+                let _ = owner.update(cx, |s, cx| {
+                    if s.opening == Some(id) {
+                        s.opening = None;
+                    }
+                    s.notice = Some(format!("Could not open the separate window: {error}"));
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
+    pub(crate) fn return_to_owner(&mut self, cx: &mut Context<Self>) -> bool {
+        let Some(parent) = self.owner.clone() else {
+            return false;
+        };
+        let tab = self.tabs.first().map(|t| (t.id, t.session.clone()));
+        let returned = parent
+            .update(cx, move |s, cx| {
+                let Some((id, session)) = tab else {
+                    s.opening = None;
+                    return true;
+                };
+                if s.detached.remove(&id).is_none() {
+                    return false;
+                }
+                s.tabs.push(Self::make_tab(id, session, cx));
+                s.groups.push(single(id));
+                s.active = Some(id);
+                s.dock.focus_on_return = true;
+                s.changed(cx);
+                true
+            })
+            .unwrap_or(false);
+        if !returned {
+            self.notice =
+                Some("Return rejected. Your session is still open in this window.".into());
+            cx.notify();
+        }
+        returned
+    }
+
+    pub(crate) fn focus_returned(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if std::mem::take(&mut self.dock.focus_on_return) {
+            self.refocus(window, cx);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn relative_edges_leave_the_middle_untouched() {
+        let rect = Bounds::new(point(px(50.), px(100.)), size(px(300.), px(600.)));
+        for (x, y, expected) in [
+            (51., 350., Some(Edge::Left)),
+            (348., 350., Some(Edge::Right)),
+            (200., 106., Some(Edge::Top)),
+            (200., 690., Some(Edge::Bottom)),
+            (200., 380., None),
+            (10., 110., None),
+        ] {
+            assert_eq!(edge_at(rect, point(px(x), px(y))), expected);
+        }
+    }
+}

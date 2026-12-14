@@ -1,83 +1,172 @@
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
 mod chrome;
+mod docking;
+mod icon;
+mod launcher;
+mod layout;
+mod panels;
+mod session;
+mod snapshot;
+mod terminal;
 pub mod theme;
-use gpui::{App, Context, FocusHandle, Window, div, prelude::*, px};
+mod workspace;
+
+#[cfg(all(test, feature = "ui-tests"))]
+mod ui_tests;
+#[cfg(all(test, feature = "ui-tests"))]
+mod visual_tests;
+
+use gpui::{
+    App, Context, Div, Entity, FocusHandle, Global, Role, Stateful, Subscription, Task, WeakEntity,
+    Window, div, prelude::*, px,
+};
+use gpui_base::input::InputState;
 use gpui_platform::application;
+use std::collections::BTreeMap;
+use vibeshell_native_core::Backend;
+
+use layout::{Layout, PageId};
+use panels::Panels;
+use session::Session;
+use snapshot::{SavedTab, Snapshot};
+use theme::Palette;
+
+struct Theme(String);
+impl Global for Theme {}
+
+struct Tab {
+    id: PageId,
+    session: Entity<Session>,
+    _observation: Subscription,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Dialog {
+    Launcher,
+    AddProfile,
+    Settings,
+    Restore,
+    Close(PageId),
+    Quit,
+    SaveFailed,
+}
 
 struct Workspace {
     focus: FocusHandle,
     window_drag: chrome::WindowDrag,
+    backend: Result<Backend, String>,
+    panels: Entity<Panels>,
+    search: Entity<InputState>,
+    profiles: Vec<vibeshell_native_core::Profile>,
+    grid: bool,
+    ssh: bool,
+    dialog: Option<Dialog>,
+    notice: Option<String>,
+    tabs: Vec<Tab>,
+    active: Option<PageId>,
+    groups: Vec<Layout>,
+    next_id: PageId,
+    dock: docking::Dock,
+    owner: Option<WeakEntity<Workspace>>,
+    detached: BTreeMap<PageId, SavedTab>,
+    opening: Option<PageId>,
+    restore: Option<Snapshot>,
+    save_task: Option<Task<()>>,
 }
 
-impl Workspace {
-    fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let focus = cx.focus_handle();
-        focus.focus(window, cx);
-        cx.observe_window_activation(window, |this, _, _| this.window_drag.reset())
-            .detach();
-        Self {
-            focus,
-            window_drag: Default::default(),
-        }
-    }
-
-    fn request_close(&mut self, window: &mut Window, _cx: &mut Context<Self>) {
-        window.remove_window();
-    }
+fn button(label: &'static str, p: Palette, primary: bool) -> Stateful<Div> {
+    div()
+        .id(label)
+        .aria_label(label)
+        .role(Role::Button)
+        .flex()
+        .flex_none()
+        .items_center()
+        .justify_center()
+        .h(px(32.))
+        .px(px(12.))
+        .rounded_md()
+        .text_size(px(13.))
+        .cursor_pointer()
+        .bg(if primary { p.accent } else { p.bg_dark })
+        .text_color(if primary { p.on_accent } else { p.fg })
+        .hover(move |s| {
+            if primary {
+                s.opacity(0.85)
+            } else {
+                s.bg(p.bg_hl)
+            }
+        })
+        .child(label)
 }
 
-impl Render for Workspace {
-    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let p = theme::palette("paper-white");
-        chrome::frame(cx)
-            .track_focus(&self.focus)
-            .text_size(px(14.))
-            .bg(p.bg)
-            .text_color(p.fg)
-            .child(
-                div()
-                    .w_full()
-                    .h(px(chrome::HEIGHT))
-                    .flex_none()
-                    .flex()
-                    .items_center()
-                    .bg(p.bg_dark)
-                    .border_b_1()
-                    .border_color(p.bg_hl)
-                    .child(chrome::gutter(cx).w(px(if cfg!(target_os = "macos") {
-                        84.
-                    } else {
-                        8.
-                    })))
-                    .child(chrome::gutter(cx).flex_1())
-                    .child(chrome::controls(window, p, cx)),
-            )
-            .child(
-                div()
-                    .flex_1()
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .text_color(p.fg_dark)
-                    .child("Drag a window here to return its tab, or open a new session."),
-            )
-            .children(chrome::resize_handles(window))
-    }
+fn configure_panel(panels: &Entity<Panels>, cx: &mut App) {
+    let settings = cx.global::<terminal::Preferences>().clone();
+    panels.update(cx, |panel, cx| {
+        panel.set_terminal_settings(
+            &settings.font_family,
+            settings.font_size,
+            &settings.cursor_style,
+            settings.scrollback,
+            cx,
+        )
+    });
+}
+
+fn preferences(event: &panels::PanelEvent, cx: &mut App) -> Option<String> {
+    let panels::PanelEvent::TerminalSettings {
+        font_family,
+        font_size,
+        cursor_style,
+        scrollback,
+    } = event
+    else {
+        return None;
+    };
+    let settings = terminal::Preferences {
+        font_family: font_family.clone(),
+        font_size: *font_size,
+        cursor_style: cursor_style.clone(),
+        scrollback: *scrollback,
+    };
+    let error = settings.save().err();
+    cx.set_global(settings);
+    error.map(|e| format!("Could not save terminal preferences: {e}"))
 }
 
 fn main() {
     application().run(|cx: &mut App| {
+        panels::init(cx);
+        cx.set_global(terminal::Preferences::load());
         cx.on_window_closed(|cx, _| {
             if cx.windows().is_empty() {
                 cx.quit();
             }
         })
         .detach();
-        cx.open_window(chrome::options(cx), |window, cx| {
+
+        // The experimental desktop must not migrate the production Tauri
+        // profile or restore a connection without an explicit user action.
+        let backend = Backend::open();
+        let snapshot = snapshot::load();
+        let name = snapshot
+            .as_ref()
+            .ok()
+            .and_then(|s| s.as_ref())
+            .map(|s| s.theme.clone())
+            .unwrap_or_else(|| "paper-white".to_owned());
+        cx.set_global(Theme(name));
+        let open = cx.open_window(chrome::options(cx), move |window, cx| {
             cx.activate(true);
-            cx.new(|cx| Workspace::new(window, cx))
+            cx.new(|cx| Workspace::new(backend, None, snapshot, window, cx))
+        });
+        cx.spawn(async move |cx| {
+            if let Err(error) = open.await {
+                eprintln!("VibeShell could not open a window: {error}");
+                cx.update(|cx| cx.quit());
+            }
         })
-        .detach_and_log_err(cx);
+        .detach();
     });
 }

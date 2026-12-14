@@ -30,6 +30,10 @@ pub fn options(cx: &App) -> WindowOptions {
 pub struct WindowDrag(Option<Point<Pixels>>);
 
 impl WindowDrag {
+    #[cfg(all(test, feature = "ui-tests"))]
+    pub fn armed(&self) -> bool {
+        self.0.is_some()
+    }
     pub fn reset(&mut self) {
         self.0 = None;
     }
