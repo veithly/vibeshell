@@ -4,7 +4,9 @@ mod dial;
 #[cfg(test)]
 #[path = "tests.rs"]
 mod transport_tests;
-use crate::storage::{Crypto, Database};
+#[cfg(test)]
+use crate::storage::Crypto;
+use crate::storage::{crypto::CredentialScope, Database};
 use anyhow::{anyhow, ensure, Context, Result};
 pub use dial::{connect, BoxStream};
 use serde::{Deserialize, Serialize};
@@ -14,6 +16,16 @@ use std::{
 };
 
 const SETTINGS_KEY: &str = "outbound_proxy_v1";
+tokio::task_local! {
+    static PROFILE_DB: Arc<Database>;
+}
+
+/// Pin outbound routing to the same profile as a native SSH connection.
+/// Concurrent windows may be operating against isolated profiles.
+pub async fn with_database<F: std::future::Future>(database: Arc<Database>, task: F) -> F::Output {
+    PROFILE_DB.scope(database, task).await
+}
+
 static DATABASE: OnceLock<Arc<Database>> = OnceLock::new();
 pub fn initialize(database: Arc<Database>) {
     let _ = DATABASE.set(database);
@@ -38,6 +50,8 @@ pub struct ProxySettings {
     pub username: String,
     #[serde(default)]
     encrypted_password: String,
+    #[serde(skip)]
+    credentials: CredentialScope,
 }
 impl std::fmt::Debug for ProxySettings {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -68,12 +82,13 @@ pub struct ProxySettingsView {
 
 impl ProxySettings {
     pub fn load(database: &Database) -> Result<Self> {
-        let config: Self = database
+        let mut config: Self = database
             .get_setting(SETTINGS_KEY)?
             .map(|s| serde_json::from_str(&s))
             .transpose()
             .context("Saved network configuration is invalid; refusing direct fallback")?
             .unwrap_or_default();
+        config.credentials = database.credentials.clone();
         if config.mode == ProxyMode::Custom {
             validate_url(&config.url, false)?;
         }
@@ -107,7 +122,10 @@ impl ProxySettings {
             Some(password) if password.is_empty() => String::new(),
             Some(password) => {
                 ensure!(password.len() <= 255, "Proxy password exceeds 255 bytes");
-                Crypto::device()?.encrypt_base64(password.as_bytes())?
+                database
+                    .credentials
+                    .get()?
+                    .encrypt_base64(password.as_bytes())?
             }
             None => {
                 ensure!(old.encrypted_password.is_empty() || (old.url == url && old.username == input.username), "Changing the proxy endpoint or username requires explicitly replacing or clearing its saved password");
@@ -125,6 +143,7 @@ impl ProxySettings {
             url,
             username: input.username,
             encrypted_password,
+            credentials: database.credentials.clone(),
         };
         database.set_setting(SETTINGS_KEY, &serde_json::to_string(&config)?)?;
         Ok(config)
@@ -136,7 +155,9 @@ impl ProxySettings {
                 .map_err(|_| anyhow!("Invalid proxy username"))?;
         }
         if !self.encrypted_password.is_empty() {
-            let password = Crypto::device()?
+            let password = self
+                .credentials
+                .get()?
                 .decrypt_base64(&self.encrypted_password)
                 .context("Cannot decrypt the saved proxy password")?;
             let password = String::from_utf8(password).context("Invalid proxy secret encoding")?;
@@ -148,6 +169,9 @@ impl ProxySettings {
 }
 
 pub fn current() -> Result<ProxySettings> {
+    if let Ok(settings) = PROFILE_DB.try_with(|db| ProxySettings::load(db)) {
+        return settings;
+    }
     DATABASE
         .get()
         .map(|db| ProxySettings::load(db))

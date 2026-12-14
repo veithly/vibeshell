@@ -34,6 +34,10 @@ impl SessionLogger {
             .map(|dirs| dirs.data_dir().join("recordings"))
             .unwrap_or_else(|| PathBuf::from("recordings"));
 
+        Self::new_at(database, log_dir)
+    }
+
+    pub fn new_at(database: Arc<Database>, log_dir: PathBuf) -> Self {
         info!("[SessionLogger] Log directory: {:?}", log_dir);
 
         Self {

@@ -86,32 +86,33 @@ pub struct Backend {
 
 impl Backend {
     pub fn open() -> Result<Self, String> {
-        // Resolve and migrate through the exact helpers used by CLI and Tauri.
-        let db = platform::default_database_path().map_err(|e| e.to_string())?;
-        let store = platform::default_fingerprint_path().map_err(|e| e.to_string())?;
-        let backend = Self::from_paths(&db, &store).map_err(|e| format!("{e:#}"))?;
-        network::initialize(backend.db.clone());
-        Ok(backend)
+        let root = match std::env::var_os("VIBESHELL_GPUI_DATA_DIR") {
+            Some(path) => std::path::PathBuf::from(path),
+            None => directories::BaseDirs::new()
+                .ok_or("Could not find application data directory")?
+                .data_dir()
+                .join("com.vibeshell.gpui"),
+        };
+        Self::open_at(&root)
     }
 
-    /// For a separate, explicitly selected application data directory (tests).
-    /// Does not read, copy or migrate the user's default database or trust file.
+    /// Never migrate the legacy app backing store or use its device keys.
     pub fn open_at(root: &Path) -> Result<Self, String> {
-        Self::from_paths(
-            &platform::database_path(root),
-            &platform::fingerprint_path(root),
-        )
-        .map_err(|e| format!("{e:#}"))
+        Self::isolated(root).map_err(|e| format!("{e:#}"))
     }
 
-    fn from_paths(db: &Path, store: &Path) -> anyhow::Result<Self> {
-        let db = Arc::new(Database::new_at(db)?);
-        let trust = Arc::new(FingerprintStore::new_at(store)?);
+    fn isolated(root: &Path) -> anyhow::Result<Self> {
+        ensure!(root.is_absolute(), "GPUI data directory must be absolute");
+        let db = Arc::new(Database::new_isolated_at(platform::database_path(root))?);
+        let trust = Arc::new(FingerprintStore::new_at(platform::fingerprint_path(root))?);
         let sessions = Arc::new(SessionManager::new(db.clone()));
         let local = Arc::new(LocalShellManager::new());
         sessions.set_fingerprint_store(trust.clone());
         sessions.set_tunnel_manager(Arc::new(crate::tunnel::TunnelManager::new()));
-        sessions.set_session_logger(Arc::new(crate::logging::SessionLogger::new(db.clone())));
+        sessions.set_session_logger(Arc::new(crate::logging::SessionLogger::new_at(
+            db.clone(),
+            root.join("recordings"),
+        )));
         let _ = sessions.local_shell_manager.set(local.clone());
         Ok(Self {
             db,
@@ -377,7 +378,9 @@ impl Launch {
                     rows: rows.into(),
                     ..PtyConfig::default()
                 };
-                let session = backend.connect(&id, pty, ui).await?;
+                let session =
+                    network::with_database(backend.db.clone(), backend.connect(&id, pty, ui))
+                        .await?;
                 session.attach().await;
                 Ok(Live::Remote(backend.sessions, session))
             }

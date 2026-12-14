@@ -1,6 +1,6 @@
 //! Native adapter -> russh -> ephemeral loopback SSH + in-memory SFTP.
 //! The fixture does not execute commands, read user keys or require sshd.
-//! A library test deliberately uses storage::Crypto's cfg(test) key backend.
+//! Even the encryption key files live under a disposable profile root.
 
 use super::{
     ssh::FingerprintStore, AddServerSpec, Backend, BackendEvent, SftpCommand, SftpResponse, Target,
@@ -406,4 +406,69 @@ fn concurrent_first_contact_cannot_replace_an_approved_key() {
         .is_err());
     fresh.reload().unwrap();
     assert_eq!(fresh.get("fixture", 22).unwrap().fingerprint, "first");
+}
+
+#[test]
+fn isolated_profiles_do_not_share_ssh_keys_or_credentials() {
+    let first = tempfile::tempdir().unwrap();
+    let second = tempfile::tempdir().unwrap();
+    let save = |root: &std::path::Path, secret: &str| {
+        let app = Backend::open_at(root).unwrap();
+        assert!(!root.join("ssh_credentials.key").exists());
+        app.add_profile(AddServerSpec {
+            name: "same-name".into(),
+            host: "127.0.0.1".into(),
+            port: 22,
+            username: "fixture".into(),
+            auth_type: "password".into(),
+            credential: Some(secret.into()),
+            ..Default::default()
+        })
+        .unwrap();
+        assert!(root.join("ssh_credentials.key").is_file());
+        let cipher = app
+            .database()
+            .credentials
+            .get()
+            .unwrap()
+            .encrypt_base64(secret.as_bytes())
+            .unwrap();
+        (app, cipher)
+    };
+    let ((a, one), (b, two)) = std::thread::scope(|scope| {
+        let a = scope.spawn(|| save(first.path(), "alpha fixture"));
+        let b = scope.spawn(|| save(second.path(), "beta fixture"));
+        (a.join().unwrap(), b.join().unwrap())
+    });
+    assert!(a
+        .database()
+        .credentials
+        .get()
+        .unwrap()
+        .decrypt_base64(&two)
+        .is_err());
+    assert!(b
+        .database()
+        .credentials
+        .get()
+        .unwrap()
+        .decrypt_base64(&one)
+        .is_err());
+    assert_eq!(
+        a.database()
+            .credential_get("same-name")
+            .unwrap()
+            .unwrap()
+            .credential,
+        "alpha fixture"
+    );
+    assert_eq!(
+        b.database()
+            .credential_get("same-name")
+            .unwrap()
+            .unwrap()
+            .credential,
+        "beta fixture"
+    );
+    assert!(Backend::open_at(std::path::Path::new("relative")).is_err());
 }

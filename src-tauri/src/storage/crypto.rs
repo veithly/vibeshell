@@ -7,6 +7,41 @@ use ring::rand::{SecureRandom, SystemRandom};
 const NONCE_LEN: usize = 12;
 const KEY_LEN: usize = 32;
 
+/// Most callers keep the existing device-global key. Experimental clients
+/// using a separate database can opt into a distinct, lazy, per-profile key.
+/// A failure to load an isolated key must never fall back to the default key.
+#[derive(Clone, Default)]
+pub(crate) struct CredentialScope(Option<std::sync::Arc<ProfileKey>>);
+
+struct ProfileKey {
+    root: std::path::PathBuf,
+    key: std::sync::OnceLock<Crypto>,
+}
+
+impl CredentialScope {
+    pub fn isolated(root: std::path::PathBuf) -> Self {
+        Self(Some(std::sync::Arc::new(ProfileKey {
+            root,
+            key: Default::default(),
+        })))
+    }
+
+    pub fn get(&self) -> Result<&Crypto> {
+        let Some(profile) = &self.0 else {
+            return Crypto::device();
+        };
+        if let Some(key) = profile.key.get() {
+            return Ok(key);
+        }
+        let key = Crypto::from_key_files(&profile.root, "ssh_credentials")?;
+        let _ = profile.key.set(key);
+        profile
+            .key
+            .get()
+            .context("Profile crypto failed to initialize")
+    }
+}
+
 pub struct Crypto {
     key: LessSafeKey,
 }

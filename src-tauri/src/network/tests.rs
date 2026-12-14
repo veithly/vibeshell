@@ -125,6 +125,7 @@ async fn socks5_authentication_preserves_spaces_and_rejects_downgrade() {
         mode: ProxyMode::Custom,
         url: format!("socks5h://{}", server.local_addr().unwrap()),
         username: "user".into(),
+        credentials: Default::default(),
         encrypted_password: Crypto::device()
             .unwrap()
             .encrypt_base64(b" padded ")

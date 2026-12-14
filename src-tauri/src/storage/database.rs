@@ -5,6 +5,7 @@ use std::path::PathBuf;
 use std::sync::Mutex;
 use uuid::Uuid;
 
+use super::crypto::CredentialScope;
 use super::sync::{self, SyncEntityKind};
 use crate::storage::models::{
     AuthType, CommandHistoryEntry, CommandSnippet, ConnectionKind, DatabaseConnection,
@@ -13,6 +14,7 @@ use crate::storage::models::{
 
 pub struct Database {
     pub(super) conn: Mutex<Connection>,
+    pub(crate) credentials: CredentialScope,
 }
 
 fn row_to_database_connection(row: &rusqlite::Row<'_>) -> rusqlite::Result<DatabaseConnection> {
@@ -52,8 +54,24 @@ impl Database {
     }
 
     pub fn new_at(path: impl AsRef<std::path::Path>) -> Result<Self> {
-        let db_path = path.as_ref();
+        Self::open(path.as_ref(), CredentialScope::default())
+    }
 
+    /// New application profile: SSH credentials, proxy secrets and encrypted
+    /// activity records stay with this database, not the legacy device key.
+    pub fn new_isolated_at(path: impl AsRef<std::path::Path>) -> Result<Self> {
+        let db_path = path.as_ref();
+        anyhow::ensure!(
+            db_path.is_absolute(),
+            "An absolute profile path is required"
+        );
+        let root = db_path
+            .parent()
+            .ok_or_else(|| anyhow::anyhow!("Missing profile directory"))?;
+        Self::open(db_path, CredentialScope::isolated(root.to_owned()))
+    }
+
+    fn open(db_path: &std::path::Path, credentials: CredentialScope) -> Result<Self> {
         // Ensure parent directory exists
         if let Some(parent) = db_path.parent() {
             std::fs::create_dir_all(parent)?;
@@ -62,6 +80,7 @@ impl Database {
         let conn = Connection::open(db_path)?;
         let db = Self {
             conn: Mutex::new(conn),
+            credentials,
         };
         db.init_schema()?;
         Ok(db)
@@ -207,10 +226,10 @@ impl Database {
             let _ = conn.execute(sql, []);
         }
 
-        migrate_session_history(&mut conn)?;
+        migrate_session_history(&self.credentials, &mut conn)?;
         sync::initialize(&mut conn)?;
 
-        migrate_plaintext_credentials(&conn)?;
+        migrate_plaintext_credentials(&self.credentials, &conn)?;
 
         Ok(())
     }
@@ -352,11 +371,13 @@ impl Database {
                     .map_err(|_| anyhow::anyhow!("Private key or passphrase is invalid"))?;
             }
             let id = Uuid::new_v4().to_string();
-            let encrypted = encrypt_credential_value(secret)?;
+            let encrypted = encrypt_credential_value(&self.credentials, secret)?;
             let encrypted_phrase = if auth_type_str == "password" {
                 None
             } else {
-                phrase.map(encrypt_credential_value).transpose()?
+                phrase
+                    .map(|value| encrypt_credential_value(&self.credentials, value))
+                    .transpose()?
             };
             let key_path = if auth_type_str == "password" {
                 None
@@ -459,12 +480,12 @@ impl Database {
             };
             let secret = match &update.credential {
                 Some(value) => value.clone(),
-                None => decrypt_credential_value(&old_secret)?,
+                None => decrypt_credential_value(&self.credentials, &old_secret)?,
             };
             let phrase = match &update.passphrase {
                 Some(value) => Some(value.clone()),
                 None => old_phrase
-                    .map(|value| decrypt_credential_value(&value))
+                    .map(|value| decrypt_credential_value(&self.credentials, &value))
                     .transpose()?,
             }
             .filter(|value| !value.is_empty());
@@ -487,13 +508,13 @@ impl Database {
                         .map_err(|_| anyhow::anyhow!("Private key or passphrase is invalid; existing credentials were not changed"))?;
                 }
             }
-            let encrypted = encrypt_credential_value(&secret)?;
+            let encrypted = encrypt_credential_value(&self.credentials, &secret)?;
             let encrypted_phrase = if auth_type_str == "password" {
                 None
             } else {
                 phrase
                     .as_deref()
-                    .map(encrypt_credential_value)
+                    .map(|value| encrypt_credential_value(&self.credentials, value))
                     .transpose()?
             };
             let key_path = if auth_type_str == "password" {
@@ -707,11 +728,11 @@ const CREDENTIAL_ENC_PREFIX: &str = "enc:v1:";
 
 /// Encrypt a credential field for storage. Empty values are stored as-is so
 /// `None`/empty passphrase semantics are preserved.
-fn encrypt_credential_value(value: &str) -> Result<String> {
+fn encrypt_credential_value(scope: &CredentialScope, value: &str) -> Result<String> {
     if value.is_empty() {
         return Ok(String::new());
     }
-    let crypto = crate::storage::crypto::Crypto::device()?;
+    let crypto = scope.get()?;
     Ok(format!(
         "{}{}",
         CREDENTIAL_ENC_PREFIX,
@@ -722,11 +743,11 @@ fn encrypt_credential_value(value: &str) -> Result<String> {
 /// Decrypt a stored credential field. Legacy plaintext values (no version
 /// marker) pass through unchanged. Decryption failure is an error, never a
 /// panic.
-fn decrypt_credential_value(stored: &str) -> Result<String> {
+fn decrypt_credential_value(scope: &CredentialScope, stored: &str) -> Result<String> {
     let Some(encoded) = stored.strip_prefix(CREDENTIAL_ENC_PREFIX) else {
         return Ok(stored.to_string());
     };
-    let crypto = crate::storage::crypto::Crypto::device()?;
+    let crypto = scope.get()?;
     let plaintext = crypto.decrypt_base64(encoded).map_err(|error| {
         log::error!("Failed to decrypt a stored credential: {}", error);
         anyhow::anyhow!("Stored credential could not be decrypted on this device")
@@ -739,7 +760,7 @@ fn decrypt_credential_value(stored: &str) -> Result<String> {
 /// as plaintext. Idempotent — encrypted values carry `CREDENTIAL_ENC_PREFIX`.
 /// Best-effort: if the device key cannot be used, plaintext rows are left in
 /// place (they remain readable) rather than blocking database startup.
-fn migrate_plaintext_credentials(conn: &Connection) -> Result<()> {
+fn migrate_plaintext_credentials(scope: &CredentialScope, conn: &Connection) -> Result<()> {
     conn.execute(
         r#"CREATE TABLE IF NOT EXISTS server_credentials (
                 id TEXT PRIMARY KEY,
@@ -779,7 +800,7 @@ fn migrate_plaintext_credentials(conn: &Connection) -> Result<()> {
         return Ok(());
     }
 
-    if let Err(error) = crate::storage::crypto::Crypto::device() {
+    if let Err(error) = scope.get() {
         log::error!(
             "[Storage] Skipping credential encryption migration (device key unavailable): {}",
             error
@@ -795,7 +816,7 @@ fn migrate_plaintext_credentials(conn: &Connection) -> Result<()> {
             if value.starts_with(CREDENTIAL_ENC_PREFIX) {
                 Ok(value.to_string())
             } else {
-                encrypt_credential_value(value)
+                encrypt_credential_value(scope, value)
             }
         };
         let encrypted: Result<(String, Option<String>)> = (|| {
@@ -835,7 +856,7 @@ pub struct StoredAgentActivity {
     pub event: crate::mcp::server::AgentActivityEvent,
 }
 
-fn migrate_session_history(conn: &mut Connection) -> Result<()> {
+fn migrate_session_history(scope: &CredentialScope, conn: &mut Connection) -> Result<()> {
     use crate::mcp::server::{AgentActivityEvent, AgentActivityStatus};
     let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
     let exists: bool = tx.query_row(
@@ -860,7 +881,10 @@ fn migrate_session_history(conn: &mut Connection) -> Result<()> {
             };
             tx.execute(
                 "INSERT INTO agent_activity(payload, origin) VALUES (?1,'user')",
-                [encrypt_credential_value(&serde_json::to_string(&event)?)?],
+                [encrypt_credential_value(
+                    scope,
+                    &serde_json::to_string(&event)?,
+                )?],
             )?;
         }
         // Older IPC records did not distinguish desktop forwarding from CLI.
@@ -873,7 +897,7 @@ fn migrate_session_history(conn: &mut Connection) -> Result<()> {
             let payload: String = row.get(1)?;
             // Leave an unreadable legacy row untouched; a stale key or corrupt
             // audit entry must not prevent the user from opening their servers.
-            let Some(event) = decrypt_credential_value(&payload)
+            let Some(event) = decrypt_credential_value(scope, &payload)
                 .ok()
                 .and_then(|plain| serde_json::from_str::<AgentActivityEvent>(&plain).ok())
             else {
@@ -942,7 +966,7 @@ impl Database {
         if event.summary.len() > 256 * 1024 {
             anyhow::bail!("Agent command exceeds the 256 KiB audit limit");
         }
-        let payload = encrypt_credential_value(&serde_json::to_string(event)?)?;
+        let payload = encrypt_credential_value(&self.credentials, &serde_json::to_string(event)?)?;
         self.conn.lock().unwrap().execute(
             "INSERT INTO agent_activity (payload, origin) VALUES (?1, ?2)",
             rusqlite::params![payload, origin],
@@ -997,7 +1021,10 @@ impl Database {
                 Ok(StoredAgentActivity {
                     sequence,
                     origin,
-                    event: serde_json::from_str(&decrypt_credential_value(&payload)?)?,
+                    event: serde_json::from_str(&decrypt_credential_value(
+                        &self.credentials,
+                        &payload,
+                    )?)?,
                 })
             })
             .collect()
@@ -1043,8 +1070,10 @@ impl Database {
         // Secrets are encrypted at rest with the device-local key; the
         // `enc:v1:` prefix keeps ciphertext distinguishable from legacy
         // plaintext rows.
-        let stored_credential = encrypt_credential_value(credential)?;
-        let stored_passphrase = passphrase.map(encrypt_credential_value).transpose()?;
+        let stored_credential = encrypt_credential_value(&self.credentials, credential)?;
+        let stored_passphrase = passphrase
+            .map(|value| encrypt_credential_value(&self.credentials, value))
+            .transpose()?;
 
         if let Some(id) = existing {
             // Update existing
@@ -1111,9 +1140,9 @@ impl Database {
             Ok((id, server_name, auth_type, credential, passphrase, key_path, created_at)) => {
                 // Decryption failure is surfaced as an error, never a panic.
                 // Legacy plaintext values pass through unchanged.
-                let credential = decrypt_credential_value(&credential)?;
+                let credential = decrypt_credential_value(&self.credentials, &credential)?;
                 let passphrase = passphrase
-                    .map(|value| decrypt_credential_value(&value))
+                    .map(|value| decrypt_credential_value(&self.credentials, &value))
                     .transpose()?;
                 Ok(Some(Credential {
                     id,
@@ -1912,6 +1941,7 @@ mod tests {
         let conn = Connection::open_in_memory().unwrap();
         let db = Database {
             conn: Mutex::new(conn),
+            credentials: Default::default(),
         };
         db.init_schema().unwrap();
         db
@@ -2524,8 +2554,9 @@ mod tests {
     #[test]
     fn credential_migration_preserves_mixed_ciphertext_and_is_idempotent() {
         let db = test_db();
-        let encrypted_key = encrypt_credential_value("original-key").unwrap();
-        let encrypted_pass = encrypt_credential_value("original-passphrase").unwrap();
+        let encrypted_key = encrypt_credential_value(&db.credentials, "original-key").unwrap();
+        let encrypted_pass =
+            encrypt_credential_value(&db.credentials, "original-passphrase").unwrap();
         for (name, key, pass) in [
             (
                 "encrypted-key",
