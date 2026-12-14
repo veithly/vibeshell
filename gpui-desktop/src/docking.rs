@@ -195,8 +195,16 @@ impl Workspace {
         };
         self.dock.preview = None;
         cx.notify();
-        if let Gesture::Tab { source, moved, .. } = gesture {
-            if !moved {
+        if let Gesture::Tab {
+            source,
+            origin,
+            moved,
+        } = gesture
+        {
+            // The platform can coalesce the last move beyond the content
+            // hitbox. Use the actual release point, not just the last hover.
+            let delta = mouse.position - origin;
+            if !moved && delta.x.abs().max(delta.y.abs()) < px(5.) {
                 self.activate(source, window, cx);
                 return;
             }

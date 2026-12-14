@@ -57,3 +57,121 @@ fn titlebar_space_excludes_actions_and_page(cx: &mut TestAppContext) {
         cx.read_entity(&workspace, |view, _| assert!(!view.window_drag.armed()));
     }
 }
+
+// Run only from a disposable HOME (shell startup files can run) with an
+// isolated VIBESHELL_GPUI_DATA_DIR. No SSH profile or network is required.
+#[gpui::test]
+#[ignore = "starts two local PTYs; requires an isolated desktop profile"]
+fn local_pane_gestures(cx: &mut TestAppContext) {
+    use crate::layout::{Axis, Node};
+    use vibeshell_native_core::Target;
+
+    let data = std::env::var_os("VIBESHELL_GPUI_DATA_DIR").expect("provide a disposable profile");
+    assert!(std::path::Path::new(&data).is_absolute());
+    let (workspace, cx) = workspace(cx);
+    cx.update(|window, cx| {
+        workspace.update(cx, |view, cx| {
+            for title in ["First", "Second"] {
+                view.launch(title.into(), Target::Local, window, cx);
+            }
+            assert_eq!(view.tabs.len(), 2);
+            assert_eq!(view.active, Some(2));
+        });
+    });
+    cx.run_until_parked();
+    let terminal = cx.read_entity(&workspace, |view, cx| {
+        view.tabs[1].session.read(cx).terminal.clone()
+    });
+    let original = cx.read_entity(&terminal, |t, _| t.dimensions());
+    let left = MouseButton::Left;
+    let offset = if cfg!(target_os = "macos") { 76. } else { 0. };
+    let tab = point(px(48. + offset), px(24.));
+    let edge = point(px(16.), px(370.));
+    let top = point(px(920.), px(58.));
+
+    cx.simulate_mouse_down(tab, left, Default::default());
+    cx.simulate_mouse_move(edge, left, Default::default());
+    cx.read_entity(&workspace, |view, _| {
+        assert!(view.dock.active());
+        assert_eq!(view.groups.len(), 2);
+    });
+    assert_eq!(original, cx.read_entity(&terminal, |t, _| t.dimensions()));
+    cx.simulate_keystrokes("escape");
+    cx.simulate_mouse_up(edge, left, Default::default());
+    cx.read_entity(&workspace, |view, _| {
+        assert!(!view.dock.active());
+        assert_eq!(view.groups.len(), 2);
+    });
+    cx.simulate_mouse_down(tab, left, Default::default());
+    cx.simulate_mouse_move(edge, left, Default::default());
+    cx.simulate_mouse_up(edge, left, Default::default());
+    cx.read_entity(&workspace, |view, _| {
+        assert_eq!(view.groups.len(), 1);
+        assert!(matches!(
+            view.groups[0].root(),
+            Node::Split {
+                axis: Axis::Horizontal,
+                ..
+            }
+        ));
+    });
+    let split = cx.read_entity(&terminal, |t, _| t.dimensions());
+    assert!(split.0 < original.0 && split.1 == original.1);
+    cx.simulate_mouse_down(tab, left, Default::default());
+    cx.simulate_mouse_move(top, left, Default::default());
+    assert_eq!(split, cx.read_entity(&terminal, |t, _| t.dimensions()));
+    cx.simulate_mouse_up(top, left, Default::default());
+    cx.read_entity(&workspace, |view, _| {
+        assert!(matches!(
+            view.groups[0].root(),
+            Node::Split {
+                axis: Axis::Vertical,
+                ..
+            }
+        ));
+    });
+
+    let main = cx.update(|w, _| w.window_handle());
+    let outside = point(px(60.), px(-20.));
+    cx.simulate_mouse_down(tab, left, Default::default());
+    cx.simulate_mouse_move(outside, left, Default::default());
+    cx.simulate_mouse_up(outside, left, Default::default());
+    cx.run_until_parked();
+    let receiver = cx
+        .windows()
+        .into_iter()
+        .find(|w| *w != main)
+        .expect("tear-out created the receiver");
+    let mut detached = VisualTestContext::from_window(receiver, cx);
+    // A GPUI test window has no compositor: explicitly provide the
+    // receiver's next frame. The source must not shrink before that ack.
+    let original_id = cx.read_entity(&workspace, |view, _| {
+        assert_eq!(view.tabs.len(), 2);
+        assert_eq!(view.opening, Some(1));
+        view.tabs[0].session.entity_id()
+    });
+    detached.update(|window, cx| {
+        window.simulate_next_frame(cx);
+        window.draw(cx).clear(cx);
+    });
+    detached.run_until_parked();
+    cx.read_entity(&workspace, |view, _| {
+        assert_eq!(view.tabs.len(), 1);
+        assert!(view.detached.contains_key(&1));
+    });
+    let before = detached.update(|w, cx| {
+        let view = w.root::<Workspace>().unwrap().unwrap();
+        view.read(cx).tabs[0].session.entity_id()
+    });
+    assert_eq!(before, original_id);
+    assert!(
+        detached.simulate_close(),
+        "OS close returns a detached session"
+    );
+    cx.read_entity(&workspace, |view, _| {
+        assert_eq!(view.active, Some(1));
+        assert_eq!(view.tabs.len(), 2);
+        assert!(view.detached.is_empty());
+        assert_eq!(view.current().unwrap().entity_id(), before);
+    });
+}
