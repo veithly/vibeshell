@@ -23,7 +23,7 @@ use interprocess::os::windows::security_descriptor::{
 };
 
 use super::approval::ApprovalUi;
-use crate::commands::sftp::{SftpEntry, SftpFileContent};
+use crate::services::sftp::{SftpEntry, SftpFileContent};
 use crate::mcp::approval::ApprovalRequest;
 use crate::session::SessionManager;
 use crate::sftp::helpers::{
@@ -152,7 +152,7 @@ pub enum IpcMessage {
     ListServers,
     /// Add a profile through the current shared service (not the legacy CLI).
     AddServer {
-        spec: crate::commands::server::AddServerSpec,
+        spec: crate::services::server::AddServerSpec,
     },
     /// Deletion always requires explicit confirmation, including direct IPC.
     DeleteServer {
@@ -711,7 +711,7 @@ fn redact_for_log(message: &IpcMessage) -> IpcMessage {
             arguments: serde_json::Value::Null.into(),
         },
         IpcMessage::AddServer { .. } => IpcMessage::AddServer {
-            spec: crate::commands::server::AddServerSpec::default(),
+            spec: crate::services::server::AddServerSpec::default(),
         },
         IpcMessage::CreateSessionWithCredentials {
             server_name,
@@ -1597,7 +1597,7 @@ impl IpcServer {
                 }
             }
             IpcMessage::AddServer { spec } => {
-                match crate::commands::server::add_server_spec(&database, spec) {
+                match crate::services::server::add_server_spec(&database, spec) {
                     Ok(server) => IpcMessage::ServerAdded {
                         server: IpcServerInfo {
                             connection_kind: server.connection_kind,
@@ -1622,7 +1622,7 @@ impl IpcServer {
                         message: "Server deletion requires explicit confirmation".into(),
                     };
                 }
-                let id = match crate::commands::server::resolve_server_id(&database, &name) {
+                let id = match crate::services::server::resolve_server_id(&database, &name) {
                     Ok(id) => id,
                     Err(message) => return IpcMessage::Error { message },
                 };
@@ -3216,7 +3216,7 @@ mod tests {
                 &|_| panic!("unexpected approval"),
             )
         };
-        let spec = crate::commands::server::AddServerSpec {
+        let spec = crate::services::server::AddServerSpec {
             name: "profile".into(),
             host: "host.invalid".into(),
             port: 22,
@@ -3242,7 +3242,7 @@ mod tests {
         ));
         assert!(db.credential_get("profile").unwrap().is_some());
         let response = send(IpcMessage::AddServer {
-            spec: crate::commands::server::AddServerSpec {
+            spec: crate::services::server::AddServerSpec {
                 name: "invalid-key".into(),
                 auth_type: "key".into(),
                 credential: Some("sentinel-private-key".into()),

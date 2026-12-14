@@ -294,7 +294,7 @@ impl Database {
         group_name: Option<&str>,
         credentials: Option<&CredentialUpdate>,
     ) -> Result<()> {
-        crate::commands::server::validate_transport(target).map_err(anyhow::Error::msg)?;
+        crate::services::server::validate_transport(target).map_err(anyhow::Error::msg)?;
         if target.is_teleport() && credentials.is_some() {
             anyhow::bail!("Teleport credentials are managed by tsh login");
         }
@@ -415,7 +415,7 @@ impl Database {
         server: &Server,
         update: Option<&CredentialUpdate>,
     ) -> Result<()> {
-        crate::commands::server::validate_transport(server).map_err(anyhow::Error::msg)?;
+        crate::services::server::validate_transport(server).map_err(anyhow::Error::msg)?;
         if server.is_teleport() && update.is_some() {
             anyhow::bail!("Teleport credentials are managed by tsh login");
         }
@@ -2033,9 +2033,9 @@ mod tests {
             db.conn.lock().unwrap().execute_batch(&format!(
                 "CREATE TRIGGER injected_failure BEFORE INSERT ON {table} BEGIN SELECT RAISE(ABORT, 'injected failure'); END;"
             )).unwrap();
-            let result = crate::commands::server::add_server_spec(
+            let result = crate::services::server::add_server_spec(
                 &db,
-                crate::commands::server::AddServerSpec {
+                crate::services::server::AddServerSpec {
                     name: "new".into(),
                     host: "host.invalid".into(),
                     port: 22,
@@ -2075,9 +2075,9 @@ mod tests {
             ("sync_outbox", "INSERT"),
         ] {
             let db = test_db();
-            let server = crate::commands::server::add_server_spec(
+            let server = crate::services::server::add_server_spec(
                 &db,
-                crate::commands::server::AddServerSpec {
+                crate::services::server::AddServerSpec {
                     name: "keep".into(),
                     host: "host.invalid".into(),
                     port: 22,

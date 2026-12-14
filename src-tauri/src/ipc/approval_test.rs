@@ -141,7 +141,7 @@ fn desktop_restart_reopens_saved_pty_with_prompt_and_working_input() -> Result<(
         let manager = SessionManager::new(db.clone());
         manager.set_fingerprint_store(trust.clone());
         let info = rt
-            .block_on(crate::commands::session::open_saved_desktop_shell(
+            .block_on(crate::services::session::open_saved_desktop_shell(
                 &manager, "fixture",
             ))
             .map_err(anyhow::Error::msg)?;

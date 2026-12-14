@@ -1,6 +1,6 @@
 //! Shared plugin API for native CLI, MCP and the desktop.
 use super::*;
-use crate::{commands::plugin as host, session::SessionManager, storage::Database};
+use crate::{services::plugin as host, session::SessionManager, storage::Database};
 use serde_json::{json, Value};
 use std::time::Instant;
 
@@ -89,7 +89,7 @@ pub fn prepare(
             return Err("Server Performance exposes only status with no inputs or sudo".into());
         }
         return Ok(PreparedAction {
-            command: crate::commands::session::REMOTE_STATUS_COMMAND.into(),
+            command: crate::services::session::REMOTE_STATUS_COMMAND.into(),
             stdin: None,
             requires_confirmation: false,
             native_status: true,
@@ -186,7 +186,7 @@ pub async fn execute(
         if local {
             if prepared.native_status {
                 let status = tokio::task::spawn_blocking(
-                    crate::commands::session::collect_local_server_status,
+                    crate::services::session::collect_local_server_status,
                 )
                 .await
                 .map_err(|e| e.to_string())?;
@@ -212,7 +212,7 @@ pub async fn execute(
             .await
             .map_err(|e| e.to_string())?;
         if prepared.native_status {
-            return serde_json::to_string(&crate::commands::session::parse_remote_server_status(
+            return serde_json::to_string(&crate::services::session::parse_remote_server_status(
                 &output,
             )?)
             .map_err(|e| e.to_string());

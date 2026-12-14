@@ -1037,7 +1037,7 @@ impl SessionManager {
         #[cfg(not(any(target_os = "android", target_os = "ios")))]
         {
             let target = TeleportTarget::from_server(server)?;
-            crate::commands::server::validate_transport(server).map_err(|e| anyhow!(e))?;
+            crate::services::server::validate_transport(server).map_err(|e| anyhow!(e))?;
             let cols = pty_config.as_ref().map(|config| config.cols).unwrap_or(80);
             let rows = pty_config.as_ref().map(|config| config.rows).unwrap_or(24);
             let (output_tx, mut output_rx) = tokio::sync::mpsc::channel::<Vec<u8>>(256);
