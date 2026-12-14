@@ -78,7 +78,7 @@ fn button(
         .text_size(px(12.))
         .text_color(p.fg)
         .cursor_pointer()
-        .hover(move |b| b.bg(p.bg_hl))
+        .hover(move |b| b.bg(p.bg_hl).text_color(p.fg))
         .child(label)
         .on_click(cx.listener(move |this, _, window, cx| {
             cx.stop_propagation();

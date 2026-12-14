@@ -67,12 +67,7 @@ fn choice(
             scrollback: current.scrollback,
         });
     })
-    .when(active, |button| {
-        button
-            .bg(p.accent)
-            .text_color(p.on_accent)
-            .hover(move |b| b.bg(p.accent))
-    })
+    .when(active, |button| button.bg(p.accent).text_color(p.on_accent))
 }
 
 impl Panels {

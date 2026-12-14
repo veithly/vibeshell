@@ -40,6 +40,7 @@ enum Prompt {
     Rename(Entry, Entity<InputState>),
     Delete(Entry),
     Upload(PathBuf, String),
+    Save,
     Discard,
 }
 
@@ -71,6 +72,9 @@ impl Files {
     }
 
     fn target(&self, name: &str) -> Result<String, String> {
+        if self.location == "." || self.location.is_empty() {
+            return Err("Open a directory before writing files.".into());
+        }
         let path = paths::child(&self.location, name)?;
         if self.entries.iter().any(|entry| entry.path == path) {
             return Err("That name is already in use. Choose another.".into());
@@ -439,6 +443,10 @@ impl Panels {
                 local: local.clone(),
                 remote: remote.clone(),
             }),
+            Prompt::Save => {
+                self.files.prompt = None;
+                return self.save(cx);
+            }
             Prompt::Discard => {
                 self.files.document = None;
                 self.files.prompt = None;
@@ -486,6 +494,11 @@ impl Panels {
             Prompt::Delete(entry) => (
                 format!("Delete {}? This cannot be undone.", entry.path),
                 "Confirm delete",
+                None,
+            ),
+            Prompt::Save => (
+                "Replace the file on disk with your edited text?".into(),
+                "Confirm save",
                 None,
             ),
             Prompt::Discard => ("Discard unsaved changes?".into(), "Discard", None),
@@ -550,6 +563,9 @@ impl Panels {
                     {
                         doc.dirty = editor.read(cx).value().as_ref() != doc.original;
                         this.files.notice = None;
+                        // A confirmation references the previous revision. More
+                        // typing must invalidate it, especially for discard.
+                        this.files.prompt = None;
                         cx.notify();
                     }
                 })
@@ -576,7 +592,11 @@ impl Panels {
                 row()
                     .when(dirty, |bar| {
                         bar.child(
-                            button(cx, p, "Save", |this, _, cx| this.save(cx)).text_color(p.accent),
+                            button(cx, p, "Save", |this, _, _| {
+                                this.files.prompt = Some(Prompt::Save);
+                                this.files.notice = None;
+                            })
+                            .text_color(p.accent),
                         )
                     })
                     .child(button(cx, p, "Copy text", |this, _, cx| {
@@ -838,5 +858,66 @@ impl Panels {
         } else {
             body.child(self.directory_view(p, cx))
         }
+    }
+}
+
+#[cfg(all(test, feature = "ui-tests"))]
+mod tests {
+    use super::*;
+    use crate::panels::{Page, init};
+
+    #[gpui::test]
+    fn dirty_document_blocks_switch_and_survives_cancel(cx: &mut gpui::TestAppContext) {
+        cx.update(init);
+        let panel = cx.add_window(|_, cx| Panels::new(cx));
+        panel
+            .update(cx, |this, window, cx| {
+                this.files.document = Some(Document {
+                    path: "/fixture.txt".into(),
+                    original: "before\r\n".into(),
+                    editor: None,
+                    dirty: false,
+                });
+                let _ = this.editor_view(window, crate::theme::palette("paper-white"), cx);
+                let editor = this
+                    .files
+                    .document
+                    .as_ref()
+                    .unwrap()
+                    .editor
+                    .as_ref()
+                    .unwrap()
+                    .clone();
+                assert_eq!(editor.read(cx).value().as_ref(), "before\r\n");
+                editor.update(cx, |editor, cx| {
+                    editor.replace_all("修改后\r\n", window, cx)
+                });
+            })
+            .unwrap();
+        cx.run_until_parked();
+        panel
+            .update(cx, |this, _, cx| {
+                assert!(this.is_dirty());
+                assert!(!this.set_sftp("other".into(), None, cx));
+                assert!(matches!(this.files.prompt, Some(Prompt::Discard)));
+                this.files.prompt = None; // Cancel
+                this.show(Page::Settings, "ink-black", cx);
+                this.show(Page::Files, "ink-black", cx);
+                let editor = this
+                    .files
+                    .document
+                    .as_ref()
+                    .unwrap()
+                    .editor
+                    .as_ref()
+                    .unwrap();
+                assert_eq!(editor.read(cx).value().as_ref(), "修改后\r\n");
+                this.close(cx);
+                assert!(matches!(this.files.prompt, Some(Prompt::Discard)));
+                this.confirm(cx);
+                assert!(!this.is_dirty());
+                assert!(this.set_sftp("other".into(), None, cx));
+            })
+            .unwrap();
     }
 }

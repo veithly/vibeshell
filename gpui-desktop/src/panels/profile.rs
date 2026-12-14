@@ -263,9 +263,7 @@ impl Panels {
                     }
                 })
                 .when(kind == form.auth, |b| {
-                    b.bg(p.accent)
-                        .text_color(p.on_accent)
-                        .hover(move |b| b.bg(p.accent))
+                    b.bg(p.accent).text_color(p.on_accent)
                 }),
             );
         }
@@ -351,8 +349,7 @@ impl Panels {
                 row().flex_none().child(
                     button(cx, p, "Save server", |this, _, cx| this.save_profile(cx))
                         .bg(p.accent)
-                        .text_color(p.on_accent)
-                        .hover(move |b| b.bg(p.accent)),
+                        .text_color(p.on_accent),
                 ),
             )
         })
@@ -368,5 +365,51 @@ mod tests {
         assert_eq!(optional(String::new()), None);
         assert_eq!(optional("  ".into()).as_deref(), Some("  "));
         assert_eq!(optional(" 密码  ".into()).as_deref(), Some(" 密码  "));
+    }
+}
+
+#[cfg(all(test, feature = "ui-tests"))]
+mod ui_tests {
+    use super::*;
+    use crate::panels::{Page, init};
+
+    #[gpui::test]
+    fn profile_validates_and_isolates_authentication_fields(cx: &mut gpui::TestAppContext) {
+        cx.update(init);
+        let panel = cx.add_window(|_, cx| Panels::new(cx));
+        panel
+            .update(cx, |this, window, cx| {
+                this.show(Page::Connect, "paper-white", cx);
+                let mut form = ProfileForm::new(window, cx);
+                assert!(form.spec(cx).is_err());
+                for (field, value) in [
+                    (&form.name, "Example"),
+                    (&form.host, "localhost"),
+                    (&form.user, "fixture"),
+                    (&form.password, " test "),
+                    (&form.port, "65536"),
+                ] {
+                    field.update(cx, |field, cx| field.set_value(value, window, cx));
+                }
+                assert!(form.spec(cx).is_err());
+                form.port
+                    .update(cx, |field, cx| field.set_value("2222", window, cx));
+                let password = form.spec(cx).unwrap();
+                assert_eq!(password.credential.as_deref(), Some(" test "));
+                assert_eq!(password.port, 2222);
+                form.auth = Authentication::Key;
+                assert!(form.spec(cx).is_err());
+                form.auth = Authentication::Teleport;
+                let teleport = form.spec(cx).unwrap();
+                assert!(
+                    teleport.credential.is_none()
+                        && teleport.passphrase.is_none()
+                        && teleport.key_path.is_none()
+                );
+                this.profile = Some(form);
+                this.show(Page::Settings, "ink-black", cx);
+                assert!(this.profile.is_none());
+            })
+            .unwrap();
     }
 }

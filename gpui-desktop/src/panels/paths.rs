@@ -21,11 +21,13 @@ pub(super) fn download_name(name: &str) -> &str {
         .unwrap_or_default()
         .trim()
         .to_ascii_uppercase();
-    let device = matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL")
-        || ["COM", "LPT"].iter().any(|prefix| {
-            stem.strip_prefix(prefix)
-                .is_some_and(|n| n.chars().count() == 1 && n.chars().all(char::is_numeric))
-        });
+    let device = matches!(
+        stem.as_str(),
+        "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$"
+    ) || ["COM", "LPT"].iter().any(|prefix| {
+        stem.strip_prefix(prefix)
+            .is_some_and(|n| n.chars().count() == 1 && n.chars().all(char::is_numeric))
+    });
     if device
         || name.ends_with(['.', ' '])
         || name.contains(['\\', ':', '<', '>', '|', '"', '*', '?'])
@@ -38,6 +40,14 @@ pub(super) fn download_name(name: &str) -> &str {
 }
 
 pub(super) fn parent(path: &str) -> String {
+    // The local backend normalizes drive paths to forward slashes.
+    // C: alone is drive-relative on Windows, not the drive root.
+    if let [drive, b':', b'/', tail @ ..] = path.as_bytes()
+        && drive.is_ascii_alphabetic()
+        && !tail.strip_suffix(b"/").unwrap_or(tail).contains(&b'/')
+    {
+        return path[..3].to_owned();
+    }
     let path = path.trim_end_matches('/');
     if path.is_empty() {
         return "/".into();
@@ -103,6 +113,14 @@ mod tests {
     }
 
     #[test]
+    fn drive_parent_is_never_relative() {
+        assert_eq!(parent("C:/"), "C:/");
+        assert_eq!(parent("D:/Temp/"), "D:/");
+        assert_eq!(parent("C:/Temp/Sub"), "C:/Temp");
+        assert_eq!(child("C:/", "sample.txt"), Ok("C:/sample.txt".into()));
+    }
+
+    #[test]
     fn os_save_suggestion_cannot_be_a_path_or_device() {
         for name in [
             "C:secret",
@@ -111,6 +129,8 @@ mod tests {
             "/etc/passwd",
             "aux",
             "NUL.txt",
+            "conin$",
+            "ConOut$.log",
             "CoM1",
             "LPT²",
             "a.",
