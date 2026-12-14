@@ -1,0 +1,16 @@
+[workspace]
+resolver = "2"
+
+[package]
+name = "vibeshell-gpui"
+version = "0.1.0"
+edition = "2024"
+license = "GPL-3.0-only"
+publish = false
+description = "VibeShell native desktop workspace"
+
+[dependencies]
+anyhow = "1"
+gpui = "=0.3.0"
+gpui_platform = { version = "=0.3.0", features = ["font-kit", "wayland", "x11"] }
+vt100 = "=0.16.2"
