@@ -575,9 +575,10 @@ impl Panels {
             })
             .clone();
         let header = div().flex_none().truncate().child(format!(
-            "{}{}",
+            "{}{}  ·  {}",
             if doc.dirty { "● " } else { "" },
-            doc.path
+            doc.path.rsplit('/').next().unwrap_or(&doc.path),
+            paths::parent(&doc.path)
         ));
         let dirty = doc.dirty;
         let mut body = div()
@@ -641,7 +642,7 @@ impl Panels {
     }
 
     fn controls(&self, p: Palette, cx: &mut Context<Self>) -> Div {
-        let mut controls = row()
+        row()
             .flex_none()
             .child(button(cx, p, "Home", |this, _, cx| {
                 this.list(".".into(), cx)
@@ -666,7 +667,13 @@ impl Panels {
             .child(button(cx, p, "New folder", |this, w, cx| {
                 this.files.prompt = Some(Prompt::Mkdir(this.prompt_input("Name", "", w, cx)));
             }))
-            .child(button(cx, p, "Upload", |this, _, cx| this.upload(cx)));
+            .child(button(cx, p, "Upload", |this, _, cx| this.upload(cx)))
+    }
+
+    // Never insert controls above the list after selecting a row: that can
+    // put a different file under the pointer between two clicks.
+    fn selection_controls(&self, p: Palette, cx: &mut Context<Self>) -> Div {
+        let mut controls = row().flex_none().min_h(px(28.));
         if let Some(entry) = self.files.selected() {
             controls = controls
                 .child(
@@ -694,6 +701,11 @@ impl Panels {
                     })
                     .text_color(p.red),
                 );
+        } else {
+            controls = controls
+                .text_size(px(12.))
+                .text_color(p.fg_dark)
+                .child("Double-click to open · Drop a file to upload");
         }
         controls
     }
@@ -801,9 +813,10 @@ impl Panels {
                                         .on_click(cx.listener(
                                             move |this, event: &gpui::ClickEvent, _, cx| {
                                                 if this.files.ready() {
+                                                    let same = this.files.selected == Some(index);
                                                     this.files.selected = Some(index);
                                                     this.files.notice = None;
-                                                    if event.click_count() == 2 {
+                                                    if same && event.click_count() == 2 {
                                                         this.open(cx);
                                                     }
                                                     cx.notify();
@@ -819,6 +832,9 @@ impl Panels {
                 .min_h_0()
                 .w_full(),
             )
+            .when(self.files.ready(), |pane| {
+                pane.child(self.selection_controls(p, cx))
+            })
     }
 
     pub(super) fn file_view(
@@ -846,6 +862,11 @@ impl Panels {
         } else if self.files.prompt.is_some() {
             body = body.child(self.prompt_view(p, cx));
         }
+        body = if self.files.document.is_some() {
+            body.child(self.editor_view(window, p, cx))
+        } else {
+            body.child(self.directory_view(p, cx))
+        };
         if let Some(notice) = &self.files.notice {
             let (color, text) = match notice {
                 Ok(s) => (p.green, s),
@@ -853,11 +874,7 @@ impl Panels {
             };
             body = body.child(div().flex_none().text_color(color).child(text.clone()));
         }
-        if self.files.document.is_some() {
-            body.child(self.editor_view(window, p, cx))
-        } else {
-            body.child(self.directory_view(p, cx))
-        }
+        body
     }
 }
 
