@@ -42,6 +42,31 @@ read-only and off by default. Its failure fails the overall run even though
 the legacy status publisher reports only its original required jobs. Record
 `git rev-parse HEAD`, `rustc -vV`, the runner image and failures separately.
 
+## Offscreen rendering (Linux)
+
+On a disposable account with a Vulkan adapter (including Mesa lavapipe)
+and Latin/CJK fonts, run **only** the named ignored test:
+
+```sh
+cargo test --manifest-path gpui-desktop/Cargo.toml --locked -p vibeshell-gpui --features ui-tests \
+  --bin vibeshell-gpui visual_tests::capture_workspace -- --exact --ignored --test-threads=1 --nocapture
+```
+
+Expect exactly one passing test and 14 PNGs in a fresh
+`test-results/gpui-offscreen-*` directory. The GPUI WGPU renderer draws six
+workspace states at each of 1200×800 and 800×600: empty, local launcher, SSH
+grid and list, profile editor and settings. The terminal receives synthetic
+ANSI and Chinese text at 1× and 2×. Checks reject blank frames, unchanged
+states, unexpected sizes, an invisible New Session icon and missing green
+text. Inspect the PNGs too: these checks cannot prove that each glyph is
+correct or that controls are accessible.
+
+These are actual **offscreen** GPUI views with injected profiles, not OS
+windows, a live SSH session, terminal input tests or a pixel match against
+Tauri. The fixture never opens a database, starts a shell or loads saved hosts.
+
+## Window-manager smoke (Linux X11)
+
 Linux only, with an ordinary non-root user and the dependencies in that workflow:
 
 ```sh

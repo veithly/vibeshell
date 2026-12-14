@@ -63,6 +63,16 @@ jobs:
         run: cargo build --manifest-path gpui-desktop/Cargo.toml --locked --bin vibeshell-gpui
       - name: Synthetic GPUI event and hit-test fixtures
         run: cargo test --manifest-path gpui-desktop/Cargo.toml --locked -p vibeshell-gpui --features ui-tests
+      - name: Render isolated GPUI workspace and terminal frames
+        if: runner.os == 'Linux'
+        env:
+          LP_NUM_THREADS: 2
+        run: |
+          XDG_RUNTIME_DIR="$(mktemp -d)"
+          export XDG_RUNTIME_DIR
+          cargo test --manifest-path gpui-desktop/Cargo.toml --locked -p vibeshell-gpui --features ui-tests \
+            --bin vibeshell-gpui visual_tests::capture_workspace -- --exact --ignored --test-threads=1 --nocapture
+          test -f test-results/gpui-offscreen-*/terminal-2x.png
       - name: Exercise GPUI window movement in an isolated X11 display
         if: runner.os == 'Linux'
         timeout-minutes: 4

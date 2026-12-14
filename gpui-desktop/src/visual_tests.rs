@@ -25,6 +25,29 @@ fn capture(
         image.pixels().filter(|p| *p != background).count() > 500,
         "{name}: blank frame"
     );
+    if name.ends_with("-empty") {
+        // On Linux the first button is a 34px-wide New Session control, after
+        // an 8px gutter. Its SVG used to be invisible despite a working hitbox.
+        let red = image.get_pixel(10, 9)[0];
+        let ink = (9..37)
+            .map(|y| {
+                (10..40)
+                    .filter(|&x| image.get_pixel(x, y)[0].abs_diff(red) >= 32)
+                    .count()
+            })
+            .sum::<usize>();
+        assert!(ink >= 12, "{name}: missing New Session icon");
+    }
+    if name.starts_with("terminal-") {
+        let scale = expected_size.0 / 800;
+        let green = image
+            .rows()
+            .take((20 * scale) as usize)
+            .flatten()
+            .filter(|p| p[1].saturating_sub(p[0]) > 40)
+            .count();
+        assert!(green >= 30, "{name}: missing ANSI-green text");
+    }
     image.into_raw()
 }
 
