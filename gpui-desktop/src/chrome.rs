@@ -82,7 +82,7 @@ pub fn gutter(cx: &Context<Workspace>) -> Div {
         .when(!cfg!(target_os = "windows"), |d| {
             d.on_mouse_down(
                 MouseButton::Left,
-                cx.listener(|this, mouse, window, _| {
+                cx.listener(|this, mouse: &gpui::MouseDownEvent, window, _| {
                     if mouse.click_count == 2 {
                         this.window_drag.reset();
                         if cfg!(target_os = "macos") {
