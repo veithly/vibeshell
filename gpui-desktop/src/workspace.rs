@@ -297,7 +297,7 @@ impl Workspace {
 
     pub(crate) fn refocus(&self, window: &mut Window, cx: &mut App) {
         if let Some(session) = self.current() {
-            session.read(cx).focus_terminal(window, cx);
+            session.update(cx, |state, cx| state.focus_terminal(window, cx));
         } else {
             self.focus.focus(window, cx);
         }

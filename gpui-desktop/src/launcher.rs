@@ -1,9 +1,10 @@
 use crate::{
-    Dialog, Theme, Workspace, button,
+    Dialog, Workspace, button,
     icon::{self, icon},
     panels::Page,
     theme::Palette,
 };
+use gpui::Focusable;
 use gpui::{Context, Div, FontWeight, Role, Stateful, Window, div, prelude::*, px, relative};
 use gpui_base::input::Input;
 use vibeshell_native_core::Target;

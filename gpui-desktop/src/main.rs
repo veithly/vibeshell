@@ -18,8 +18,8 @@ mod ui_tests;
 mod visual_tests;
 
 use gpui::{
-    App, Context, Div, Entity, FocusHandle, Global, Role, Stateful, Subscription, Task, WeakEntity,
-    Window, div, prelude::*, px,
+    App, Div, Entity, FocusHandle, Global, Role, Stateful, Subscription, Task, WeakEntity, div,
+    prelude::*, px,
 };
 use gpui_base::input::InputState;
 use gpui_platform::application;

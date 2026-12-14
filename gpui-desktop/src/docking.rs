@@ -59,7 +59,10 @@ impl Dock {
         self.gesture.is_some()
     }
 
-    fn measuring(&self, store: impl Fn(&mut Geometry, Rect) + 'static) -> impl IntoElement + use<> {
+    fn measuring<F: Fn(&mut Geometry, Rect) + 'static>(
+        &self,
+        store: F,
+    ) -> impl IntoElement + use<F> {
         let geometry = self.geometry.clone();
         canvas(
             move |bounds, _, _| store(&mut geometry.borrow_mut(), bounds),

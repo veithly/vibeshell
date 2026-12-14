@@ -6,6 +6,7 @@ use crate::{
     terminal::{Terminal, TerminalEvent},
     theme::palette,
 };
+use gpui::Focusable;
 use gpui::{
     App, Context, Entity, FocusHandle, FontWeight, Task, Window, div, prelude::*, px, relative,
 };
