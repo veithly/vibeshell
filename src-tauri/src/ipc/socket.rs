@@ -23,8 +23,8 @@ use interprocess::os::windows::security_descriptor::{
 };
 
 use super::approval::ApprovalUi;
-use crate::services::sftp::{SftpEntry, SftpFileContent};
 use crate::mcp::approval::ApprovalRequest;
+use crate::services::sftp::{SftpEntry, SftpFileContent};
 use crate::session::SessionManager;
 use crate::sftp::helpers::{
     resolve_remote_path, resolve_remote_upload_path, sftp_delete_path, sftp_mkdir_recursive,
