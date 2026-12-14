@@ -61,6 +61,7 @@ fn capture_workspace() {
                 })
             })
             .unwrap();
+        cx.simulate_window_scale_factor_change(view.into(), 1.);
         let mut last_frame = Vec::new();
         for name in [
             "empty", "local", "ssh-grid", "ssh-list", "profile", "settings",
@@ -108,6 +109,7 @@ fn capture_workspace() {
     let terminal = cx
         .open_window(size(px(800.), px(600.)), |_, cx| cx.new(Terminal::new))
         .unwrap();
+    cx.simulate_window_scale_factor_change(terminal.into(), 1.);
     terminal
         .update(&mut cx, |terminal, _, cx| {
             terminal.set_theme("ink-black", cx);
