@@ -352,7 +352,7 @@ impl Workspace {
                             .rounded_md()
                             .cursor_pointer()
                             .hover(move |d| d.bg(p.red).text_color(p.on_accent))
-                            .child(icon(icon::CLOSE, 13.))
+                            .child(icon(icon::CLOSE, 13., p.fg_dark))
                             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                             .on_click(cx.listener(move |s, _, w, cx| s.ask_close(id, w, cx))),
                     );

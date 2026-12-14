@@ -23,7 +23,7 @@ pub(crate) fn tool(label: &'static str, path: &'static str, p: Palette) -> State
         .text_color(p.fg_dark)
         .cursor_pointer()
         .hover(move |s| s.bg(p.bg_hl).text_color(p.fg))
-        .child(icon(path, 16.))
+        .child(icon(path, 16., p.fg_dark))
 }
 
 impl Workspace {
@@ -79,7 +79,7 @@ impl Workspace {
                     .cursor_pointer()
                     .when(self.ssh == ssh, |d| d.bg(p.bg_hl))
                     .hover(move |d| d.text_color(p.accent))
-                    .child(icon(path, 16.))
+                    .child(icon(path, 16., p.fg_dark))
                     .child(label)
                     .on_click(cx.listener(move |this, _, w, cx| this.show_launcher(ssh, w, cx))),
             );
@@ -107,7 +107,7 @@ impl Workspace {
                     .rounded_md()
                     .border_1()
                     .border_color(p.bg_hl)
-                    .child(icon(icon::SEARCH, 16.))
+                    .child(icon(icon::SEARCH, 16., p.fg_dark))
                     .child(
                         div()
                             .min_w_0()
@@ -202,7 +202,7 @@ impl Workspace {
                             .rounded_md()
                             .bg(p.bg_dark)
                             .text_color(p.accent)
-                            .child(icon(path, 16.)),
+                            .child(icon(path, 16., p.accent)),
                     )
                     .child(
                         div()
@@ -259,7 +259,7 @@ impl Workspace {
                             .rounded_md()
                             .bg(p.fg)
                             .text_color(p.bg)
-                            .child(icon(icon::ADD, 16.)),
+                            .child(icon(icon::ADD, 16., p.bg)),
                     )
                     .child(
                         div()

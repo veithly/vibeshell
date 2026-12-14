@@ -1,11 +1,11 @@
 //! Small monochrome path icons, sized in logical pixels like the web shell.
 use gpui::{Styled, Svg, px, svg};
 
-pub fn icon(path: &'static str, size: f32) -> Svg {
+pub fn icon(path: &'static str, size: f32, color: gpui::Rgba) -> Svg {
     let data = format!(
         r#"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24"><path fill="none" stroke="black" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round" d="{path}"/></svg>"#
     );
-    svg().data(data.as_bytes()).size(px(size))
+    svg().data(data.as_bytes()).size(px(size)).text_color(color)
 }
 
 pub const ADD: &str = "M12 4v16M4 12h16";
