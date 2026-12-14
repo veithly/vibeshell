@@ -1,0 +1,119 @@
+//! The GPUI test platform exercises focus routing, layout and paint without a
+//! remote host. These tests do not replace the native OS / IME matrix.
+use std::cell::RefCell;
+use std::rc::Rc;
+
+use gpui::{Entity, EntityInputHandler, TestAppContext, VisualTestContext, size};
+
+use super::*;
+
+#[derive(Default)]
+struct Captured {
+    bytes: Vec<u8>,
+    sizes: Vec<(u16, u16)>,
+}
+
+fn setup(
+    cx: &mut TestAppContext,
+) -> (
+    Entity<Terminal>,
+    Rc<RefCell<Captured>>,
+    &mut VisualTestContext,
+) {
+    let (term, cx) = cx.add_window_view(|window, cx| {
+        let view = Terminal::new(cx);
+        window.focus(&view.focus, cx);
+        view
+    });
+    let events = Rc::new(RefCell::new(Captured::default()));
+    let listener = events.clone();
+    cx.update(|_, cx| {
+        cx.subscribe(&term, move |_, event: &TerminalEvent, _| match event {
+            TerminalEvent::Input(bytes) => listener.borrow_mut().bytes.extend_from_slice(bytes),
+            TerminalEvent::Resize(cols, rows) => listener.borrow_mut().sizes.push((*cols, *rows)),
+        })
+        .detach();
+    });
+    (term, events, cx)
+}
+
+#[gpui::test]
+fn typing_unicode_paste_and_control_keys_reach_one_pty(cx: &mut TestAppContext) {
+    let (term, events, cx) = setup(cx);
+    cx.simulate_input("hello中文");
+    cx.simulate_keystrokes("enter ctrl-c up");
+    assert_eq!(events.borrow().bytes, "hello中文\r\x03\x1b[A".as_bytes());
+    events.borrow_mut().bytes.clear();
+
+    term.update(cx, |term, cx| term.feed(b"\x1b[?1h\x1b[?2004h", cx));
+    cx.write_to_clipboard(ClipboardItem::new_string("one\ntwo".into()));
+    cx.simulate_keystrokes("ctrl-v up");
+    assert_eq!(events.borrow().bytes, b"\x1b[200~one\rtwo\x1b[201~\x1bOA");
+}
+
+#[gpui::test]
+fn mouse_selection_copies_without_interrupting_the_process(cx: &mut TestAppContext) {
+    let (term, events, cx) = setup(cx);
+    term.update(cx, |term, cx| term.feed(b"\x1b[1;32mcopy\x1b[0m me", cx));
+    cx.run_until_parked();
+    let (start, end) = cx.read_entity(&term, |term, _| {
+        (
+            term.cell_bounds((0, 0), 1).center(),
+            term.cell_bounds((0, 3), 1).center(),
+        )
+    });
+    cx.simulate_mouse_down(start, MouseButton::Left, Modifiers::default());
+    cx.simulate_mouse_move(end, MouseButton::Left, Modifiers::default());
+    cx.simulate_mouse_up(end, MouseButton::Left, Modifiers::default());
+    cx.simulate_keystrokes("ctrl-c");
+    assert_eq!(
+        cx.read_from_clipboard()
+            .and_then(|item| item.text())
+            .as_deref(),
+        Some("copy")
+    );
+    assert!(events.borrow().bytes.is_empty());
+    cx.simulate_keystrokes("ctrl-c");
+    assert_eq!(events.borrow().bytes, b"\x03");
+}
+
+#[gpui::test]
+fn composition_is_local_until_committed_once(cx: &mut TestAppContext) {
+    let (term, events, cx) = setup(cx);
+    cx.update(|window, cx| {
+        term.update(cx, |term, cx| {
+            term.replace_and_mark_text_in_range(None, "ni", None, window, cx);
+            assert!(events.borrow().bytes.is_empty());
+            assert_eq!(term.marked_text_range(window, cx), Some(0..2));
+        });
+    });
+    cx.run_until_parked();
+    assert!(events.borrow().bytes.is_empty());
+    cx.update(|window, cx| {
+        term.update(cx, |term, cx| {
+            term.replace_text_in_range(None, "你", window, cx);
+            assert_eq!(term.marked_text_range(window, cx), None);
+        });
+    });
+    assert_eq!(events.borrow().bytes, "你".as_bytes());
+}
+
+#[gpui::test]
+fn pane_relayout_emits_columns_then_rows_only_on_change(cx: &mut TestAppContext) {
+    let (term, events, cx) = setup(cx);
+    let bounds = size(px(640.), px(400.));
+    cx.simulate_resize(bounds);
+    cx.run_until_parked();
+    let (cols, rows) = cx.read_entity(&term, |term, _| term.dimensions());
+    assert!(cols > 20);
+    assert_eq!(rows, 20);
+    assert_eq!(events.borrow().sizes.last(), Some(&(cols, rows)));
+    events.borrow_mut().sizes.clear();
+    cx.simulate_resize(bounds);
+    term.update(cx, |term, cx| {
+        term.set_theme("ink-black", cx);
+        term.feed("你好 \x1b[3;4;38;2;13;60;180mcolored\x1b[0m".as_bytes(), cx);
+    });
+    cx.run_until_parked();
+    assert!(events.borrow().sizes.is_empty());
+}

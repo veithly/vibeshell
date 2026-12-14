@@ -365,3 +365,6 @@ impl Render for Terminal {
         )
     }
 }
+
+#[cfg(all(test, feature = "ui-tests"))]
+mod tests;
