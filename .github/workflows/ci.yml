@@ -6,6 +6,10 @@ run-name: Manual CI · ${{ github.ref_name }}
 on:
   workflow_dispatch:
     inputs:
+      gpui:
+        description: Also check the experimental GPUI desktop on Linux, macOS and Windows
+        type: boolean
+        default: false
       macos_runner:
         description: macOS arm64 runner for the full desktop and iOS simulator checks
         type: choice
@@ -134,6 +138,12 @@ jobs:
         run: bash scripts/test-ssh-compatibility.sh
       - name: Isolated persistent container sessions
         run: bash scripts/test-container-sessions.sh
+
+  gpui:
+    if: inputs.gpui
+    permissions:
+      contents: read
+    uses: ./.github/workflows/gpui-desktop.yml
 
   status-finish:
     name: Report verified CI statuses

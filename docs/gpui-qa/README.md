@@ -21,7 +21,18 @@ The [additional workflow](../../.github/workflows/gpui-desktop.yml) lists
 Linux prerequisites, uses native Windows, macOS and Linux runners, and does
 not release or replace required CI. It is dispatch-only. GitHub [requires a
 workflow on the default branch](https://docs.github.com/en/actions/how-tos/manage-workflow-runs/manually-run-a-workflow)
-before it can be dispatched. Until then use the commands above. Record
+before it can be dispatched directly. On a feature branch a maintainer can
+instead explicitly opt in via the existing manual CI entry point:
+
+```sh
+gh workflow run ci.yml --ref BRANCH_NAME -f gpui=true
+```
+
+This runs **all existing CI jobs too**. The local reusable workflow is loaded
+[from the same commit as the caller](https://docs.github.com/en/actions/how-tos/reuse-automations/reuse-workflows#calling-a-reusable-workflow).
+Verify the run SHA matches the intended branch head. The extra job is
+read-only and off by default. Its failure fails the overall run even though
+the legacy status publisher reports only its original required jobs. Record
 `git rev-parse HEAD`, `rustc -vV`, the runner image and failures separately.
 
 Linux only, with an ordinary non-root user and the dependencies in that workflow:

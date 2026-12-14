@@ -4,6 +4,7 @@ run-name: GPUI desktop · ${{ github.ref_name }} · ${{ github.sha }}
 # Additional opt-in verification. Does not replace the required CI or publish builds.
 on:
   workflow_dispatch:
+  workflow_call:
 
 permissions:
   contents: read
@@ -14,6 +15,8 @@ concurrency:
 
 jobs:
   native:
+    # Only manual dispatch, including the opt-in job in ci.yml.
+    if: github.event_name == 'workflow_dispatch'
     name: Native check (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
     strategy:
