@@ -1,0 +1,191 @@
+//! The unit of ownership is a live session entity, not an OS window.
+//! Moving a tab never creates a second channel, changes a PTY or resends input.
+use std::{sync::mpsc::TryRecvError, time::Duration};
+use gpui::{App, Context, Entity, FocusHandle, FontWeight, Task, Window, div, prelude::*, px, relative};
+use vibeshell_native_core::{Backend, BackendEvent, Target, Terminal as Transport};
+use crate::{
+    Theme, button, panels::{Page, PanelEvent, Panels}, terminal::{Terminal, TerminalEvent},theme::palette,
+};
+
+pub struct Session {
+    pub target: Target,
+    pub title: String,
+    pub terminal: Entity<Terminal>,
+    pub panels: Entity<Panels>,
+    pub panel: Option<Page>,
+    pub connected: Option<String>,
+    pub ended: bool,
+    pub challenge: Option<String>,
+    notice: Option<String>,
+    focus: FocusHandle,
+    transport: Transport,
+    _poll: Task<()>,
+}
+
+impl Session {
+    pub fn open(
+        title:String, target: Target, backend: &Result<Backend,String>, window:&mut Window, cx:&mut App
+    ) -> Result<Entity<Self>,String> {
+        let terminal=cx.new(Terminal::new);
+        let (cols,rows)=terminal.read(cx).dimensions();
+        let transport=match backend {
+            Ok(backend)=>backend.launch(target.clone(),cols,rows)?,
+            Err(_) if target==Target::Local=>Transport::local(cols,rows)?,
+            Err(err)=>return Err(err.clone()),
+        };
+        let panels=cx.new(Panels::new);
+        Ok(cx.new(|cx:&mut Context<Self>| {
+            cx.subscribe(&terminal, |this,_,event:&TerminalEvent,cx|{
+                if this.ended {return;}
+                let result=match event {
+                    TerminalEvent::Input(data) if this.connected.is_some()=>this.transport.send(data.clone()),
+                    TerminalEvent::Input(_)=>return, // Never queue keystrokes during host verification.
+                    TerminalEvent::Resize(cols,rows)=>this.transport.resize(*cols,*rows),
+                };
+                if let Err(error)=result {
+                    this.notice=Some(error);
+                    cx.notify();
+                }
+            }).detach();
+            cx.subscribe_in(&panels,window,|this,_,event:&PanelEvent,window,cx| {
+                match event {
+                    PanelEvent::Close=>{
+                        this.panel=None;
+                        this.focus_terminal(window,cx);
+                    }
+                    PanelEvent::Theme(name)=>cx.set_global(Theme(name.clone())),
+                    // Add-server forms are mounted in the workspace launcher only.
+                    PanelEvent::AddProfile(_)=>return,
+                }
+                cx.notify();
+            }).detach();
+            cx.observe_global::<Theme>(|this,cx| this.apply_theme(cx)).detach();
+            // Store the task on Session, not Workspace. It lives across handoffs,
+            // and dropping the last owner also shuts down the underlying PTY.
+            let poll=cx.spawn(async move |weak,cx|{
+                loop {
+                    cx.background_executor().timer(Duration::from_millis(16)).await;
+                    if !matches!(weak.update(cx, |session,cx|session.drain(cx)),Ok(true)) {
+                        break;
+                    }
+                }
+            });
+            let mut session=Self {
+                title,target,terminal,transport,panels,connected:None,ended:false,
+                challenge:None,notice:None,focus:cx.focus_handle(),panel:None,_poll:poll,
+            };
+            session.apply_theme(cx);
+            session
+        }))
+    }
+
+    fn apply_theme(&mut self,cx:&mut Context<Self>) {
+        let name=cx.global::<Theme>().0.clone();
+        self.terminal.update(cx,|t,cx|t.set_theme(&name,cx));
+        if let Some(page)=self.panel {
+            self.panels.update(cx,|p,cx|p.show(page,&name,cx));
+        }
+        cx.notify();
+    }
+
+    pub fn focus_terminal(&self,window:&mut Window,cx:&mut App) {
+        if self.challenge.is_some() {
+            self.focus.focus(window,cx);
+        } else {
+            self.terminal.focus_handle(cx).focus(window,cx);
+        }
+    }
+
+    pub fn show(&mut self,page:Page,backend:&Result<Backend,String>,cx:&mut Context<Self>){
+        if page==Page::Files {
+            let Some(id)=self.connected.clone() else {return;};
+            let result=backend.as_ref().map_err(Clone::clone).and_then(|b|b.sftp(&id));
+            match result {
+                Ok(sftp)=>{
+                    if !self.panels.update(cx,|p,cx|p.set_sftp(id,Some(sftp),cx)){return;}
+                }
+                Err(error)=>{self.notice=Some(error);cx.notify();return;}
+            }
+        }
+        self.panel=Some(page);
+        let name=cx.global::<Theme>().0.clone();
+        self.panels.update(cx,|p,cx|p.show(page,&name,cx));
+        cx.notify();
+    }
+
+    pub fn dirty(&self,cx:&App)->bool {self.panels.read(cx).is_dirty()}
+
+    fn drain(&mut self,cx:&mut Context<Self>)->bool {
+        // Bound each UI turn, even if a busy remote never stops printing.
+        let mut bytes=Vec::new();
+        for _ in 0..64 {
+            match self.transport.events.try_recv() {
+                Ok(BackendEvent::Connected{id})=>{
+                    self.connected=Some(id);
+                    self.challenge=None;
+                    cx.notify();
+                }
+                Ok(BackendEvent::Output(data))=>{
+                    bytes.extend_from_slice(&data);
+                    if bytes.len()>=256*1024 {break;}
+                }
+                Ok(BackendEvent::HostKey{host,port,algorithm,fingerprint})=>{
+                    self.challenge=Some(format!("{host}:{port}\n{algorithm}  {fingerprint}"));
+                    cx.notify();
+                }
+                Ok(BackendEvent::Error(message))=>{
+                    self.notice=Some(message);
+                    cx.notify();
+                }
+                Ok(BackendEvent::Closed) | Err(TryRecvError::Disconnected)=>{
+                    self.connected=None;
+                    self.ended=true;
+                    self.challenge=None;
+                    cx.notify();
+                    break;
+                }
+                Err(TryRecvError::Empty)=>break,
+            }
+        }
+        if !bytes.is_empty(){self.terminal.update(cx,|terminal,cx|terminal.feed(&bytes,cx));}
+        !self.ended
+    }
+
+    fn trust(&mut self,accept:bool,window:&mut Window,cx:&mut Context<Self>){
+        if self.challenge.take().is_none(){return;}
+        if let Err(error)=self.transport.trust(accept){self.notice=Some(error);}
+        self.focus_terminal(window,cx);
+        cx.notify();
+    }
+}
+
+impl Render for Session {
+    fn render(&mut self,_window:&mut Window,cx:&mut Context<Self>)->impl IntoElement {
+        let p=palette(&cx.global::<Theme>().0);
+        let status=self.notice.clone().or_else(||{
+            if self.ended {Some("Session closed".into())}
+            else if self.connected.is_none(){Some("Connecting…".into())}
+            else {None}
+        });
+        let mut view=div().track_focus(&self.focus).relative().size_full().flex().flex_col().overflow_hidden().bg(p.bg);
+        if let Some(text)=status {
+            view=view.child(div().flex_none().p_2().bg(p.bg_dark).text_color(if self.notice.is_some(){p.red}else{p.fg_dark})
+                .child(text));
+        }
+        view=view.child(div().flex_1().min_h_0().flex().overflow_hidden()
+            .child(div().flex_1().min_w_0().p(px(8.)).overflow_hidden().child(self.terminal.clone()))
+            .when(self.panel.is_some(),|d|d.child(div().w(relative(0.48)).max_w(px(560.)).h_full().overflow_hidden()
+                .border_l_1().border_color(p.bg_hl).child(self.panels.clone()))));
+        if let Some(challenge)=self.challenge.clone(){
+            view=view.child(div().id("verify-host").absolute().inset_0().occlude().bg(p.bg).p_5().overflow_y_scroll()
+                .flex().flex_col().gap_3()
+                .child(div().font_weight(FontWeight::SEMIBOLD).child("Verify SSH host key"))
+                .child("Check this fingerprint with the server owner before trusting this host.")
+                .child(div().p_3().bg(p.bg_dark).rounded_md().child(challenge))
+                .child(div().flex().gap_2()
+                    .child(button("Cancel",p,false).on_click(cx.listener(|s,_,w,cx|s.trust(false,w,cx))))
+                    .child(button("Trust and connect",p,true).on_click(cx.listener(|s,_,w,cx|s.trust(true,w,cx))))));
+        }
+        view
+    }
+}
