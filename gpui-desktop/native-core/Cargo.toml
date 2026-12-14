@@ -6,17 +6,16 @@ license = "GPL-3.0-only"
 publish = false
 
 [dependencies]
+tempfile = "3.24.0"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 vibeshell-plugins = { path = "../../plugins" }
 rusqlite = { version = "0.31", features = ["bundled"] }
 tokio-postgres = "0.7"
-tokio-stream = "0.1"
 mysql_async = { version = "0.34", default-features = false, features = ["minimal"] }
 directories = "5"
 anyhow = "1"
 log = "0.4"
-env_logger = "0.11"
 ring = "0.17"
 argon2 = "0.5"
 rand = "0.8"
@@ -49,6 +48,3 @@ which = "7"
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.59", features = ["Win32_Storage_FileSystem", "Win32_Foundation", "Win32_System_Pipes", "Win32_Graphics_Dwm", "Win32_Graphics_Gdi", "Win32_UI_Controls", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }
 winreg = "0.55"
-
-[dev-dependencies]
-tempfile = "3.24.0"

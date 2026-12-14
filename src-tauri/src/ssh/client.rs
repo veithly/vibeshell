@@ -9,6 +9,23 @@ use tokio::sync::{mpsc, Mutex};
 
 use super::fingerprint::{evaluate_host_key, HostKeyCheck, HostKeyRejection};
 
+/// Typed failure used by native approval UIs. Preserve the legacy wire error
+/// text but never parse that text, or server-controlled errors, as a challenge.
+#[derive(Debug)]
+pub struct HostKeyError {
+    pub host: String,
+    pub port: u16,
+    pub rejection: HostKeyRejection,
+}
+
+impl std::fmt::Display for HostKeyError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.rejection.error_message(&self.host, self.port))
+    }
+}
+
+impl std::error::Error for HostKeyError {}
+
 /// Captured server key information from the SSH handshake
 #[derive(Debug, Clone)]
 pub struct ServerKeyInfo {
@@ -354,7 +371,12 @@ impl SshClient {
             .as_ref()
             .map(|check| (check.host(), check.port()))
             .unwrap_or((host, port));
-        anyhow!(rejection.error_message(host, port))
+        HostKeyError {
+            host: host.to_owned(),
+            port,
+            rejection: rejection.clone(),
+        }
+        .into()
     }
 
     /// Peek (without consuming) the recorded host-key rejection.

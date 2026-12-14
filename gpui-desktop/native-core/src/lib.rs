@@ -53,3 +53,9 @@ pub use storage::Database;
 #[path = "../../../src-tauri/src/services/mod.rs"]
 pub mod services;
 pub use services::server::AddServerSpec;
+
+mod backend;
+pub use backend::{Backend, BackendEvent, Profile, Target, Terminal};
+
+mod files;
+pub use files::{Sftp, SftpCommand, SftpEntry, SftpResponse};

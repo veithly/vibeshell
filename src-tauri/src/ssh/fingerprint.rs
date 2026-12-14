@@ -308,6 +308,43 @@ impl FingerprintStore {
         }
     }
 
+    /// Persist only the displayed first-contact key. The daemon or another
+    /// window may have approved a different key while the dialog was open.
+    /// Re-check inside the same cross-process lock used to persist the change.
+    pub fn trust_first_use(
+        &self,
+        host: &str,
+        port: u16,
+        fingerprint: &str,
+        algorithm: &str,
+    ) -> Result<()> {
+        let key = Self::host_key(host, port);
+        self.update(|records| {
+            if let Some(previous) = records.get(&key) {
+                anyhow::ensure!(
+                    previous.fingerprint == fingerprint && previous.algorithm == algorithm,
+                    "HOST_KEY_CHANGED: trust changed during approval for {host}:{port}"
+                );
+                return Ok(());
+            }
+            let now = Utc::now().timestamp();
+            records.insert(
+                key,
+                StoredFingerprint {
+                    id: uuid::Uuid::new_v4().to_string(),
+                    host: host.to_owned(),
+                    port,
+                    fingerprint: fingerprint.to_owned(),
+                    algorithm: algorithm.to_owned(),
+                    added_at: now,
+                    last_verified_at: now,
+                    server_name: None,
+                },
+            );
+            Ok(())
+        })?
+    }
+
     /// Save a new fingerprint or update existing one
     pub fn save(
         &self,

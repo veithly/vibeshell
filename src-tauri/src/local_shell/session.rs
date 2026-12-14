@@ -289,10 +289,10 @@ impl LocalShellSession {
                     Ok(n) => {
                         let data = buf[..n].to_vec();
                         // Buffer output for late-attaching frontends (pane recreate).
-                        if let Ok(mut replay) = output_replay.lock() {
-                            replay.push(&data);
-                        }
-                        // Ignore send errors (no receivers)
+                        let mut replay = output_replay.lock().unwrap_or_else(|e| e.into_inner());
+                        replay.push(&data);
+                        // Publish under the replay lock; subscribe_with_replay
+                        // must see a chunk in replay or live output, never both.
                         let _ = output_tx.send(data);
                     }
                     Err(e) => {
@@ -356,6 +356,11 @@ impl LocalShellSession {
     }
 
     /// Subscribe to output
+    pub fn subscribe_with_replay(&self) -> (Vec<Vec<u8>>, broadcast::Receiver<Vec<u8>>) {
+        let replay = self.output_replay.lock().unwrap_or_else(|e| e.into_inner());
+        (replay.snapshot(), self.output_tx.subscribe())
+    }
+
     pub fn subscribe(&self) -> broadcast::Receiver<Vec<u8>> {
         self.output_tx.subscribe()
     }

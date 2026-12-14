@@ -8,7 +8,7 @@
 pub use crate::services::sftp::{SftpEntry, SftpFileContent};
 use log::{debug, info};
 use russh_sftp::client::SftpSession;
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 use std::collections::HashMap;
 use std::io::Read as _;
 use std::path::{Path, PathBuf};
