@@ -58,6 +58,7 @@ mod backend;
 pub use backend::{Backend, BackendEvent, Profile, Target, Terminal};
 
 mod files;
+mod local_files;
 pub use files::{Sftp, SftpCommand, SftpEntry, SftpResponse};
 
 #[cfg(test)]

@@ -2,6 +2,7 @@
 //! to its originating, connected session, never a shell command or a fallback
 //! to a different host.
 use crate::backend::{runtime, Backend};
+use crate::local_shell::LocalShellState;
 use crate::session::SessionState;
 use crate::sftp::helpers::{
     join_remote_child, validate_remote_entry_name, write_remote_file_with_options,
@@ -12,6 +13,7 @@ use russh_sftp::{
     client::{error::Error, SftpSession},
     protocol::{OpenFlags, StatusCode},
 };
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::{
     path::PathBuf,
     sync::{mpsc, Arc, Mutex},
@@ -21,7 +23,7 @@ use tokio::{
     sync::mpsc as queue,
 };
 
-const EDIT_LIMIT: usize = 1024 * 1024;
+pub(super) const EDIT_LIMIT: usize = 1024 * 1024;
 
 pub enum SftpCommand {
     List(String),
@@ -58,6 +60,7 @@ type Request = (SftpCommand, mpsc::Sender<Response>);
 #[derive(Clone)]
 pub struct Sftp {
     sender: queue::Sender<Request>,
+    local: Arc<AtomicBool>,
     cwd: Arc<Mutex<Option<String>>>,
 }
 
@@ -69,12 +72,41 @@ impl Backend {
         let (sender, mut queue) = queue::channel::<Request>(16);
         let panel = Sftp {
             sender,
+            local: Arc::default(),
             cwd: Arc::default(),
         };
         let cwd = panel.cwd.clone();
+        let local = panel.local.clone();
+        let shells = self.local.clone();
         let sessions = self.sessions.clone();
         let id = id.to_owned();
         runtime()?.spawn(async move {
+            // Classify exactly once. An unknown or disconnected SSH session
+            // must never turn into a local filesystem capability.
+            if let Some(shell) = shells.get_session(&id).await {
+                local.store(true, Ordering::Release);
+                let start = shell.get_info().await.cwd;
+                while let Some((command, reply)) = queue.recv().await {
+                    if shells.get_session(&id).await.is_none()
+                        || shell.get_state().await != LocalShellState::Running
+                    {
+                        let _ = reply.send(Err("Local session closed".into()));
+                        break;
+                    }
+                    let cwd = cwd.clone();
+                    let start = start.clone();
+                    let result = tokio::task::spawn_blocking(move || {
+                        crate::local_files::execute(command, &cwd, start)
+                    })
+                    .await;
+                    let _ = reply.send(
+                        result
+                            .map_err(|e| e.to_string())
+                            .and_then(|r| r.map_err(|e| format!("{e:#}"))),
+                    );
+                }
+                return;
+            }
             let mut channel = None;
             while let Some((command, reply)) = queue.recv().await {
                 let result = async {
@@ -106,6 +138,11 @@ impl Backend {
 }
 
 impl Sftp {
+    /// Valid after the initial List request resolves.
+    pub fn is_local(&self) -> bool {
+        self.local.load(Ordering::Acquire)
+    }
+
     pub fn cwd(&self) -> Option<String> {
         self.cwd.lock().ok()?.clone()
     }
