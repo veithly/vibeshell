@@ -181,11 +181,12 @@ fn local_pty_roundtrip(cx: &mut TestAppContext) {
             BackendEvent::Connected { .. } => {
                 cx.simulate_resize(size(px(720.), px(400.)));
                 cx.run_until_parked();
+                // Submit one command line. Sending a second command while
+                // stty owns the PTY can interleave its echoed keys with the
+                // size response and make a correct resize look like a failure.
                 #[cfg(unix)]
-                {
-                    cx.simulate_input("stty size");
-                    cx.simulate_keystrokes("enter");
-                }
+                cx.simulate_input("stty size; echo GPUI_PTY_OK");
+                #[cfg(not(unix))]
                 cx.simulate_input("echo GPUI_PTY_OK");
                 cx.simulate_keystrokes("enter");
             }
