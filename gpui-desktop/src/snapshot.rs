@@ -45,7 +45,7 @@ pub fn data_dir() -> Result<PathBuf, String> {
         };
     }
     directories::BaseDirs::new()
-        .map(|base| base.data_dir().join("com.vibeshell.desktop"))
+        .map(|base| base.data_dir().join("com.vibeshell.gpui"))
         .ok_or_else(|| "Could not determine the VibeShell data directory".into())
 }
 
