@@ -136,3 +136,79 @@ fn settings_reflow_the_pane_without_losing_shell_state(cx: &mut TestAppContext) 
         assert_eq!(term.cursor_style, "bar");
     });
 }
+
+#[gpui::test]
+fn remote_clipboard_queries_and_writes_are_ignored(cx: &mut TestAppContext) {
+    let (term, events, cx) = setup(cx);
+    cx.write_to_clipboard(ClipboardItem::new_string("local only".into()));
+    term.update(cx, |term, cx| {
+        term.feed(b"\x1b]52;c;?\x07\x1b]52;c;cmVtb3Rl\x1b\\", cx);
+    });
+    cx.run_until_parked();
+    assert!(events.borrow().bytes.is_empty());
+    assert_eq!(
+        cx.read_from_clipboard()
+            .and_then(|item| item.text())
+            .as_deref(),
+        Some("local only")
+    );
+}
+// Deliberately opt-in: a real shell can source the current account's startup
+// scripts. Run only in an isolated test account/environment without secrets.
+#[gpui::test]
+#[ignore = "launches the default local shell on a real PTY"]
+fn local_pty_roundtrip(cx: &mut TestAppContext) {
+    use std::time::{Duration, Instant};
+    use vibeshell_native_core::{BackendEvent, Terminal as Transport};
+
+    let (term, _, cx) = setup(cx);
+    let pty = Rc::new(Transport::local(80, 24).expect("launch local shell"));
+    let listener = pty.clone();
+    cx.update(|_, cx| {
+        cx.subscribe(&term, move |_, event: &TerminalEvent, _| match event {
+            TerminalEvent::Input(bytes) => listener.send(bytes.clone()).unwrap(),
+            TerminalEvent::Resize(cols, rows) => listener.resize(*cols, *rows).unwrap(),
+        })
+        .detach();
+    });
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let event = pty
+            .events
+            .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+            .expect("no terminal output before timeout");
+        match event {
+            BackendEvent::Connected { .. } => {
+                cx.simulate_resize(size(px(720.), px(400.)));
+                cx.run_until_parked();
+                #[cfg(unix)]
+                {
+                    cx.simulate_input("stty size");
+                    cx.simulate_keystrokes("enter");
+                }
+                cx.simulate_input("echo GPUI_PTY_OK");
+                cx.simulate_keystrokes("enter");
+            }
+            BackendEvent::Output(bytes) => {
+                term.update(cx, |term, cx| term.feed(&bytes, cx));
+                cx.run_until_parked();
+                let complete = cx.read_entity(&term, |term, _| {
+                    let text = term.engine.screen().contents();
+                    let echoed = text.lines().any(|line| line.trim() == "GPUI_PTY_OK");
+                    // An echoed command is not proof the shell ran it. Check
+                    // for standalone output, and on Unix verify window-change.
+                    let (cols, rows) = term.dimensions();
+                    let size = format!("{rows} {cols}");
+                    echoed && (!cfg!(unix) || text.lines().any(|line| line.trim() == size))
+                });
+                if complete {
+                    break;
+                }
+            }
+            BackendEvent::Closed => panic!("local PTY closed before echo"),
+            BackendEvent::Error(error) => panic!("local PTY error: {error}"),
+            BackendEvent::HostKey { .. } => panic!("unexpected remote connection"),
+        }
+    }
+    pty.close().unwrap();
+}
