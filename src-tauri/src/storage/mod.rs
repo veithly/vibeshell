@@ -1,11 +1,13 @@
 pub mod crypto;
 pub mod database;
+mod group_editor;
 pub mod models;
 pub mod sync;
 pub mod sync_crypto;
 
 pub use crypto::Crypto;
 pub use database::{Database, Group};
+pub use group_editor::GroupCard;
 pub use models::*;
 pub use sync::{
     CloudSyncStorage, ConflictResolution, PendingSyncBatch, PendingSyncUpload, RemoteApplyReport,

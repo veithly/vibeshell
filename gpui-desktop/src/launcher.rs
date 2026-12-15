@@ -142,6 +142,14 @@ impl Workspace {
             )
             .when(self.ssh, |d| {
                 d.child(
+                    button("Groups", p, false)
+                        .debug_selector(|| "launcher-groups".into())
+                        .on_click(cx.listener(|this, _, w, cx| {
+                            this.panel(Page::Connect, w, cx);
+                            this.panels.update(cx, |p, cx| p.open_groups(false, w, cx));
+                        })),
+                )
+                .child(
                     button("+  Add Server", p, true)
                         .on_click(cx.listener(|this, _, w, cx| this.panel(Page::Connect, w, cx))),
                 )

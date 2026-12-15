@@ -221,6 +221,10 @@ impl Panels {
         if self.saving_profile() {
             return;
         }
+        if self.page == Page::Connect && self.back_to_profile() {
+            cx.notify();
+            return;
+        }
         if self.files.busy() || self.files.dirty() {
             // A pending picker, transfer or dirty editor owns this panel.
             // Revoke every unrelated review and keep the Session's visible
@@ -276,7 +280,9 @@ impl Render for Panels {
                 self.file_view(window, p, cx).into_any_element(),
             ),
             Page::Connect => (
-                if self.editing_profile() {
+                if self.managing_groups() {
+                    "Server groups"
+                } else if self.editing_profile() {
                     "Edit server"
                 } else {
                     "Add server"

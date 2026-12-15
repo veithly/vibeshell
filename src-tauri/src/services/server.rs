@@ -188,13 +188,14 @@ pub fn add_server_spec(db: &Database, spec: AddServerSpec) -> Result<Server, Str
                 passphrase: spec.passphrase,
                 key_path: spec.key_path,
             });
-    db.server_add_with_credentials(
+    db.insert_profile(
         &mut new_server,
         spec.group_name
             .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty()),
         credentials.as_ref(),
+        true,
     )
     .map_err(|e| format!("Failed to add server: {e}"))?;
 

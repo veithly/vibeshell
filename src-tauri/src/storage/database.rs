@@ -341,6 +341,18 @@ impl Database {
         group_name: Option<&str>,
         credentials: Option<&CredentialUpdate>,
     ) -> Result<()> {
+        self.insert_profile(target, group_name, credentials, false)
+    }
+
+    /// Recheck the selected group's stable identity in the same transaction as
+    /// a user-facing profile insertion. Legacy raw imports can stage references.
+    pub(crate) fn insert_profile(
+        &self,
+        target: &mut Server,
+        group_name: Option<&str>,
+        credentials: Option<&CredentialUpdate>,
+        require_group: bool,
+    ) -> Result<()> {
         crate::services::server::validate_transport(target).map_err(anyhow::Error::msg)?;
         if target.is_teleport() && credentials.is_some() {
             anyhow::bail!("Teleport credentials are managed by tsh login");
@@ -364,6 +376,15 @@ impl Database {
         let auth_type_str = auth_type_to_string(&server.auth_type);
 
         let tx = conn.transaction()?;
+        if require_group {
+            if let Some(id) = &server.group_id {
+                anyhow::ensure!(
+                    tx.prepare("SELECT 1 FROM groups WHERE id=?1")?
+                        .exists([id])?,
+                    "Selected group no longer exists. Choose it again."
+                );
+            }
+        }
         if let Some(name) = group_name {
             let existing: Option<String> = tx
                 .query_row("SELECT id FROM groups WHERE name = ?1", [name], |row| {

@@ -5,6 +5,7 @@ use gpui_base::input::InputState;
 use std::{io::Read, path::PathBuf};
 use vibeshell_native_core::{AddServerSpec, profile_edit::ProfileEdit, storage::AuthType};
 
+mod groups;
 mod import;
 
 #[derive(PartialEq, Eq, Clone, Copy)]
@@ -27,6 +28,8 @@ pub(super) struct ProfileForm {
     key_path: Option<PathBuf>,
     proxy: Field,
     group: Field,
+    groups: Option<groups::Manager>,
+    selected_group: Option<(String, String)>,
     tags: Field,
     jump_host: Field,
     post_login: Field,
@@ -63,6 +66,8 @@ impl ProfileForm {
             passphrase: field("Passphrase", "", true, window, cx),
             proxy: field("Teleport proxy", "", false, window, cx),
             group: field("Group", "", false, window, cx),
+            groups: None,
+            selected_group: None,
             tags: field("Tags", "", false, window, cx),
             jump_host: field("Jump host", "", false, window, cx),
             post_login: field("Post-login command", "", false, window, cx),
@@ -91,6 +96,7 @@ impl ProfileForm {
             window,
             cx,
         );
+        f.selected_group = s.group_id.clone().zip(edit.group.clone());
         f.tags = field("Tags", &s.tags.join(", "), false, window, cx);
         f.jump_host = field(
             "Jump host",
@@ -188,6 +194,12 @@ impl ProfileForm {
             auth_type: "password".into(),
             ..Default::default()
         };
+        if let Some((id, name)) = &self.selected_group
+            && spec.group_name.as_ref() == Some(name)
+        {
+            spec.group_name = None;
+            spec.group_id = Some(id.clone());
+        }
         if spec.name.is_empty() || spec.host.is_empty() || spec.username.is_empty() {
             return Err("Name, host and username are required.".into());
         }
@@ -325,7 +337,7 @@ impl Panels {
         let Some(form) = &mut self.profile else {
             return;
         };
-        if form.saving || form.picking_import || form.queue.is_some() {
+        if form.saving || form.picking_import || form.queue.is_some() || form.groups.is_some() {
             return;
         }
         let spec = match form.spec(cx) {
@@ -388,6 +400,9 @@ impl Panels {
             .get_or_insert_with(|| ProfileForm::new(window, cx));
         if let Some(queue) = &form.queue {
             return queue.view(form, p, cx);
+        }
+        if let Some(groups) = &form.groups {
+            return groups.view(p, cx);
         }
         let mut pane = div()
             .id("profile-form")
@@ -453,20 +468,32 @@ impl Panels {
                 "Leave credentials blank to keep them. Changing endpoint, route or login requires new credentials."
             ));
         }
-        pane = pane.child(row().flex_none().child(button(
-            cx,
-            p,
-            if form.advanced {
-                "Hide advanced"
-            } else {
-                "Advanced"
-            },
-            |this, _, _| {
-                if let Some(form) = &mut this.profile {
-                    form.advanced = !form.advanced;
-                }
-            },
-        )));
+        pane = pane.child(
+            row()
+                .flex_none()
+                .when(
+                    self.profile_backend.is_some() && !form.saving && !form.picking_import,
+                    |bar| {
+                        bar.child(button(cx, p, "Manage groups", |this, w, cx| {
+                            this.open_groups(true, w, cx)
+                        }))
+                    },
+                )
+                .child(button(
+                    cx,
+                    p,
+                    if form.advanced {
+                        "Hide advanced"
+                    } else {
+                        "Advanced"
+                    },
+                    |this, _, _| {
+                        if let Some(form) = &mut this.profile {
+                            form.advanced = !form.advanced;
+                        }
+                    },
+                )),
+        );
         if form.advanced {
             pane = pane
                 .child(item("Group", &form.group, p))
