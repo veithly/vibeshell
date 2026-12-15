@@ -5,6 +5,9 @@ This is a **test plan**, not a compatibility claim. The comparison target is
 Keep the old desktop available until the new one passes. A green library test,
 a linked executable and a user-visible workflow are different evidence.
 
+See [focused desktop A/B probes](desktop-ab.md) for control-by-control
+settings, plugins, compositor pixels, PTY continuity and native IME checks.
+
 ## Repeatable checks
 
 Use a clean checkout of the candidate SHA. From the repository root with
@@ -172,7 +175,7 @@ real account. A daemon or CLI check alone does not prove a GPUI button works.
 | S5 Files | Compare local browsing and SFTP. Test details/column/icon views, navigation, selection, rename, create/delete, folder transfer, cancellation and error feedback. Verify a multi-chunk binary by hash after a completed write; test same-size edits and nested ignore rules. Archive preview is read-only; test compression/extraction only with known fixtures in disposable directories. |
 | S6 Documents | Open via menu and keyboard, edit local and remote UTF-8, save/reload and verify exact bytes. Test size/truncation guards, Markdown source/preview/split, images, PDF, media and archive listings. Closing the last terminal must not discard documents. Repeat W7. |
 | S7 Operations | Exercise loopback-only local/reverse/SOCKS forwarding against a fixture service, including occupied ports, stop and session close. Review snippets, recording start/stop/list/delete and cleanup. Raw SSH logs are sensitive, not encrypted playback. |
-| U1 Chrome | Single tab/title row, no duplicate single-pane title or extra padding. Check tooltips, accessible names, hover/pressed/focus/disabled states for SFTP, performance, history, more, modal trap and Escape. Compare day/night/system, five presets, font and cursor, independent terminal/chrome opacity (90%/12% defaults), detached windows and CSS import/preview/disable recovery. Missing compatibility must be disclosed. |
+| U1 Chrome | Single tab/title row, no duplicate single-pane title or extra padding. Check tooltips, accessible names, hover/pressed/focus/disabled states for SFTP, performance, history, more, modal trap and Escape. Compare day/night/system, five presets, font and cursor, independent terminal/chrome opacity (60%/12% defaults), detached windows and CSS import/preview/disable recovery. Missing compatibility must be disclosed. |
 | U2 Plugins | Compare catalog and all twelve built-ins, schemas, permissions, install/enable states, local/SSH availability, confirmation and denied sudo. Check performance dock resize/collapse/session switch, database profiles and missing-tool errors. Use synthetic services only. A static table is not live metrics. |
 | U3 Agents | Use inert fixture executables for Claude Code, Codex, OpenCode and Pi; check supported launch modes and Git changes/diff. Verify session-specific history, user/CLI origins, older pages, denied requests, command review and foreground restoration. Check authenticated loopback Gateway discovery, busy-port error and CLI/MCP parity separately. Prediction stays opt-in; no external calls or real keys. |
 | U4 Data | With synthetic records test versioned export/import bounds, merge, invalid/deletion records and encrypted provider round-trip via a local fixture. Only servers, groups, snippets and plugin installations sync; no credentials, trust, activity, recordings or live processes. Check recovery from corrupt input without overwriting the original. |
