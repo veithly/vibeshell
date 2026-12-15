@@ -47,6 +47,13 @@ fn capture(
             .filter(|p| p[1].saturating_sub(p[0]) > 40)
             .count();
         assert!(green >= 30, "{name}: missing ANSI-green text");
+        // The fixture deliberately asks for ink-black glyphs on the exact
+        // same explicit ANSI background. Check rendered glyphs, not just math.
+        let readable = (40 * scale..60 * scale)
+            .flat_map(|y| (5 * scale..260 * scale).map(move |x| (x, y)))
+            .filter(|&(x, y)| image.get_pixel(x, y)[0] > 70)
+            .count();
+        assert!(readable >= 40, "{name}: illegible low-contrast ANSI text");
     }
     image.into_raw()
 }
@@ -137,7 +144,11 @@ fn capture_workspace() {
         .update(&mut cx, |terminal, _, cx| {
             terminal.set_theme("ink-black", cx);
             terminal.feed(
-                "fixture> \x1b[32mReady\x1b[0m\r\n中文输入 · ANSI · 123\r\n".as_bytes(),
+                concat!(
+                    "fixture> \x1b[32mReady\x1b[0m\r\n中文输入 · ANSI · 123\r\n",
+                    "\x1b[38;2;16;19;25;48;2;16;19;25mContrast test text\x1b[0m\r\n"
+                )
+                .as_bytes(),
                 cx,
             );
         })
