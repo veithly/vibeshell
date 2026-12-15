@@ -146,6 +146,108 @@ fn contains_path(ancestor: &Path, path: &Path) -> bool {
     })
 }
 
+// Reject existing shared/aliased storage before SQLite schema initialization
+// or checkout of the local key and trust stores. Validating just the parent
+// would allow a separate-looking folder to point individual files at Tauri.
+fn check_preview_entry(root: &Path, name: &str, directory: bool) -> anyhow::Result<()> {
+    let path = root.join(name);
+    let meta = match path.symlink_metadata() {
+        Ok(meta) => meta,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e.into()),
+    };
+    ensure!(
+        (directory && meta.is_dir()) || (!directory && meta.is_file()),
+        "Preview storage must not use aliases or special entries: {name}"
+    );
+    #[cfg(unix)]
+    if !directory {
+        use std::os::unix::fs::MetadataExt;
+        ensure!(
+            meta.nlink() == 1,
+            "Preview storage has a second file link: {name}"
+        );
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
+        ensure!(
+            meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT == 0,
+            "Preview storage must not use reparse points: {name}"
+        );
+        if !directory {
+            ensure!(
+                windows_single_link(&path)?,
+                "Preview storage has a second file link: {name}"
+            );
+        }
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+fn windows_single_link(path: &Path) -> anyhow::Result<bool> {
+    use std::{
+        mem::MaybeUninit,
+        os::windows::{fs::OpenOptionsExt, io::AsRawHandle},
+    };
+    use windows_sys::Win32::Storage::FileSystem::{
+        GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION, FILE_ATTRIBUTE_REPARSE_POINT,
+        FILE_FLAG_OPEN_REPARSE_POINT,
+    };
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(path)?;
+    let mut info = MaybeUninit::<BY_HANDLE_FILE_INFORMATION>::uninit();
+    // SAFETY: the owned File keeps the handle valid during the call. A
+    // nonzero result means Windows initialized the complete output buffer.
+    let info = unsafe {
+        if GetFileInformationByHandle(file.as_raw_handle(), info.as_mut_ptr()) == 0 {
+            return Err(std::io::Error::last_os_error().into());
+        }
+        info.assume_init()
+    };
+    Ok(info.nNumberOfLinks == 1 && info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT == 0)
+}
+
+fn validate_preview_entries(root: &Path) -> anyhow::Result<()> {
+    for name in [
+        "vibeshell.db",
+        "vibeshell.db-wal",
+        "vibeshell.db-shm",
+        "vibeshell.db-journal",
+        "ssh_fingerprints.json",
+        "ssh_fingerprints.json.lock",
+        "ssh_credentials.key",
+        "ssh_credentials.salt",
+        "ssh_credentials.lock",
+        "gpui_dbconn.key",
+        "gpui_dbconn.salt",
+        "gpui_dbconn.lock",
+        "gpui-terminal-v1.json",
+        "gpui-workspace-v1.json",
+    ] {
+        check_preview_entry(root, name, false)?;
+    }
+    for name in ["recordings", "file-drafts-v1"] {
+        check_preview_entry(root, name, true)?;
+    }
+    let drafts = root.join("file-drafts-v1");
+    for name in ["file_drafts.key", "file_drafts.salt", "file_drafts.lock"] {
+        check_preview_entry(&drafts, name, false)?;
+    }
+    Ok(())
+}
+
+fn checked_data_dir(root: &Path) -> Result<PathBuf, String> {
+    let old = platform::default_app_data_dir().map_err(|e| e.to_string())?;
+    let historic = directories::ProjectDirs::from("com", "vibeshell", "VibeShell")
+        .ok_or("Could not determine the historic VibeShell profile directory")?;
+    validate_preview_dir(root, &[old, historic.data_dir().into()]).map_err(|e| e.to_string())
+}
+
 fn validate_preview_dir(path: &Path, protected: &[PathBuf]) -> anyhow::Result<PathBuf> {
     ensure!(path.is_absolute(), "GPUI data directory must be absolute");
     ensure!(
@@ -160,6 +262,7 @@ fn validate_preview_dir(path: &Path, protected: &[PathBuf]) -> anyhow::Result<Pa
             "GPUI must use a separate data directory, not the Tauri profile"
         );
     }
+    validate_preview_entries(&resolved)?;
     Ok(resolved)
 }
 
@@ -175,7 +278,7 @@ pub struct Backend {
 
 impl Backend {
     pub fn open() -> Result<Self, String> {
-        Self::open_at(&Self::data_dir()?)
+        Self::isolated(&Self::data_dir()?).map_err(|e| format!("{e:#}"))
     }
 
     /// Preview credentials, preferences and layout must resolve to the same
@@ -188,15 +291,12 @@ impl Backend {
                 .data_dir()
                 .join("com.vibeshell.gpui"),
         };
-        let old = platform::default_app_data_dir().map_err(|e| e.to_string())?;
-        let historic = directories::ProjectDirs::from("com", "vibeshell", "VibeShell")
-            .ok_or("Could not determine the historic VibeShell profile directory")?;
-        validate_preview_dir(&root, &[old, historic.data_dir().into()]).map_err(|e| e.to_string())
+        checked_data_dir(&root)
     }
 
     /// Never migrate the legacy app backing store or use its device keys.
     pub fn open_at(root: &Path) -> Result<Self, String> {
-        Self::isolated(root).map_err(|e| format!("{e:#}"))
+        Self::isolated(&checked_data_dir(root)?).map_err(|e| format!("{e:#}"))
     }
 
     fn isolated(root: &Path) -> anyhow::Result<Self> {
@@ -670,5 +770,59 @@ mod preview_path_tests {
         std::fs::create_dir(&legacy).unwrap();
         std::os::unix::fs::symlink(&legacy, &alias).unwrap();
         assert!(validate_preview_dir(&alias.join("missing"), &[legacy]).is_err());
+    }
+    #[cfg(unix)]
+    #[test]
+    fn preview_file_aliases_are_refused_before_legacy_schema_or_keys_are_touched() {
+        let dir = tempfile::tempdir().unwrap();
+        let legacy = dir.path().join("legacy");
+        std::fs::create_dir(&legacy).unwrap();
+        let original = legacy.join("vibeshell.db");
+        // Real SQLite fixture with no VibeShell tables. If the preview
+        // accidentally runs init_schema here, the original bytes change.
+        let db = rusqlite::Connection::open(&original).unwrap();
+        db.execute_batch("CREATE TABLE sentinel(value); INSERT INTO sentinel VALUES ('original');")
+            .unwrap();
+        drop(db);
+        let bytes = std::fs::read(&original).unwrap();
+        let root = dir.path().join("isolated");
+        std::fs::create_dir(&root).unwrap();
+        let victim = root.join("vibeshell.db");
+        std::os::unix::fs::symlink(&original, &victim).unwrap();
+        assert!(Backend::open_at(&root).is_err());
+        assert_eq!(std::fs::read(&original).unwrap(), bytes);
+        std::fs::remove_file(&victim).unwrap();
+        std::fs::hard_link(&original, &victim).unwrap();
+        assert!(Backend::open_at(&root).is_err());
+        std::fs::remove_file(&victim).unwrap();
+        for name in [
+            "ssh_credentials.key",
+            "ssh_credentials.salt",
+            "ssh_fingerprints.json",
+            "vibeshell.db-wal",
+            "gpui_dbconn.key",
+            "gpui-terminal-v1.json",
+        ] {
+            let link = root.join(name);
+            std::os::unix::fs::symlink(&original, &link).unwrap();
+            assert!(Backend::open_at(&root).is_err(), "{name}");
+            std::fs::remove_file(link).unwrap();
+        }
+        let recordings = root.join("recordings");
+        std::os::unix::fs::symlink(&legacy, &recordings).unwrap();
+        assert!(Backend::open_at(&root).is_err());
+        std::fs::remove_file(&recordings).unwrap();
+        let drafts = root.join("file-drafts-v1");
+        std::fs::create_dir(&drafts).unwrap();
+        let alias = drafts.join("file_drafts.key");
+        std::fs::hard_link(&original, &alias).unwrap();
+        assert!(Backend::open_at(&root).is_err());
+        std::fs::remove_file(alias).unwrap();
+        assert!(!victim.exists());
+        assert_eq!(std::fs::read(&original).unwrap(), bytes);
+        assert_eq!(std::fs::read_dir(&legacy).unwrap().count(), 1);
+        drop(Backend::open_at(&root).unwrap());
+        assert!(victim.is_file());
+        assert_eq!(std::fs::read(&original).unwrap(), bytes);
     }
 }

@@ -54,7 +54,7 @@ impl Database {
     }
 
     pub fn new_at(path: impl AsRef<std::path::Path>) -> Result<Self> {
-        Self::open(path.as_ref(), CredentialScope::default())
+        Self::open(path.as_ref(), CredentialScope::default(), false)
     }
 
     /// New application profile: SSH credentials, proxy secrets and encrypted
@@ -68,16 +68,28 @@ impl Database {
         let root = db_path
             .parent()
             .ok_or_else(|| anyhow::anyhow!("Missing profile directory"))?;
-        Self::open(db_path, CredentialScope::isolated(root.to_owned()))
+        Self::open(db_path, CredentialScope::isolated(root.to_owned()), true)
     }
 
-    fn open(db_path: &std::path::Path, credentials: CredentialScope) -> Result<Self> {
+    fn open(
+        db_path: &std::path::Path,
+        credentials: CredentialScope,
+        isolated: bool,
+    ) -> Result<Self> {
         // Ensure parent directory exists
         if let Some(parent) = db_path.parent() {
             std::fs::create_dir_all(parent)?;
         }
 
-        let conn = Connection::open(db_path)?;
+        let conn = if isolated {
+            // Protect the real open as well as the preview's entry check.
+            Connection::open_with_flags(
+                db_path,
+                rusqlite::OpenFlags::default() | rusqlite::OpenFlags::SQLITE_OPEN_NOFOLLOW,
+            )?
+        } else {
+            Connection::open(db_path)?
+        };
         let db = Self {
             conn: Mutex::new(conn),
             credentials,

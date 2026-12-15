@@ -2,7 +2,11 @@
 
 This is a reviewed, one-way copy of connection metadata, **not** an in-place
 upgrade or a credentials transfer. The desktop application and GPUI retain
-separate profiles. Do not set `VIBESHELL_GPUI_DATA_DIR` to the old profile.
+separate profiles. Do not set `VIBESHELL_GPUI_DATA_DIR` to a Tauri profile
+or a copy of one. The preview refuses the known legacy roots and linked
+database/key/trust files, but an ordinary copied database is not a preview
+profile marker. Use a fresh GPUI directory and select a closed source with
+the import picker; do not link one app's files into the other.
 
 1. Close the Tauri desktop and any writer using its database. Use your own
    closed `vibeshell.db` or a consistent offline snapshot. Do not move or
@@ -125,6 +129,13 @@ for. These are code-derived defaults, not a scan of an installed profile.
   Save edits before closing the desktop. The native `gpui-workspace-v1.json`
   is separate; server IDs change, and importing profiles will not recreate
   panes, file/plugin tabs, detached geometry, drafts or active sessions.
+
+A profile JSON export is not a restorable application backup. For a
+rollback, keep the old Tauri app and its original directories intact.
+If making an offline backup, stop writers first and preserve the matching
+database, trust file, device keys, recordings, and webview data together
+in private storage. Rehearse any restore into a separate disposable profile;
+never replace the original Tauri store with GPUI's database or key files.
 
 For source verification see `src-tauri/src/{platform/app_data,storage/crypto,logging/session_logger}.rs`
 and `src/lib/{workspacePersistence,detach,fileEditBuffer}.ts`.
