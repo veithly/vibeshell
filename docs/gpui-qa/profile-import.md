@@ -40,9 +40,26 @@ Sources with WAL/SHM/journal sidecars, malformed schemas or excess row counts
 are refused. A skipped count flags malformed or unsupported entries. Never
 use a database sent by an untrusted party.
 
+## Export and reimport one saved profile
+
+In the SSH launcher, open **Edit server → Export saved profile…**. Review
+the saved name, endpoint, login type and (if applicable) Teleport proxy.
+Choose a new local JSON file. The export uses the persisted profile, not
+unsaved editor fields, and refuses if that profile changes before writing.
+Existing files and symlinks are never overwritten. Keep the file private:
+it contains the displayed host and username even though it has no secrets.
+
+Reimport this file with **Add server → Import profile JSON…** and re-enter
+credentials, as below. The output uses the same restricted profile-preview
+shape as the legacy CLI reader and has no database IDs, group details, tags,
+saved credentials, private-key paths, known hosts, login commands or agent
+forwarding. Jump-based SSH profiles are refused rather than silently
+exported as a direct connection. This is not the legacy portable-sync
+workspace bundle or a cloud sync operation.
+
 ## Import a legacy CLI preview instead
 
-Use **Add server → Import CLI JSON…** with a local UTF-8 JSON file from
+Use **Add server → Import profile JSON…** with a local UTF-8 JSON file from
 the legacy CLI's **dry run**, not the normal import report or the output of
 `servers list`. For example, the source format is produced by
 `vibeshell import openssh --path /path/to/trusted-config --dry-run --json`.

@@ -3,16 +3,46 @@
 //! or invoke the legacy import routine (which restores automatic actions).
 use super::{displayable, Endpoint, ImportList, Login, ProfileDraft, MAX_ROWS};
 use crate::{
-    ssh_import::ImportSourceKind as Kind,
-    storage::{AuthType, ConnectionKind},
+    profile_edit::ProfileEdit,
+    storage::{AuthType, ConnectionKind, Server},
+    Backend,
 };
 use anyhow::{ensure, Result};
-use serde::{Deserialize, Deserializer};
-use std::{collections::HashSet, fs, io::Read, net::IpAddr, path::Path};
+use serde::{Deserialize, Deserializer, Serialize};
+use sha2::{Digest, Sha256};
+use std::{
+    collections::HashSet,
+    fs,
+    io::{Read, Write},
+    net::IpAddr,
+    path::Path,
+};
 use zeroize::Zeroizing;
 
 const LIMIT: u64 = 2 * 1024 * 1024;
-const INVALID: &str = "Choose a trusted VibeShell CLI import --dry-run --json preview without warnings. Nothing was imported.";
+const INVALID: &str = "Choose a trusted VibeShell profile export or CLI import --dry-run --json preview without warnings. Nothing was imported.";
+
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, Eq, PartialEq, Hash)]
+#[serde(rename_all = "snake_case")]
+enum Kind {
+    #[serde(rename = "openssh")]
+    OpenSsh,
+    Putty,
+    Tabby,
+    Teleport,
+    Vibeshell,
+}
+impl Kind {
+    fn tag(self) -> &'static str {
+        match self {
+            Self::OpenSsh => "import:openssh",
+            Self::Putty => "import:putty",
+            Self::Tabby => "import:tabby",
+            Self::Teleport => "import:teleport",
+            Self::Vibeshell => "import:vibeshell",
+        }
+    }
+}
 
 // Keep the wire format strict. In particular a missing route field is not a
 // declaration that a direct connection was intended. Unknown fields (including
@@ -21,7 +51,7 @@ fn nullable<'de, D: Deserializer<'de>>(d: D) -> Result<Option<String>, D::Error>
     Option::<String>::deserialize(d)
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct Preview {
     sources: Vec<Source>,
@@ -29,7 +59,7 @@ struct Preview {
     warnings: Vec<String>,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct Source {
     kind: Kind,
@@ -43,7 +73,7 @@ struct Source {
     _detail: String,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct Candidate {
     source: Kind,
@@ -93,7 +123,7 @@ impl Candidate {
                 crate::teleport::TeleportTarget::new(proxy, &self.username, &self.host)?;
                 Login::Teleport
             }
-            (ConnectionKind::Ssh, Kind::OpenSsh | Kind::Putty | Kind::Tabby) => {
+            (ConnectionKind::Ssh, Kind::OpenSsh | Kind::Putty | Kind::Tabby | Kind::Vibeshell) => {
                 ensure!(self.teleport_proxy.is_none());
                 ensure!(
                     self.host.parse::<IpAddr>().is_ok()
@@ -125,10 +155,7 @@ impl Candidate {
             },
             login,
             // Never carry arbitrary tags, free-form source metadata or legacy IDs.
-            tags: vec![format!(
-                "import:{}",
-                self.source.label().to_ascii_lowercase()
-            )],
+            tags: vec![self.source.tag().into()],
             proxy: self.teleport_proxy,
             jump: None,
             group: None,
@@ -159,7 +186,7 @@ fn read(path: &Path) -> Result<ImportList> {
     );
     let mut kinds = HashSet::new();
     for source in preview.sources {
-        ensure!(source.kind != Kind::Auto && kinds.insert(source.kind));
+        ensure!(kinds.insert(source.kind));
     }
     let mut names = HashSet::new();
     let mut drafts = Vec::new();
@@ -178,17 +205,135 @@ fn read(path: &Path) -> Result<ImportList> {
     })
 }
 
+/// Frozen, allowlisted metadata plus a local-only comparison token.
+pub struct ProfileExport {
+    id: String,
+    revision: [u8; 32],
+    draft: ProfileDraft,
+    json: Vec<u8>,
+}
+
+fn revision(server: &Server) -> Result<[u8; 32]> {
+    let bytes = Zeroizing::new(serde_json::to_vec(server)?);
+    Ok(Sha256::digest(&*bytes).into())
+}
+
+impl Backend {
+    pub fn review_profile_export(&self, edit: &ProfileEdit) -> Result<ProfileExport, String> {
+        if edit.server.jump_host_id.is_some() {
+            return Err(
+                "JSON export cannot preserve a jump route; keep this profile local.".into(),
+            );
+        }
+        self.database()
+            .with_server_route(
+                &edit.server.id,
+                rusqlite::TransactionBehavior::Deferred,
+                |server, jump, _| {
+                    ensure!(server == edit.server && jump.is_none());
+                    ProfileExport::from_saved(&server)
+                },
+            )
+            .map_err(|_| {
+                "This profile changed or cannot be exported safely. Review the saved profile again."
+                    .into()
+            })
+    }
+}
+
+impl ProfileExport {
+    fn from_saved(server: &Server) -> Result<Self> {
+        ensure!(server.jump_host_id.is_none());
+        let kind = if server.is_teleport() {
+            Kind::Teleport
+        } else {
+            Kind::Vibeshell
+        };
+        let candidate = Candidate {
+            source: kind,
+            _alias: "exported profile".into(),
+            name: server.name.clone(),
+            host: server.host.clone(),
+            port: server.port,
+            username: server.username.clone(),
+            auth_type: server.auth_type.clone(),
+            key_path: None,
+            jump_host: None,
+            _command: None,
+            _forwarding: false,
+            _tags: vec![],
+            connection_kind: server.connection_kind,
+            teleport_proxy: server.teleport_proxy.clone(),
+        };
+        let envelope = Preview {
+            sources: vec![Source {
+                kind,
+                _label: "VibeShell".into(),
+                _available: true,
+                _path: None,
+                _detail: "Single reviewed profile".into(),
+            }],
+            servers: vec![candidate],
+            warnings: vec![],
+        };
+        let json = serde_json::to_vec_pretty(&envelope)?;
+        ensure!((1..=LIMIT).contains(&(json.len() as u64)));
+        let draft = envelope
+            .servers
+            .into_iter()
+            .next()
+            .ok_or_else(|| anyhow::anyhow!("Empty export"))?
+            .project()?;
+        Ok(Self {
+            id: server.id.clone(),
+            revision: revision(server)?,
+            draft,
+            json,
+        })
+    }
+
+    pub fn draft(&self) -> &ProfileDraft {
+        &self.draft
+    }
+
+    /// Stage complete bytes, then recheck the reviewed source under the
+    /// writer gate while publishing. Never overwrite a file or follow a
+    /// target symlink, even when the native picker offered "replace".
+    pub fn save(self, backend: &Backend, path: &Path) -> Result<(), String> {
+        let parent = path
+            .parent()
+            .filter(|_| path.is_absolute() && path.file_name().is_some())
+            .ok_or("Choose a new JSON file.")?;
+        let mut temp = tempfile::NamedTempFile::new_in(parent)
+            .map_err(|_| "Cannot create a file in the chosen folder.")?;
+        temp.write_all(&self.json)
+            .and_then(|_| temp.as_file().sync_all())
+            .map_err(|_| "Cannot write export bytes.")?;
+        backend.database().with_server_route(
+            &self.id,
+            rusqlite::TransactionBehavior::Immediate,
+            |server, jump, _| {
+                ensure!(jump.is_none() && revision(&server)? == self.revision);
+                temp.persist_noclobber(path).map_err(|_| anyhow::anyhow!("publish refused"))?;
+                Ok(())
+            },
+        ).map_err(|_| "Export refused: the profile changed or the output file already exists or cannot be created.".into())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::{
-        ssh_import::{DetectedImportSource, ImportCandidate, ImportPreview},
+        ssh_import::{
+            DetectedImportSource, ImportCandidate, ImportPreview, ImportSourceKind as LegacyKind,
+        },
         Backend,
     };
     use serde_json::{json, Value};
 
-    fn preview(kind: Kind) -> ImportPreview {
-        let teleport = kind == Kind::Teleport;
+    fn preview(kind: LegacyKind) -> ImportPreview {
+        let teleport = kind == LegacyKind::Teleport;
         ImportPreview {
             sources: vec![DetectedImportSource {
                 kind,
@@ -223,7 +368,12 @@ mod tests {
 
     #[test]
     fn legacy_serializer_preserves_only_reviewed_endpoint_and_never_trust() {
-        for kind in [Kind::OpenSsh, Kind::Putty, Kind::Tabby, Kind::Teleport] {
+        for kind in [
+            LegacyKind::OpenSsh,
+            LegacyKind::Putty,
+            LegacyKind::Tabby,
+            LegacyKind::Teleport,
+        ] {
             let root = tempfile::tempdir().unwrap();
             let path = root.path().join("preview.json");
             let source = preview(kind);
@@ -242,7 +392,7 @@ mod tests {
             let dest = Backend::open_at(&data).unwrap();
             let save = |credential| draft.save(&dest, "new".into(), credential, None, None);
             assert!(dest.profiles().unwrap().is_empty());
-            let teleport = kind == Kind::Teleport;
+            let teleport = kind == LegacyKind::Teleport;
             if !teleport {
                 assert!(save(None).is_err());
                 assert!(dest.profiles().unwrap().is_empty());
@@ -276,7 +426,7 @@ mod tests {
     fn rejects_unknown_secret_or_trust_fields_and_missing_route_fields() {
         let root = tempfile::tempdir().unwrap();
         let path = root.path().join("preview.json");
-        let first = serde_json::to_value(preview(Kind::OpenSsh)).unwrap();
+        let first = serde_json::to_value(preview(LegacyKind::OpenSsh)).unwrap();
         let reject = |input: Value| {
             fs::write(&path, serde_json::to_vec(&input).unwrap()).unwrap();
             assert_eq!(
@@ -333,7 +483,7 @@ mod tests {
     fn never_downgrades_an_unsupported_route_or_follows_a_key_reference() {
         let root = tempfile::tempdir().unwrap();
         let path = root.path().join("preview.json");
-        let mut source = preview(Kind::OpenSsh);
+        let mut source = preview(LegacyKind::OpenSsh);
         let key = &mut source.servers[0];
         key.key_path = Some("ignored-source-file".into());
         key.auth_type = AuthType::KeyWithPassphrase;
@@ -364,5 +514,89 @@ mod tests {
         let dest = Backend::open_at(&root.path().join("dest")).unwrap();
         assert!(key.save(&dest, "fresh".into(), None, None, None).is_err());
         assert!(dest.profiles().unwrap().is_empty() && dest.trusted_hosts().unwrap().is_empty());
+    }
+
+    #[test]
+    fn profile_json_round_trip_is_private_and_no_clobber() {
+        use crate::AddServerSpec;
+        let root = tempfile::tempdir().unwrap();
+        let source = Backend::open_at(&root.path().join("src")).unwrap();
+        let spec = AddServerSpec {
+            name: "lab".into(),
+            host: "lab.invalid".into(),
+            port: 2222,
+            username: "testing".into(),
+            auth_type: "password".into(),
+            credential: Some("secret-not-for-export".into()),
+            agent_forwarding: true,
+            post_login_command: Some("login-not-for-export".into()),
+            tags: vec!["tags-not-for-export".into()],
+            group_name: Some("group-not-for-export".into()),
+            ..Default::default()
+        };
+        let saved = source.add_profile(spec.clone()).unwrap();
+        let edit = source.edit_profile(&saved.id).unwrap();
+        let review = || source.review_profile_export(&edit).unwrap();
+        let path = root.path().join("profile.json");
+        fs::write(&path, b"unchanged").unwrap();
+        assert!(review().save(&source, &path).is_err());
+        assert_eq!(fs::read(&path).unwrap(), b"unchanged");
+        #[cfg(unix)]
+        {
+            let alias = root.path().join("symlink");
+            std::os::unix::fs::symlink(&path, &alias).unwrap();
+            assert!(review().save(&source, &alias).is_err());
+            assert_eq!(fs::read(&path).unwrap(), b"unchanged");
+        }
+        let path = root.path().join("new.json");
+        review().save(&source, &path).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(
+                fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+                0o600
+            );
+        }
+        let data = fs::read_to_string(&path).unwrap();
+        assert!(!data.contains("-not-for-export") && !data.contains(&saved.id));
+        let json: Value = serde_json::from_str(&data).unwrap();
+        assert_eq!(json["servers"][0]["agentForwarding"], false);
+        assert!(json["servers"][0]["postLoginCommand"].is_null());
+        assert!(json["servers"][0]["keyPath"].is_null());
+        assert!(json["servers"][0]["jumpHost"].is_null());
+        assert_eq!(json["servers"][0]["tags"], json!([]));
+        let dest = Backend::open_at(&root.path().join("dest")).unwrap();
+        let draft = ImportList::read_cli_preview(&path)
+            .unwrap()
+            .drafts
+            .pop()
+            .unwrap();
+        assert!(draft.save(&dest, "lab".into(), None, None, None).is_err());
+        draft
+            .save(&dest, "lab".into(), Some("fresh".into()), None, None)
+            .unwrap();
+        assert_eq!(dest.profiles().unwrap()[0].host, "lab.invalid");
+        assert_ne!(dest.profiles().unwrap()[0].id, saved.id);
+        assert!(dest.trusted_hosts().unwrap().is_empty());
+        let frozen = review();
+        let path = root.path().join("never-written.json");
+        let mut modified = spec.clone();
+        modified.host = "other.invalid".into();
+        source.update_profile(edit.clone(), modified).unwrap();
+        assert!(source.review_profile_export(&edit).is_err());
+        assert!(frozen.save(&source, &path).is_err());
+        assert!(!path.exists());
+        let jump = source
+            .add_profile(AddServerSpec {
+                name: "jumping".into(),
+                jump_host_id: Some(saved.id.clone()),
+                group_name: None,
+                ..spec
+            })
+            .unwrap();
+        assert!(source
+            .review_profile_export(&source.edit_profile(&jump.id).unwrap())
+            .is_err());
     }
 }

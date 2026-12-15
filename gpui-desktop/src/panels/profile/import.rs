@@ -50,7 +50,7 @@ impl Panels {
             prompt: Some(
                 match source {
                     Source::Desktop => "Read VibeShell profiles",
-                    Source::Cli => "Read CLI dry-run JSON",
+                    Source::Cli => "Read a VibeShell profile preview",
                 }
                 .into(),
             ),
@@ -212,7 +212,7 @@ impl Queue {
                 "Skipped malformed profiles or unsupported jump routes. The original database is unchanged.",
             ),
             Source::Cli => (
-                "CLI JSON",
+                "Profile JSON",
                 "Check the route. CLI previews can omit proxy details. Do not save if a jump is required.",
                 "Skipped unsupported endpoints, including all jump routes. No automatic direct fallback.",
             ),
@@ -485,7 +485,7 @@ mod tests {
         });
         cx.run_until_parked();
         let panel = cx.read_entity(&workspace, |view, _| view.panels.clone());
-        click(cx, "Import CLI JSON…");
+        click(cx, "Import profile JSON…");
         assert!(cx.did_prompt_for_paths());
         // A closed form's picker must never fill a new dialog.
         click(cx, "Close");
@@ -496,7 +496,7 @@ mod tests {
         cx.simulate_path_prompt_response(|_| Some(vec![path.clone()]));
         cx.run_until_parked();
         assert!(cx.debug_bounds("review-profile-0").is_none());
-        click(cx, "Import CLI JSON…");
+        click(cx, "Import profile JSON…");
         cx.simulate_path_prompt_response(|options| {
             assert!(options.files && !options.directories && !options.multiple);
             Some(vec![path.clone()])

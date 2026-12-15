@@ -2,6 +2,7 @@
 //! Database::new_at here: even opening that store normally runs migrations and
 //! accesses the original device key. There is deliberately no "discover" path.
 mod cli_preview;
+pub use cli_preview::ProfileExport;
 
 use crate::{AddServerSpec, Backend};
 use anyhow::{anyhow, ensure, Result};

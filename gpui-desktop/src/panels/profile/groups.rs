@@ -31,7 +31,11 @@ impl Panels {
         let profile = self
             .profile
             .get_or_insert_with(|| ProfileForm::new(window, cx));
-        if profile.saving || profile.picking_import || profile.queue.is_some() {
+        if profile.saving
+            || profile.picking_import
+            || profile.queue.is_some()
+            || profile.export.active()
+        {
             return;
         }
         let mut groups = Manager {

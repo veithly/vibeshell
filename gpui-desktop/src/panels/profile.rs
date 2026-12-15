@@ -5,6 +5,7 @@ use gpui_base::input::InputState;
 use std::{io::Read, path::PathBuf};
 use vibeshell_native_core::{AddServerSpec, profile_edit::ProfileEdit, storage::AuthType};
 
+mod export;
 mod groups;
 mod import;
 
@@ -39,6 +40,7 @@ pub(super) struct ProfileForm {
     saving: bool,
     picking_import: bool,
     queue: Option<import::Queue>,
+    export: export::Flow,
     error: Option<String>,
 }
 
@@ -78,6 +80,7 @@ impl ProfileForm {
             saving: false,
             picking_import: false,
             queue: None,
+            export: Default::default(),
             error: None,
         }
     }
@@ -337,7 +340,12 @@ impl Panels {
         let Some(form) = &mut self.profile else {
             return;
         };
-        if form.saving || form.picking_import || form.queue.is_some() || form.groups.is_some() {
+        if form.saving
+            || form.picking_import
+            || form.queue.is_some()
+            || form.groups.is_some()
+            || form.export.active()
+        {
             return;
         }
         let spec = match form.spec(cx) {
@@ -401,6 +409,9 @@ impl Panels {
         if let Some(queue) = &form.queue {
             return queue.view(form, p, cx);
         }
+        if form.export.active() {
+            return export::view(form, p, cx);
+        }
         if let Some(groups) = &form.groups {
             return groups.view(p, cx);
         }
@@ -421,19 +432,27 @@ impl Panels {
                             .child(button(cx, p, "Import from Tauri…", |this, window, cx| {
                                 this.pick_import(import::Source::Desktop, window, cx)
                             }))
-                            .child(button(cx, p, "Import CLI JSON…", |this, window, cx| {
+                            .child(button(cx, p, "Import profile JSON…", |this, window, cx| {
                                 this.pick_import(import::Source::Cli, window, cx)
                             }))
                             .child(div().text_size(px(12.)).text_color(p.fg_dark).child(
                                 if form.picking_import {
                                     "Reading profiles…"
                                 } else {
-                                    "Closed vibeshell.db or CLI dry-run preview · replaces this draft"
+                                    "Closed vibeshell.db, profile export or CLI dry-run preview · replaces this draft"
                                 },
                             )),
                     )
                 },
             )
+            .when(form.edit.is_some() && !form.saving, |pane| {
+                pane.child(row().flex_none().child(button(
+                    cx, p, "Export saved profile…", |this, _, _| this.review_export()
+                )))
+            })
+            .when(form.export.saved, |pane| {
+                pane.child(div().text_color(p.fg_dark).child("Private profile metadata file saved."))
+            })
             .child(item("Name", &form.name, p))
             .child(item("Host", &form.host, p))
             .child(item("Port", &form.port, p))
