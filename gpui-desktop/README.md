@@ -8,7 +8,9 @@ feature-parity build yet.
 ## Build and try a disposable workspace
 
 Start from a clean checkout and install the prerequisites in
-[the acceptance guide](../docs/gpui-qa/README.md).
+[the acceptance guide](../docs/gpui-qa/README.md). To build and verify an
+unpacked Linux, macOS or Windows desktop without changing the installed
+app, see [local GPUI preview packages](../docs/gpui-qa/packaging.md).
 
 Use Rust 1.100 or later; the locked GPUI dependencies require APIs
 stabilized in 1.100. On macOS, use full Xcode with the Metal Toolchain and
