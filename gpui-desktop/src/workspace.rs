@@ -376,7 +376,8 @@ impl Workspace {
         if let Some(tab) = self.tabs.iter().find(|t| t.id == id) {
             if tab.session.read(cx).dirty(cx) {
                 self.notice = Some(
-                    "Save or discard the file in the editor before closing its session.".into(),
+                    "Finish file operations and save or discard edits before closing this session."
+                        .into(),
                 );
             } else {
                 self.dialog = Some(Dialog::Close(id));
@@ -384,6 +385,31 @@ impl Workspace {
             }
             cx.notify();
         }
+    }
+
+    pub(crate) fn confirm_close(
+        &mut self,
+        id: PageId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.dismiss(window, cx);
+        if self
+            .tabs
+            .iter()
+            .any(|t| t.id == id && t.session.read(cx).dirty(cx))
+        {
+            self.ask_close(id, window, cx);
+            return;
+        }
+        self.remove_tab(id, cx);
+        self.refocus(window, cx);
+    }
+
+    fn has_pending_changes(&self, cx: &gpui::App) -> bool {
+        self.documents.pending().is_some()
+            || self.panels.read(cx).is_dirty()
+            || self.tabs.iter().any(|t| t.session.read(cx).dirty(cx))
     }
 
     fn allow_close(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
@@ -399,10 +425,10 @@ impl Workspace {
                 self.activate(id, window, cx);
             }
             self.notice = Some("Save or discard your local file edits before quitting.".into());
-        } else if self.panels.read(cx).is_dirty()
-            || self.tabs.iter().any(|t| t.session.read(cx).dirty(cx))
-        {
-            self.notice = Some("Finish saving or discard pending edits before quitting.".into());
+        } else if self.has_pending_changes(cx) {
+            self.notice = Some(
+                "Finish file operations and save or discard pending edits before quitting.".into(),
+            );
         } else if self.tabs.is_empty() {
             return true;
         } else {
@@ -420,6 +446,12 @@ impl Workspace {
     }
 
     pub(crate) fn confirm_quit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // A pending picker or another window can change state after a dialog opens.
+        if !self.detached.is_empty() || self.opening.is_some() || self.has_pending_changes(cx) {
+            self.dismiss(window, cx);
+            self.request_close(window, cx);
+            return;
+        }
         self.save_task = None;
         if self.dialog != Some(Dialog::SaveFailed)
             && let Err(error) = snapshot::save(&self.snapshot(cx))

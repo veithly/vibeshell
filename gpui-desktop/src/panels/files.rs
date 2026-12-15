@@ -13,6 +13,9 @@ use vibeshell_native_core::{
     Sftp, SftpCommand as Command, SftpEntry as Entry, SftpResponse as Response,
 };
 
+mod transfers;
+use transfers::{Direction, Plan};
+
 #[derive(Default)]
 pub(super) struct Files {
     generation: u64,
@@ -20,7 +23,9 @@ pub(super) struct Files {
     session: Option<Sftp>,
     location: String,
     entries: Vec<Entry>,
-    selected: Option<usize>,
+    selected: std::collections::BTreeSet<usize>,
+    running: Option<transfers::Running>,
+    report: Option<transfers::Report>,
     busy: Option<&'static str>,
     notice: Option<Result<String, String>>,
     prompt: Option<Prompt>,
@@ -39,7 +44,7 @@ enum Prompt {
     Mkdir(Entity<InputState>),
     Rename(Entry, Entity<InputState>),
     Delete(Entry),
-    Upload(PathBuf, String),
+    Transfer(Plan),
     Save,
     Discard,
 }
@@ -50,7 +55,7 @@ impl Files {
     }
 
     pub(super) fn clear_selection(&mut self) {
-        self.selected = None;
+        self.selected.clear();
     }
 
     pub(super) fn set_wrap(&self, wrap: bool, window: &mut Window, cx: &mut Context<Panels>) {
@@ -64,7 +69,14 @@ impl Files {
     }
 
     fn selected(&self) -> Option<&Entry> {
-        self.entries.get(self.selected?)
+        if self.selected.len() != 1 {
+            return None;
+        }
+        self.entries.get(*self.selected.first()?)
+    }
+
+    pub(super) fn busy(&self) -> bool {
+        self.busy.is_some()
     }
 
     fn ready(&self) -> bool {
@@ -92,6 +104,9 @@ impl Panels {
     ) -> bool {
         if self.files.id == session_id && self.files.session.is_some() == sftp.is_some() {
             return true;
+        }
+        if self.files.busy() {
+            return false;
         }
         if self.files.dirty() {
             self.request_discard(cx);
@@ -193,7 +208,7 @@ impl Panels {
                 };
                 this.files.location = cwd;
                 this.files.entries = entries;
-                this.files.selected = None;
+                this.files.clear_selection();
                 this.files.prompt = None;
             },
         );
@@ -321,34 +336,14 @@ impl Panels {
         );
     }
 
-    fn offer_upload(&mut self, paths: &[PathBuf], cx: &mut Context<Self>) {
-        if !self.files.ready() || self.files.document.is_some() {
-            return;
-        }
-        let [local] = paths else {
-            return self.fail("Select a single file to upload.", cx);
-        };
-        let Some(name) = local.file_name().and_then(|n| n.to_str()) else {
-            return self.fail("Select a file with a UTF-8 name.", cx);
-        };
-        match self.files.target(name) {
-            Ok(remote) => {
-                self.files.prompt = Some(Prompt::Upload(local.clone(), remote));
-                self.files.notice = None;
-            }
-            Err(error) => self.fail(error, cx),
-        }
-        cx.notify();
-    }
-
     fn upload(&mut self, cx: &mut Context<Self>) {
         let generation = self.files.generation;
         self.files.busy = Some("Selecting a file…");
         let picker = cx.prompt_for_paths(PathPromptOptions {
             files: true,
             directories: false,
-            multiple: false,
-            prompt: Some("Choose file".into()),
+            multiple: true,
+            prompt: Some("Choose files".into()),
         });
         cx.spawn(async move |this, cx| {
             let picked = picker.await;
@@ -390,18 +385,7 @@ impl Panels {
                 }
                 this.files.busy = None;
                 match picked {
-                    Ok(Ok(Some(local))) => this.request(
-                        "Downloading…",
-                        Command::Download { remote, local },
-                        cx,
-                        |this, result, cx| {
-                            if matches!(result, Response::Done) {
-                                this.files.notice = Some(Ok("Download complete.".into()));
-                            } else {
-                                this.fail("Unexpected download response.", cx);
-                            }
-                        },
-                    ),
+                    Ok(Ok(Some(local))) => this.one_download(local, remote, cx),
                     Ok(Ok(None)) => (),
                     _ => this.fail("The system save dialog is unavailable.", cx),
                 }
@@ -439,10 +423,12 @@ impl Panels {
             } else {
                 Command::RemoveFile(entry.path.clone())
             }),
-            Prompt::Upload(local, remote) => Ok(Command::Upload {
-                local: local.clone(),
-                remote: remote.clone(),
-            }),
+            Prompt::Transfer(_) => {
+                if let Some(Prompt::Transfer(plan)) = self.files.prompt.take() {
+                    self.start_batch(plan, cx);
+                }
+                return;
+            }
             Prompt::Save => {
                 self.files.prompt = None;
                 return self.save(cx);
@@ -505,9 +491,13 @@ impl Panels {
             Prompt::Path(field) => ("Go to directory".into(), "Go", Some(field)),
             Prompt::Mkdir(field) => ("Folder name".into(), "Create", Some(field)),
             Prompt::Rename(_, field) => ("New name".into(), "Apply", Some(field)),
-            Prompt::Upload(local, remote) => (
-                format!("Copy {} to {}?", local.display(), remote),
-                "Confirm upload",
+            Prompt::Transfer(plan) => (
+                plan.review(),
+                if plan.direction == Direction::Upload {
+                    "Confirm upload"
+                } else {
+                    "Confirm download"
+                },
                 None,
             ),
         };
@@ -674,6 +664,27 @@ impl Panels {
     // put a different file under the pointer between two clicks.
     fn selection_controls(&self, p: Palette, cx: &mut Context<Self>) -> Div {
         let mut controls = row().flex_none().min_h(px(28.));
+        if self.files.selected.len() > 1 {
+            let files = self
+                .files
+                .selected
+                .iter()
+                .filter(|&&i| !self.files.entries[i].is_dir)
+                .count();
+            return controls
+                .child(format!(
+                    "{} selected · {files} files",
+                    self.files.selected.len()
+                ))
+                .when(files > 0, |bar| {
+                    bar.child(button(cx, p, "Download files", |this, _, cx| {
+                        this.download_selection(cx)
+                    }))
+                })
+                .child(button(cx, p, "Clear selection", |this, _, _| {
+                    this.files.clear_selection()
+                }));
+        }
         if let Some(entry) = self.files.selected() {
             controls = controls
                 .child(
@@ -705,7 +716,7 @@ impl Panels {
             controls = controls
                 .text_size(px(12.))
                 .text_color(p.fg_dark)
-                .child("Double-click to open · Drop a file to upload");
+                .child("Double-click to open · Ctrl/⌘-click to select files");
         }
         controls
     }
@@ -784,6 +795,7 @@ impl Panels {
                                 Some(
                                     div()
                                         .id(("file", index))
+                                        .debug_selector(move || format!("files-row-{index}"))
                                         .w_full()
                                         .h(px(29.))
                                         .px(px(8.))
@@ -793,7 +805,9 @@ impl Panels {
                                         .items_center()
                                         .rounded_md()
                                         .cursor_pointer()
-                                        .when(Some(index) == this.files.selected, |r| r.bg(p.bg_hl))
+                                        .when(this.files.selected.contains(&index), |r| {
+                                            r.bg(p.bg_hl)
+                                        })
                                         .hover(move |r| r.bg(p.bg_hl))
                                         .child(
                                             div()
@@ -813,8 +827,22 @@ impl Panels {
                                         .on_click(cx.listener(
                                             move |this, event: &gpui::ClickEvent, _, cx| {
                                                 if this.files.ready() {
-                                                    let same = this.files.selected == Some(index);
-                                                    this.files.selected = Some(index);
+                                                    let modifiers = event.modifiers();
+                                                    let toggle =
+                                                        modifiers.platform || modifiers.control;
+                                                    let same = !toggle
+                                                        && this.files.selected.len() == 1
+                                                        && this.files.selected.contains(&index);
+                                                    if toggle
+                                                        && this.files.selected.contains(&index)
+                                                    {
+                                                        this.files.selected.remove(&index);
+                                                    } else {
+                                                        if !toggle {
+                                                            this.files.clear_selection();
+                                                        }
+                                                        this.files.selected.insert(index);
+                                                    }
                                                     this.files.notice = None;
                                                     if same && event.click_count() == 2 {
                                                         this.open(cx);
@@ -857,8 +885,13 @@ impl Panels {
                     .child("Open a connected session to browse files."),
             );
         }
+        if self.files.report.is_some() {
+            body = body.child(self.transfer_view(p, cx));
+        }
         if let Some(busy) = self.files.busy {
-            body = body.child(div().flex_none().text_color(p.fg_dark).child(busy));
+            if self.files.running.is_none() {
+                body = body.child(div().flex_none().text_color(p.fg_dark).child(busy));
+            }
         } else if self.files.prompt.is_some() {
             body = body.child(self.prompt_view(p, cx));
         }

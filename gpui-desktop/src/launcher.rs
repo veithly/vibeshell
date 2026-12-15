@@ -381,8 +381,7 @@ impl Workspace {
                                         }
                                     }
                                     Dialog::Close(id) => {
-                                        this.remove_tab(id, cx);
-                                        this.dismiss(window, cx);
+                                        this.confirm_close(id, window, cx);
                                     }
                                     Dialog::Quit | Dialog::SaveFailed => {
                                         this.confirm_quit(window, cx)

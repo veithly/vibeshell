@@ -182,16 +182,19 @@ impl Panels {
     }
 
     pub fn is_dirty(&self) -> bool {
-        self.files.dirty() || self.saving_profile()
+        self.files.busy() || self.files.dirty() || self.saving_profile()
     }
 
     fn close(&mut self, cx: &mut Context<Self>) {
         if self.saving_profile() {
             return;
         }
-        if self.files.dirty() {
+        if self.files.busy() || self.files.dirty() {
             self.page = Page::Files;
+            // While a transfer is running the panel owns its cancel button.
+            // Don't turn Close into an implicit cancel or lose its result.
             self.request_discard(cx);
+            cx.notify();
             return;
         }
         self.profile = None;
