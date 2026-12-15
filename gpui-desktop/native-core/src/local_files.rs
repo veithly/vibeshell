@@ -1,7 +1,7 @@
 //! Local counterpart of the SFTP panel, only for an identified local PTY.
 //! Block path manipulation across refreshes: edits apply only to a single
 //! named child of the last successfully listed directory.
-use crate::files::{SftpCommand, SftpEntry, SftpResponse, EDIT_LIMIT};
+use crate::files::{SftpCommand, SftpEntry, SftpResponse, Transfer, EDIT_LIMIT};
 use anyhow::{anyhow, ensure, Result};
 use std::{
     fs,
@@ -59,23 +59,11 @@ fn regular_file(path: &Path) -> Result<fs::Metadata> {
     Ok(stat)
 }
 
-fn copy(source: &Path, target: &Path) -> Result<()> {
-    let size = regular_file(source)?.len();
-    let parent = target
-        .parent()
-        .ok_or_else(|| anyhow!("Missing destination directory"))?;
-    let mut output = tempfile::NamedTempFile::new_in(parent)?;
-    let copied = std::io::copy(&mut fs::File::open(source)?, &mut output)?;
-    ensure!(size == copied, "Source changed during copy");
-    output.flush()?;
-    output.persist_noclobber(target)?;
-    Ok(())
-}
-
 pub(super) fn execute(
     command: SftpCommand,
     cwd: &Mutex<Option<String>>,
     start: Option<String>,
+    transfer: &Transfer,
 ) -> Result<SftpResponse> {
     let mut location = cwd
         .lock()
@@ -192,8 +180,8 @@ pub(super) fn execute(
             }
             fs::rename(child(&from)?, target)?;
         }
-        SftpCommand::Upload { local, remote } => copy(&local, &child(&remote)?)?,
-        SftpCommand::Download { remote, local } => copy(&child(&remote)?, &local)?,
+        SftpCommand::Upload { local, remote } => transfer.local_copy(&local, &child(&remote)?)?,
+        SftpCommand::Download { remote, local } => transfer.local_copy(&child(&remote)?, &local)?,
     }
     Ok(SftpResponse::Done)
 }
@@ -205,7 +193,7 @@ mod tests {
     fn local_panel_is_scoped_to_last_directory_and_wont_clobber() {
         let temp = tempfile::tempdir().unwrap();
         let cwd = Mutex::new(None);
-        let run = |command| execute(command, &cwd, None);
+        let run = |command| execute(command, &cwd, None, &Transfer::default());
         let path = temp.path().join("hello.txt");
         fs::write(&path, "hello").unwrap();
         run(SftpCommand::List(name(temp.path()).unwrap())).unwrap();

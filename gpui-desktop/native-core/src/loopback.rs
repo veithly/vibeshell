@@ -29,6 +29,9 @@ use std::time::Duration;
 #[cfg(test)]
 const WAIT: Duration = Duration::from_secs(12);
 
+#[cfg(test)]
+mod transfers;
+
 #[derive(Clone)]
 struct Fixture {
     auth: Arc<AtomicUsize>,
@@ -227,8 +230,13 @@ impl russh_sftp::server::Handler for MemoryFiles {
         id: u32,
         path: String,
         flags: OpenFlags,
-        _: FileAttributes,
+        attrs: FileAttributes,
     ) -> Result<Handle, StatusCode> {
+        if path.contains("/.vibeshell-") {
+            assert!(flags.contains(OpenFlags::CREATE | OpenFlags::EXCLUDE | OpenFlags::WRITE));
+            assert!(!flags.contains(OpenFlags::TRUNCATE));
+            assert_eq!(attrs.permissions, Some(0o600));
+        }
         if flags.contains(OpenFlags::EXCLUDE) && self.files.contains_key(&path) {
             return Err(StatusCode::Failure);
         }
@@ -249,8 +257,11 @@ impl russh_sftp::server::Handler for MemoryFiles {
         bytes: Vec<u8>,
     ) -> Result<Status, StatusCode> {
         let file = self.files.get_mut(&path).ok_or(StatusCode::NoSuchFile)?;
-        if file.len() as u64 != offset {
+        if file.len() as u64 != offset || (offset > 0 && path.starts_with("/fail-write/")) {
             return Err(StatusCode::Failure);
+        }
+        if offset > 0 && path.starts_with("/slow/") {
+            tokio::time::sleep(std::time::Duration::from_millis(150)).await;
         }
         file.extend_from_slice(&bytes);
         Ok(success(id))
@@ -272,7 +283,66 @@ impl russh_sftp::server::Handler for MemoryFiles {
             data: file[start..(start + len as usize).min(file.len())].to_vec(),
         })
     }
-    async fn close(&mut self, id: u32, _: String) -> Result<Status, StatusCode> {
+    async fn close(&mut self, id: u32, path: String) -> Result<Status, StatusCode> {
+        if path.starts_with("/fail-close/") {
+            return Err(StatusCode::Failure);
+        }
+        if path.starts_with("/truncate/") {
+            self.files.get_mut(&path).unwrap().pop();
+        }
+        Ok(success(id))
+    }
+
+    async fn lstat(
+        &mut self,
+        id: u32,
+        path: String,
+    ) -> Result<russh_sftp::protocol::Attrs, StatusCode> {
+        let file = self.files.get(&path).ok_or(StatusCode::NoSuchFile)?;
+        let mut attrs = FileAttributes::empty();
+        attrs.set_regular(true);
+        attrs.size = Some(file.len() as u64);
+        Ok(russh_sftp::protocol::Attrs { id, attrs })
+    }
+
+    async fn fstat(
+        &mut self,
+        id: u32,
+        path: String,
+    ) -> Result<russh_sftp::protocol::Attrs, StatusCode> {
+        let mut stat = self.lstat(id, path.clone()).await?;
+        if path.starts_with("/short-download/") {
+            stat.attrs.size = Some(stat.attrs.len() + 1);
+        }
+        Ok(stat)
+    }
+
+    async fn remove(&mut self, id: u32, path: String) -> Result<Status, StatusCode> {
+        if path.starts_with("/cleanup-denied/") {
+            return Err(StatusCode::PermissionDenied);
+        }
+        self.files.remove(&path).ok_or(StatusCode::NoSuchFile)?;
+        Ok(success(id))
+    }
+
+    async fn rename(&mut self, id: u32, from: String, to: String) -> Result<Status, StatusCode> {
+        assert_eq!(
+            from.rsplit_once('/').unwrap().0,
+            to.rsplit_once('/').unwrap().0
+        );
+        if to.starts_with("/race/") {
+            // Another client wins after the last LSTAT.
+            self.files.insert(to.clone(), b"other client".to_vec());
+        }
+        if self.files.contains_key(&to) || to.starts_with("/cleanup-denied/") {
+            return Err(StatusCode::Failure);
+        }
+        let data = self.files.remove(&from).ok_or(StatusCode::NoSuchFile)?;
+        self.files.insert(to.clone(), data);
+        if to.starts_with("/unconfirmed/") {
+            // A completed operation without a successful acknowledgement.
+            return Err(StatusCode::Failure);
+        }
         Ok(success(id))
     }
     async fn realpath(&mut self, id: u32, _: String) -> Result<Name, StatusCode> {

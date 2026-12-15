@@ -9,10 +9,8 @@ use crate::sftp::helpers::{
     WriteRemoteFileOptions,
 };
 use anyhow::{anyhow, ensure, Result};
-use russh_sftp::{
-    client::{error::Error, SftpSession},
-    protocol::{OpenFlags, StatusCode},
-};
+use russh_sftp::client::SftpSession;
+mod transfer;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::{
     path::PathBuf,
@@ -22,6 +20,7 @@ use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     sync::mpsc as queue,
 };
+pub use transfer::Transfer;
 
 pub(super) const EDIT_LIMIT: usize = 1024 * 1024;
 
@@ -55,7 +54,7 @@ pub enum SftpResponse {
 }
 
 type Response = Result<SftpResponse, String>;
-type Request = (SftpCommand, mpsc::Sender<Response>);
+type Request = (SftpCommand, mpsc::Sender<Response>, Transfer);
 
 #[derive(Clone)]
 pub struct Sftp {
@@ -86,7 +85,7 @@ impl Backend {
             if let Some(shell) = shells.get_session(&id).await {
                 local.store(true, Ordering::Release);
                 let start = shell.get_info().await.cwd;
-                while let Some((command, reply)) = queue.recv().await {
+                while let Some((command, reply, transfer)) = queue.recv().await {
                     if shells.get_session(&id).await.is_none()
                         || shell.get_state().await != LocalShellState::Running
                     {
@@ -96,7 +95,7 @@ impl Backend {
                     let cwd = cwd.clone();
                     let start = start.clone();
                     let result = tokio::task::spawn_blocking(move || {
-                        crate::local_files::execute(command, &cwd, start)
+                        crate::local_files::execute(command, &cwd, start, &transfer)
                     })
                     .await;
                     let _ = reply.send(
@@ -108,7 +107,7 @@ impl Backend {
                 return;
             }
             let mut channel = None;
-            while let Some((command, reply)) = queue.recv().await {
+            while let Some((command, reply, transfer)) = queue.recv().await {
                 let result = async {
                     let session = sessions
                         .get(&id)
@@ -122,7 +121,7 @@ impl Backend {
                         Some(active) => active,
                         None => channel.insert(session.open_sftp_session().await?),
                     };
-                    let response = execute(sftp, command, &cwd).await?;
+                    let response = execute(sftp, command, &cwd, &transfer).await?;
                     session.mark_activity().await;
                     Ok::<_, anyhow::Error>(response)
                 }
@@ -148,9 +147,31 @@ impl Sftp {
     }
 
     pub fn request(&self, command: SftpCommand) -> Result<mpsc::Receiver<Response>, String> {
+        self.send(command, Transfer::default())
+    }
+
+    pub fn transfer(
+        &self,
+        command: SftpCommand,
+    ) -> Result<(mpsc::Receiver<Response>, Transfer), String> {
+        if !matches!(
+            command,
+            SftpCommand::Upload { .. } | SftpCommand::Download { .. }
+        ) {
+            return Err("Expected an upload or download".into());
+        }
+        let control = Transfer::default();
+        Ok((self.send(command, control.clone())?, control))
+    }
+
+    fn send(
+        &self,
+        command: SftpCommand,
+        transfer: Transfer,
+    ) -> Result<mpsc::Receiver<Response>, String> {
         let (reply, result) = mpsc::channel();
         self.sender
-            .try_send((command, reply))
+            .try_send((command, reply, transfer))
             .map_err(|e| e.to_string())?;
         Ok(result)
     }
@@ -160,6 +181,7 @@ async fn execute(
     sftp: &SftpSession,
     command: SftpCommand,
     cwd: &Mutex<Option<String>>,
+    transfer: &Transfer,
 ) -> Result<SftpResponse> {
     match command {
         SftpCommand::List(path) => {
@@ -231,38 +253,15 @@ async fn execute(
         SftpCommand::RemoveFile(path) => sftp.remove_file(path).await?,
         SftpCommand::Rmdir(path) => sftp.remove_dir(path).await?,
         SftpCommand::Rename { from, to } => {
-            match sftp.symlink_metadata(&to).await {
-                Ok(_) => anyhow::bail!("Destination exists"),
-                Err(Error::Status(status)) if status.status_code == StatusCode::NoSuchFile => {}
-                Err(e) => return Err(e.into()),
-            }
+            transfer::ensure_absent(sftp, &to).await?;
             // Standard SFTP v3 RENAME, not the replacing posix-rename extension.
             sftp.rename(from, to).await?;
         }
         SftpCommand::Upload { local, remote } => {
-            let mut source = tokio::fs::File::open(local).await?;
-            let stat = source.metadata().await?;
-            ensure!(stat.is_file(), "Select a regular file");
-            let flags = OpenFlags::CREATE | OpenFlags::EXCLUDE | OpenFlags::WRITE;
-            let mut target = sftp.open_with_flags(remote, flags).await?;
-            let copied = tokio::io::copy(&mut source, &mut target).await?;
-            target.shutdown().await?;
-            ensure!(copied == stat.len(), "Source changed during upload");
+            transfer.upload(sftp, &local, &remote).await?;
         }
         SftpCommand::Download { remote, local } => {
-            let mut source = sftp.open(remote).await?;
-            let expected = source.metadata().await.ok().and_then(|m| m.size);
-            let parent = local
-                .parent()
-                .ok_or_else(|| anyhow!("Missing destination directory"))?;
-            let partial = tempfile::NamedTempFile::new_in(parent)?;
-            let mut target = tokio::fs::File::from_std(partial.reopen()?);
-            let copied = tokio::io::copy(&mut source, &mut target).await?;
-            target.flush().await?;
-            drop(target);
-            source.shutdown().await?;
-            ensure!(expected.is_none_or(|n| n == copied), "Incomplete download");
-            partial.persist_noclobber(local)?;
+            transfer.download(sftp, &remote, &local).await?;
         }
     }
     Ok(SftpResponse::Done)
