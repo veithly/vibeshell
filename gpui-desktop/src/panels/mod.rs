@@ -217,7 +217,7 @@ impl Render for Panels {
             .flex_col()
             .overflow_hidden()
             .text_size(px(13.))
-            .bg(p.bg)
+            .bg(crate::material::current(cx).panel(p))
             .text_color(p.fg)
             .child(
                 row()

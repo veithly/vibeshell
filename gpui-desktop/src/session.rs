@@ -256,8 +256,7 @@ impl Render for Session {
             .size_full()
             .flex()
             .flex_col()
-            .overflow_hidden()
-            .bg(p.bg);
+            .overflow_hidden();
         if let Some(text) = status {
             view = view.child(
                 div()
@@ -282,6 +281,7 @@ impl Render for Session {
                     div()
                         .flex_1()
                         .min_w_0()
+                        .bg(crate::material::current(cx).terminal(p))
                         .p(px(8.))
                         .overflow_hidden()
                         .child(self.terminal.clone()),

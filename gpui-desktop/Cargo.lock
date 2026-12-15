@@ -8136,6 +8136,7 @@ dependencies = [
  "serde_json",
  "vibeshell-native-core",
  "vt100",
+ "windows-version",
 ]
 
 [[package]]

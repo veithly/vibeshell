@@ -20,6 +20,7 @@ impl Workspace {
     ) -> Self {
         let focus = cx.focus_handle();
         focus.focus(window, cx);
+        crate::material::observe(window, cx);
         let panels = cx.new(Panels::new);
         cx.observe_global::<crate::terminal::Preferences>(|_, cx| cx.notify())
             .detach();
@@ -475,7 +476,7 @@ impl Render for Workspace {
         let mut frame = chrome::frame(cx)
             .track_focus(&self.focus)
             .text_size(px(14.))
-            .bg(p.bg)
+            .bg(crate::material::current(cx).root(p))
             .text_color(p.fg)
             .capture_key_down(cx.listener(Self::keys))
             .on_mouse_move(cx.listener(Self::pointer_moved))

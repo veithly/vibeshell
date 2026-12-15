@@ -5,6 +5,7 @@ mod docking;
 mod icon;
 mod launcher;
 mod layout;
+mod material;
 mod panels;
 mod session;
 mod snapshot;

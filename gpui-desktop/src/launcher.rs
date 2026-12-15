@@ -285,11 +285,12 @@ impl Workspace {
     }
 
     pub(crate) fn modal(&self, dialog: Dialog, p: Palette, cx: &mut Context<Self>) -> Div {
+        let material = crate::material::current(cx);
         let backdrop = div()
             .absolute()
             .inset_0()
             .occlude()
-            .bg(gpui::black().opacity(0.52))
+            .bg(p.bg_dark.opacity(0.36))
             .flex()
             .items_center()
             .justify_center();
@@ -297,7 +298,11 @@ impl Workspace {
             .flex()
             .flex_col()
             .rounded_lg()
-            .bg(p.bg)
+            .bg(material.floating(
+                p,
+                !self.tabs.is_empty(),
+                matches!(dialog, Dialog::AddProfile | Dialog::Settings),
+            ))
             .overflow_hidden()
             .border_1()
             .border_color(p.bg_hl)

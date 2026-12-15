@@ -13,6 +13,7 @@ pub const HEIGHT: f32 = 48.;
 pub fn options(cx: &App) -> WindowOptions {
     let bounds = Bounds::centered(None, size(px(1200.), px(800.)), cx);
     WindowOptions {
+        window_background: crate::material::current(cx).background(),
         window_bounds: Some(WindowBounds::Windowed(bounds)),
         window_min_size: Some(size(px(800.), px(600.))),
         titlebar: Some(TitlebarOptions {

@@ -279,7 +279,7 @@ impl Workspace {
             .flex_none()
             .flex()
             .items_center()
-            .bg(p.bg_dark)
+            .bg(crate::material::current(cx).chrome(p))
             .border_b_1()
             .border_color(p.bg_hl)
             .child(chrome::gutter(cx).w(px(
@@ -437,9 +437,11 @@ impl Workspace {
             let tree = self.groups[group].root();
             area.child(self.render_node(tree, vec![], group, p, cx))
         } else if self.owner.is_some() {
-            area.child("Moving session…")
+            area.bg(crate::material::current(cx).panel(p))
+                .child("Moving session…")
         } else {
-            area.flex_col()
+            area.bg(crate::material::current(cx).panel(p))
+                .flex_col()
                 .gap_3()
                 .text_color(p.fg_dark)
                 .child("To return a detached tab, use Return to main window in its toolbar.")
