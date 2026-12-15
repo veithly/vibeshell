@@ -1952,6 +1952,74 @@ impl Database {
         Ok(())
     }
 
+    /// Isolated desktop callers reject stale edits instead of replacing a
+    /// concurrent update or re-creating a row that another window removed.
+    pub fn database_connection_replace(
+        &self,
+        entry: &DatabaseConnection,
+        revision: Option<i64>,
+    ) -> Result<bool> {
+        let conn = self.conn.lock().unwrap();
+        let count = if let Some(revision) = revision {
+            conn.execute(
+                "UPDATE database_connections SET name=?1, engine=?2, host=?3, port=?4, \
+                 username=?5, password_encrypted=?6, default_database=?7, updated_at=?8 \
+                 WHERE id=?9 AND updated_at=?10",
+                rusqlite::params![
+                    entry.name,
+                    entry.engine,
+                    entry.host,
+                    entry.port,
+                    entry.username,
+                    entry.password_encrypted,
+                    entry.default_database,
+                    entry.updated_at,
+                    entry.id,
+                    revision
+                ],
+            )?
+        } else {
+            conn.execute(
+                "INSERT INTO database_connections (id, name, engine, host, port, username, \
+                 password_encrypted, default_database, created_at, updated_at, last_connected_at) \
+                 VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,NULL) ON CONFLICT(id) DO NOTHING",
+                rusqlite::params![
+                    entry.id,
+                    entry.name,
+                    entry.engine,
+                    entry.host,
+                    entry.port,
+                    entry.username,
+                    entry.password_encrypted,
+                    entry.default_database,
+                    entry.created_at,
+                    entry.updated_at
+                ],
+            )?
+        };
+        Ok(count == 1)
+    }
+
+    pub fn database_connection_delete_if_current(&self, id: &str, revision: i64) -> Result<bool> {
+        let conn = self.conn.lock().unwrap();
+        Ok(conn.execute(
+            "DELETE FROM database_connections WHERE id=?1 AND updated_at=?2",
+            rusqlite::params![id, revision],
+        )? == 1)
+    }
+
+    pub fn database_connection_encrypted_example(&self) -> Result<Option<String>> {
+        let conn = self.conn.lock().unwrap();
+        Ok(conn
+            .query_row(
+                "SELECT password_encrypted FROM database_connections \
+             WHERE length(password_encrypted) > 0 ORDER BY id LIMIT 1",
+                [],
+                |row| row.get(0),
+            )
+            .optional()?)
+    }
+
     pub fn database_connection_touch(&self, id: &str, connected_at: i64) -> Result<()> {
         let conn = self.conn.lock().unwrap();
         conn.execute(

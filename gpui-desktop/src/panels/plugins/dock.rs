@@ -55,6 +55,10 @@ impl Plugins {
 
     pub(in crate::panels) fn suspend(&mut self) {
         self.cancel_review();
+        if self.db_profiles.open {
+            self.db_profiles = Default::default();
+            self.generation = self.generation.wrapping_add(1);
+        }
         self.dock.cancel_drag();
         // An already dispatched action may complete remotely. Discard its
         // response; it cannot repaint a hidden pane or cause another request.
@@ -71,21 +75,35 @@ impl Workspace {
     /// Includes still-rendered *inactive* split panes. is_rendered alone
     /// cannot detect a change of foreground session.
     pub(crate) fn suspend_hidden_plugins(&self, hidden: bool, cx: &mut App) {
+        // The launcher catalog also uses a Panels entity. Escape and another
+        // modal can unmount it without going through Panels::close.
+        if (hidden || self.dialog != Some(crate::Dialog::Settings))
+            && self.panels.read(cx).plugins.db_profiles.open
+        {
+            self.panels.update(cx, |p, cx| {
+                p.plugins.suspend();
+                cx.notify();
+            });
+        }
         for tab in &self.tabs {
-            if !hidden && Some(tab.id) == self.active {
-                continue;
-            }
             let session = tab.session.read(cx);
             if session.panel != Some(Page::Plugins) {
                 continue;
             }
             let panel = session.panels.clone();
             let s = &panel.read(cx).plugins;
+            if !hidden
+                && Some(tab.id) == self.active
+                && !(s.db_profiles.open && self.dialog.is_some())
+            {
+                continue;
+            }
             if s.monitor.is_some()
                 || s.prompt.is_some()
                 || s.busy.is_some()
                 || s.snapshot.is_some()
                 || s.dock.drag.is_some()
+                || s.db_profiles.open
             {
                 panel.update(cx, |p, cx| {
                     p.plugins.suspend();

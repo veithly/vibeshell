@@ -163,6 +163,14 @@ impl Crypto {
     }
 
     fn from_key_files(app_dir: &std::path::Path, prefix: &str) -> Result<Self> {
+        Self::from_profile_key_files(app_dir, prefix, true)
+    }
+
+    pub(crate) fn from_profile_key_files(
+        app_dir: &std::path::Path,
+        prefix: &str,
+        allow_create: bool,
+    ) -> Result<Self> {
         use std::fs::OpenOptions;
         use std::io::{ErrorKind, Write};
 
@@ -186,7 +194,8 @@ impl Crypto {
         ) {
             (Ok(key), Ok(salt)) => (key, salt),
             (Err(key_error), Err(salt_error))
-                if key_error.kind() == ErrorKind::NotFound
+                if allow_create
+                    && key_error.kind() == ErrorKind::NotFound
                     && salt_error.kind() == ErrorKind::NotFound =>
             {
                 let mut bytes = [0u8; KEY_LEN];

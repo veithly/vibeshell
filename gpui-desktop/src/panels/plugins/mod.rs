@@ -1,6 +1,7 @@
 //! Native marketplace + per-session action panel. All grants are explicit;
 //! browsing, installing and choosing an action never run a command.
 mod dashboards;
+mod db_profiles;
 mod dock;
 mod manifests;
 mod performance;
@@ -43,6 +44,7 @@ pub(super) struct Plugins {
     result: Option<PluginExecutionResult>,
     snapshot: Option<performance::Snapshot>,
     dashboard: dashboards::Dashboard,
+    db_profiles: db_profiles::Profiles,
     dock: dock::Dock,
     monitor: Option<gpui::Task<()>>,
     visibility: Option<gpui::FocusHandle>,
@@ -68,6 +70,7 @@ impl Plugins {
         self.result = None;
         self.snapshot = None;
         self.dashboard = Default::default();
+        self.db_profiles = Default::default();
         self.dock = Default::default();
         self.notice = None;
     }
@@ -505,6 +508,13 @@ impl Panels {
                         ),
                 );
         }
+        if r.enabled && r.source == PluginSource::Builtin && r.manifest.id == "database-inspector" {
+            pane = pane.child(
+                row().child(button(cx, p, "Database profiles", |this, _, _| {
+                    this.open_database_profiles()
+                })),
+            );
+        }
         let can_run = r.enabled
             && self.plugins.target.as_ref().is_some_and(|t| {
                 m.session_types.contains(&if t.local {
@@ -613,6 +623,8 @@ impl Panels {
             ("plugin-busy", pending)
         } else if let Some(Prompt::Import(manifest)) = &self.plugins.prompt {
             ("plugin-import", self.import_review(manifest, p, cx))
+        } else if self.plugins.db_profiles.open {
+            ("database-profiles", self.database_profiles_view(p, cx))
         } else if let Some(r) = self.plugins.record().cloned() {
             if let Some(index) = self.plugins.action {
                 ("plugin-runner", self.action_view(&r, index, p, cx))

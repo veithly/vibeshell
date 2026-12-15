@@ -754,3 +754,64 @@ fn remaining_dashboards_over_ssh_execute_only_reviewed_reads(cx: &mut TestAppCon
     }
     assert_eq!(fixture.auth.load(Ordering::SeqCst), 1);
 }
+
+#[gpui::test]
+fn database_profiles_from_plugin_store_are_local_and_password_never_prefills(
+    cx: &mut TestAppContext,
+) {
+    let tmp = tempfile::tempdir().unwrap();
+    let b = Backend::open_at(tmp.path()).unwrap();
+    let (panel, cx) = setup(cx, &b);
+    cx.simulate_resize(size(px(1200.), px(1050.)));
+    fill(cx, "plugin-search", "database-inspector");
+    click(cx, "plugin-card-database-inspector");
+    click(cx, "Install");
+    click(cx, "Grant and enable");
+    click(cx, "Database profiles");
+    click(cx, "New database profile");
+    fill(cx, "db-field-0", "Fixture profile");
+    fill(cx, "db-field-1", "127.0.0.1");
+    fill(cx, "db-field-3", "tester");
+    fill(cx, "db-field-4", "example");
+    click(cx, "plugin-db-engine-1");
+    click(cx, "plugin-db-secret-1");
+    fill(cx, "db-field-5", " fixture-only 茶 ");
+    click(cx, "Save database profile");
+    wait(cx, "database-notice");
+    cx.read_entity(&panel, |p, _| {
+        assert!(
+            matches!(p.plugins.db_profiles.notice, Some(Ok(_))),
+            "Database fixture failed: {:?}",
+            p.plugins.db_profiles.notice
+        )
+    });
+    assert!(cx.debug_bounds("plugin-db-edit-0").is_some());
+    let saved = &b.database_profiles().unwrap()[0];
+    assert_eq!(saved.port, 3306);
+    assert_eq!(saved.database.as_deref(), Some("example"));
+    assert!(saved.has_password);
+    click(cx, "plugin-db-edit-0");
+    assert!(cx.debug_bounds("db-field-5").is_none());
+    click(cx, "plugin-db-secret-1");
+    fill(cx, "db-field-0", "Should not save");
+    // Merely selecting Replace does not reveal the stored password or
+    // permit an empty replacement to overwrite the ciphertext.
+    click(cx, "Save database profile");
+    wait(cx, "database-notice");
+    assert_eq!(b.database_profiles().unwrap()[0].revision, saved.revision);
+    click(cx, "Cancel edit");
+    click(cx, "plugin-db-edit-0");
+    fill(cx, "db-field-0", "Edited fixture");
+    click(cx, "Save database profile");
+    wait(cx, "plugin-db-edit-0");
+    let current = &b.database_profiles().unwrap()[0];
+    assert_eq!(current.name, "Edited fixture");
+    assert!(current.has_password);
+    click(cx, "plugin-db-remove-0");
+    click(cx, "Cancel removal");
+    assert_eq!(b.database_profiles().unwrap().len(), 1);
+    click(cx, "plugin-db-remove-0");
+    click(cx, "Remove profile");
+    wait(cx, "database-notice");
+    assert!(b.database_profiles().unwrap().is_empty());
+}

@@ -78,3 +78,6 @@ pub mod profile_import;
 pub mod profile_edit;
 
 pub mod bridge;
+
+mod db_profiles;
+pub use db_profiles::{DatabaseCredential, DatabaseProfile, DatabaseProfileInput};
