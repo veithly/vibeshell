@@ -493,15 +493,19 @@ impl Workspace {
                         geo.panes.insert(id, b);
                     }))
                     .child(session)
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(move |s, _, _, cx| {
-                            if s.active != Some(id) {
-                                s.active = Some(id);
-                                s.changed(cx);
-                            }
-                        }),
-                    );
+                    // Terminal selection consumes the bubble phase. Record
+                    // the real clicked session first so toolbar actions don't
+                    // target the previously active pane.
+                    .capture_any_mouse_down(cx.listener(move |s, event: &MouseDownEvent, _, cx| {
+                        if event.button == MouseButton::Left
+                            && s.active != Some(id)
+                            && s.dialog.is_none()
+                            && !s.dock.active()
+                        {
+                            s.active = Some(id);
+                            s.changed(cx);
+                        }
+                    }));
                 if let Some(Destination::Split(target, edge)) = self.dock.preview
                     && id == target
                 {
