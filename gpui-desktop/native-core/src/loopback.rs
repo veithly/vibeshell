@@ -167,6 +167,23 @@ impl server::Handler for Peer {
         }
         Ok(())
     }
+    async fn exec_request(
+        &mut self,
+        id: ChannelId,
+        data: &[u8],
+        s: &mut server::Session,
+    ) -> Result<(), Self::Error> {
+        // Protocol fixture only: no command interpreter or process is invoked.
+        if data != b"inert-fixture 'two words'" {
+            return s.channel_failure(id);
+        }
+        s.channel_success(id)?;
+        s.data(id, b"fixture-response".to_vec())?;
+        s.exit_status_request(id, 0)?;
+        s.eof(id)?;
+        s.close(id)
+    }
+
     async fn subsystem_request(
         &mut self,
         id: ChannelId,
@@ -330,6 +347,92 @@ fn serve(
             .unwrap();
     });
     (port, auth, fingerprint)
+}
+
+#[test]
+fn plugin_review_roundtrips_on_its_existing_ssh_transport() {
+    use crate::PluginChange;
+    use serde_json::json;
+    let root = tempfile::tempdir().unwrap();
+    let backend = Backend::open_at(root.path()).unwrap();
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let (port, auth, _) = serve(&rt, None, None);
+    let profile = backend
+        .add_profile(AddServerSpec {
+            name: "plugin-fixture".into(),
+            host: "127.0.0.1".into(),
+            port,
+            username: "fixture".into(),
+            auth_type: "password".into(),
+            credential: Some(" test fixture ".into()),
+            ..Default::default()
+        })
+        .unwrap();
+    let terminal = backend.launch(Target::Saved(profile.id), 80, 24).unwrap();
+    assert!(matches!(next(&terminal), BackendEvent::HostKey { .. }));
+    terminal.trust(true).unwrap();
+    let BackendEvent::Connected { id } = next(&terminal) else {
+        panic!("not connected")
+    };
+    expect_output(&terminal, b"pty:80x24");
+    let manifest = json!({
+        "schemaVersion":1,"id":"example.inert","name":"Test","description":"Protocol fixture",
+        "version":"1.0.0","author":"Test","category":"test","icon":"terminal",
+        "permissions":["remote_exec"],"sessionTypes":["ssh"],
+        "entry":{"type":"commands","actions":[{
+            "id":"echo","name":"Echo","description":"No real program",
+            "program":"inert-fixture","args":["{{input.text}}"],"requiresConfirmation":true,
+            "inputs":[{"id":"text","label":"Text","required":true}]
+        }]}
+    })
+    .to_string();
+    let grant = |json: &str| {
+        let imported = backend.import_plugin(json).unwrap();
+        backend
+            .change_plugin(&imported, PluginChange::Enable(true))
+            .unwrap();
+        backend
+            .plugins()
+            .unwrap()
+            .into_iter()
+            .find(|r| r.manifest.id == "example.inert")
+            .unwrap()
+    };
+    let record = grant(&manifest);
+    let prepare = || {
+        backend
+            .review_plugin(
+                &record,
+                &id,
+                false,
+                "echo",
+                std::collections::BTreeMap::from([("text".into(), json!("two words"))]),
+            )
+            .unwrap()
+    };
+    let review = prepare();
+    assert!(review.guarded());
+    let result = review
+        .run(&backend)
+        .unwrap()
+        .recv_timeout(WAIT)
+        .unwrap()
+        .unwrap();
+    assert_eq!(result.output, "fixture-response");
+    let stale = prepare();
+    grant(&manifest.replace("inert-fixture", "changed-fixture"));
+    assert!(stale
+        .run(&backend)
+        .unwrap()
+        .recv_timeout(WAIT)
+        .unwrap()
+        .unwrap_err()
+        .contains("changed"));
+    assert_eq!(auth.load(Ordering::SeqCst), 1);
+    terminal.send(b"unchanged PTY".to_vec()).unwrap();
+    expect_output(&terminal, b"unchanged PTY");
+    terminal.close().unwrap();
+    assert!(matches!(next(&terminal), BackendEvent::Closed));
 }
 
 #[test]
