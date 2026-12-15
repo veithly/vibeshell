@@ -343,7 +343,16 @@ impl Render for Session {
                     .child(
                         "Check this fingerprint with the server owner before trusting this host.",
                     )
-                    .child(div().p_3().bg(p.bg_dark).rounded_md().child(challenge))
+                    .child(
+                        div()
+                            .id("host-fingerprint")
+                            .role(gpui::Role::Label)
+                            .aria_label(challenge.clone())
+                            .p_3()
+                            .bg(p.bg_dark)
+                            .rounded_md()
+                            .child(challenge),
+                    )
                     .child(
                         div()
                             .flex()

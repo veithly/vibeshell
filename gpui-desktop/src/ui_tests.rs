@@ -330,3 +330,80 @@ fn documents_picker_cancellation_and_shortcuts(cx: &mut TestAppContext) {
         assert_eq!(w.dialog, Some(Dialog::AddProfile))
     });
 }
+
+// Use the test platform to check the cross-window hand-off and retained
+// transports deterministically. This is not an OS pointer-capture test.
+#[gpui::test]
+#[ignore = "starts two local PTYs; requires an isolated desktop profile"]
+fn detached_tab_drag_return(cx: &mut TestAppContext) {
+    use crate::layout::{Axis, Node};
+    use vibeshell_native_core::Target;
+    let data = std::env::var_os("VIBESHELL_GPUI_DATA_DIR").expect("provide a disposable profile");
+    assert!(std::path::Path::new(&data).is_absolute());
+    let (workspace, cx) = workspace(cx);
+    let (main, original, origin) = cx.update(|window, cx| {
+        workspace.update(cx, |view, cx| {
+            for title in ["First", "Second"] {
+                view.launch(title.into(), Target::Local, window, cx);
+            }
+            (
+                window.window_handle(),
+                view.tabs[0].session.entity_id(),
+                window.bounds().origin,
+            )
+        })
+    });
+    cx.run_until_parked();
+    let left = MouseButton::Left;
+    let tab = point(
+        px(if cfg!(target_os = "macos") { 120. } else { 48. }),
+        px(24.),
+    );
+    let outside = point(px(80.), px(-24.));
+    cx.simulate_mouse_down(tab, left, Default::default());
+    cx.simulate_mouse_up(outside, left, Default::default());
+    cx.run_until_parked();
+    let receiver = cx.windows().into_iter().find(|w| *w != main).unwrap();
+    let mut child = VisualTestContext::from_window(receiver, cx);
+    let offset = child.update(|window, cx| {
+        window.simulate_next_frame(cx);
+        window.draw(cx).clear(cx);
+        origin - window.bounds().origin
+    });
+    child.run_until_parked();
+    let middle = offset + point(px(600.), px(400.));
+    let far = offset + point(px(1500.), px(-50.));
+    for cancel in [true, false] {
+        child.simulate_mouse_down(tab, left, Default::default());
+        child.simulate_mouse_move(middle, left, Default::default());
+        if cancel {
+            child.simulate_keystrokes("escape");
+            child.simulate_mouse_up(middle, left, Default::default());
+        } else {
+            // A stale hover must not win over the actual release point.
+            child.simulate_mouse_up(far, left, Default::default());
+        }
+        child.run_until_parked();
+        cx.read_entity(&workspace, |view, _| {
+            assert!(view.detached.contains_key(&1));
+            assert_eq!(view.tabs.len(), 1);
+            assert!(matches!(view.groups[0].root(), Node::Pane(2)));
+        });
+        assert!(cx.windows().contains(&receiver));
+    }
+    child.simulate_mouse_down(tab, left, Default::default());
+    child.simulate_mouse_move(middle, left, Default::default());
+    child.simulate_mouse_up(middle, left, Default::default());
+    child.run_until_parked();
+    cx.read_entity(&workspace, |view, _| {
+        assert_eq!(view.active, Some(1));
+        assert_eq!(view.tabs.len(), 2);
+        assert!(view.detached.is_empty());
+        assert_eq!(view.current().unwrap().entity_id(), original);
+        assert_eq!(view.groups.len(), 1);
+        assert!(matches!(view.groups[0].root(), Node::Split {
+            axis:Axis::Horizontal, first, second, ..
+        } if **first==Node::Pane(2) && **second==Node::Pane(1)));
+    });
+    assert!(!cx.windows().contains(&receiver));
+}

@@ -32,6 +32,22 @@ enum Destination {
     Detach,
 }
 
+/// A return is either a stand-alone tab or a split in the visible group.
+/// Never promote an invalid split to a tab drop.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ReturnZone {
+    Tabs,
+    Pane(PageId, Edge),
+}
+
+// Wayland does not provide cross-window coordinates. Keep native caption
+// movement and the explicit Return action there, as in the old frontend.
+const DRAG_RETURN: bool = cfg!(any(
+    target_os = "macos",
+    windows,
+    all(test, feature = "ui-tests")
+));
+
 enum Gesture {
     Tab {
         source: PageId,
@@ -52,6 +68,8 @@ pub(crate) struct Dock {
     gesture: Option<Gesture>,
     preview: Option<Destination>,
     focus_on_return: bool,
+    parent_window: Option<gpui::AnyWindowHandle>,
+    incoming: Option<(PageId, ReturnZone)>,
 }
 
 impl Dock {
@@ -99,12 +117,16 @@ impl Dock {
     }
 }
 
+fn engaged(delta: Position) -> bool {
+    f32::from(delta.x).hypot(f32::from(delta.y)) >= 5.
+}
+
 fn edge_at(rect: Rect, pos: Position) -> Option<Edge> {
     if rect.size.width <= px(0.) || rect.size.height <= px(0.) || !rect.contains(&pos) {
         return None;
     }
-    let x = (pos.x - rect.left()) / rect.size.width;
-    let y = (pos.y - rect.top()) / rect.size.height;
+    let x = f64::from(f32::from(pos.x - rect.left())) / f64::from(f32::from(rect.size.width));
+    let y = f64::from(f32::from(pos.y - rect.top())) / f64::from(f32::from(rect.size.height));
     [
         (x, Edge::Left),
         (1. - x, Edge::Right),
@@ -113,14 +135,102 @@ fn edge_at(rect: Rect, pos: Position) -> Option<Edge> {
     ]
     .into_iter()
     .min_by(|a, b| a.0.total_cmp(&b.0))
-    .filter(|(distance, _)| *distance <= 0.25)
-    .map(|(_, edge)| edge)
+    // Match sideAt in src/lib/docking.ts, including left/top priority
+    // on exact ties and the right-hand side for middle drops.
+    .map(|(distance, edge)| if distance > 0.3 { Edge::Right } else { edge })
 }
 
 impl Workspace {
+    fn clear_return_preview(&self, cx: &mut Context<Self>) {
+        if let (Some(owner), Some(id)) = (&self.owner, self.active) {
+            let _ = owner.update(cx, |s, cx| {
+                if s.dock.incoming.is_some_and(|(source, _)| source == id) {
+                    s.dock.incoming = None;
+                    cx.notify();
+                }
+            });
+        }
+    }
+
+    /// The screen-space position is live, including the final, possibly
+    /// coalesced mouse-up. GPUI's macOS bounds are display-relative. Never
+    /// compare coordinates from different display spaces or scale factors.
+    fn owner_zone(
+        &self,
+        pos: Position,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> Option<ReturnZone> {
+        let owner = self.owner.as_ref()?;
+        let id = self.active?;
+        let display = window.display(cx)?.id();
+        let absolute = window.bounds().origin + pos;
+        self.dock
+            .parent_window?
+            .update(cx, |_, main, cx| {
+                if !main.is_visible()
+                    || main.display(cx)?.id() != display
+                    || main.scale_factor() != window.scale_factor()
+                {
+                    return None;
+                }
+                let parent = main.root::<Self>()??;
+                if parent.entity_id() != owner.entity_id() {
+                    return None;
+                }
+                let s = parent.read(cx);
+                if s.dialog.is_some()
+                    || s.opening.is_some()
+                    || s.dock.active()
+                    || !s.detached.contains_key(&id)
+                {
+                    return None;
+                }
+                let local = absolute - main.bounds().origin;
+                let size = main.viewport_size();
+                if local.x < px(0.)
+                    || local.y < px(0.)
+                    || local.x >= size.width
+                    || local.y >= size.height
+                {
+                    return None;
+                }
+                if local.y < px(chrome::HEIGHT) || (s.active.is_none() && s.tabs.is_empty()) {
+                    return Some(ReturnZone::Tabs);
+                }
+                let group = s.active_group()?;
+                s.dock
+                    .geometry
+                    .borrow()
+                    .panes
+                    .iter()
+                    .find_map(|(&pane, &rect)| {
+                        if !s.groups[group].root().contains(pane) {
+                            return None;
+                        }
+                        edge_at(rect, local).map(|edge| ReturnZone::Pane(pane, edge))
+                    })
+            })
+            .ok()?
+    }
+
+    fn preview_return(&self, pos: Position, window: &Window, cx: &mut Context<Self>) {
+        let Some(owner) = &self.owner else {
+            return;
+        };
+        let next = self.active.zip(self.owner_zone(pos, window, cx));
+        let _ = owner.update(cx, |s, cx| {
+            if s.dock.incoming != next {
+                s.dock.incoming = next;
+                cx.notify();
+            }
+        });
+    }
+
     pub(crate) fn cancel_gesture(&mut self, cx: &mut Context<Self>) {
         self.window_drag.reset();
         if self.dock.gesture.take().is_some() {
+            self.clear_return_preview(cx);
             self.dock.preview = None;
             cx.notify();
         }
@@ -152,10 +262,14 @@ impl Workspace {
                 moved,
             } => {
                 let delta = mouse.position - *origin;
-                if !*moved && delta.x.abs().max(delta.y.abs()) < px(5.) {
+                if !*moved && !engaged(delta) {
                     return;
                 }
                 *moved = true;
+                if self.owner.is_some() {
+                    self.preview_return(mouse.position, window, cx);
+                    return;
+                }
                 let source = *source;
                 let destination =
                     self.dock
@@ -204,8 +318,17 @@ impl Workspace {
             // The platform can coalesce the last move beyond the content
             // hitbox. Use the actual release point, not just the last hover.
             let delta = mouse.position - origin;
-            if !moved && delta.x.abs().max(delta.y.abs()) < px(5.) {
+            if !moved && !engaged(delta) {
                 self.activate(source, window, cx);
+                return;
+            }
+            if self.owner.is_some() {
+                self.clear_return_preview(cx);
+                if let Some(zone) = self.owner_zone(mouse.position, window, cx)
+                    && self.transfer_to_owner(zone, cx)
+                {
+                    window.remove_window();
+                }
                 return;
             }
             match self
@@ -289,6 +412,9 @@ impl Workspace {
                     8.
                 },
             )));
+        if matches!(self.dock.incoming, Some((_, ReturnZone::Tabs))) {
+            bar = bar.border_color(p.accent).bg(p.accent.opacity(0.18));
+        }
         if !self.tabs.is_empty() || self.documents.ids().next().is_some() {
             let mut rail = div()
                 .id("tabs")
@@ -335,11 +461,12 @@ impl Workspace {
                             .text_ellipsis()
                             .child(session.title.clone()),
                     )
-                    .when(!detached, |d| {
+                    .when(detached && DRAG_RETURN, |d| d.cursor(CursorStyle::OpenHand))
+                    .when(!detached || DRAG_RETURN, |d| {
                         d.on_mouse_down(
                             MouseButton::Left,
                             cx.listener(move |s, mouse: &MouseDownEvent, _, _| {
-                                if s.opening.is_none() {
+                                if s.opening.is_none() && s.dialog.is_none() {
                                     s.dock.gesture = Some(Gesture::Tab {
                                         source: id,
                                         origin: mouse.position,
@@ -460,7 +587,11 @@ impl Workspace {
                 .flex_col()
                 .gap_3()
                 .text_color(p.fg_dark)
-                .child("To return a detached tab, use Return to main window in its toolbar.")
+                .child(if DRAG_RETURN {
+                    "Drag a detached tab here on the same display, or use Return to main window."
+                } else {
+                    "To return a detached tab, use Return to main window in its toolbar."
+                })
                 .child(
                     crate::button("Open a connection", p, true)
                         .on_click(cx.listener(|s, _, w, cx| s.show_launcher(false, w, cx))),
@@ -520,7 +651,13 @@ impl Workspace {
                             }
                         },
                     ));
-                if let Some(Destination::Split(target, edge)) = self.dock.preview
+                let preview = match self.dock.incoming {
+                    Some((_, ReturnZone::Pane(target, edge))) => {
+                        Some(Destination::Split(target, edge))
+                    }
+                    _ => self.dock.preview,
+                };
+                if let Some(Destination::Split(target, edge)) = preview
                     && id == target
                 {
                     let overlay = div()
@@ -613,7 +750,9 @@ impl Workspace {
         self.opening = Some(id);
         let owner = cx.weak_entity();
         let backend = self.backend.clone();
+        let parent_window = window.window_handle();
         let mut options = chrome::options(cx);
+        options.display_id = window.display(cx).map(|d| d.id());
         let bounds = window.bounds();
         let origin = point(bounds.left() + px(32.), bounds.top() + px(32.));
         options.window_bounds = Some(WindowBounds::Windowed(Bounds::new(
@@ -623,6 +762,7 @@ impl Workspace {
         let opening = cx.open_window(options, move |window, cx| {
             let destination =
                 cx.new(|cx| Self::new(backend, Some(owner.clone()), Ok(None), window, cx));
+            destination.update(cx, |s, _| s.dock.parent_window = Some(parent_window));
             let receiver = destination.downgrade();
             // This callback is registered on the receiver itself. An open error,
             // early close or missing source leaves the original entity in place.
@@ -666,6 +806,10 @@ impl Workspace {
     }
 
     pub(crate) fn return_to_owner(&mut self, cx: &mut Context<Self>) -> bool {
+        self.transfer_to_owner(ReturnZone::Tabs, cx)
+    }
+
+    fn transfer_to_owner(&mut self, zone: ReturnZone, cx: &mut Context<Self>) -> bool {
         let Some(parent) = self.owner.clone() else {
             return false;
         };
@@ -676,11 +820,27 @@ impl Workspace {
                     s.opening = None;
                     return true;
                 };
-                if s.detached.remove(&id).is_none() {
+                if !s.detached.contains_key(&id) || s.tabs.iter().any(|t| t.id == id) {
                     return false;
                 }
+                // All fallible checks precede the ownership mutation. A stale
+                // target or full group leaves the child and its PTY intact.
+                match zone {
+                    ReturnZone::Tabs => s.groups.push(single(id)),
+                    ReturnZone::Pane(target, edge) => {
+                        let Some(group) = s.active_group().and_then(|n| s.groups.get_mut(n)) else {
+                            return false;
+                        };
+                        let Ok(plan) = group.plan_add(id, target, edge) else {
+                            return false;
+                        };
+                        if group.commit(plan).is_err() {
+                            return false;
+                        }
+                    }
+                }
+                s.detached.remove(&id);
                 s.tabs.push(Self::make_tab(id, session, cx));
-                s.groups.push(single(id));
                 s.active = Some(id);
                 s.dock.focus_on_return = true;
                 s.changed(cx);
@@ -706,14 +866,23 @@ impl Workspace {
 mod tests {
     use super::*;
     #[test]
-    fn relative_edges_leave_the_middle_untouched() {
+    fn drag_requires_five_points_of_euclidean_travel() {
+        assert!(!engaged(point(px(3.), px(3.))));
+        assert!(engaged(point(px(3.), px(-4.))));
+    }
+
+    #[test]
+    fn relative_edges_and_middle_match_the_original_split_policy() {
         let rect = Bounds::new(point(px(50.), px(100.)), size(px(300.), px(600.)));
         for (x, y, expected) in [
             (51., 350., Some(Edge::Left)),
             (348., 350., Some(Edge::Right)),
             (200., 106., Some(Edge::Top)),
             (200., 690., Some(Edge::Bottom)),
-            (200., 380., None),
+            (200., 380., Some(Edge::Right)),
+            (140., 380., Some(Edge::Left)),
+            (141., 380., Some(Edge::Right)),
+            (125., 250., Some(Edge::Left)),
             (10., 110., None),
         ] {
             assert_eq!(edge_at(rect, point(px(x), px(y))), expected);
