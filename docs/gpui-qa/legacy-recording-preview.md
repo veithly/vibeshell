@@ -11,7 +11,7 @@ GPUI-owned recording validator become more permissive.
 The Tauri reference `0e013b27ed0da8108734660279c6385fcb804996`
 writes raw terminal-output bytes directly under
 `recordings/<session UUID>/<YYYY-MM-DD_HH-MM-SS>.log`. The filename time is
-UTC, rounded to a second. The SQLite row separately records a recording
+UTC, represented as whole seconds. The SQLite row separately records a recording
 UUID, session UUID, server ID, start/end wall time, stored file path, and
 sync status. Its path is a historical hint, not authority to open a file.
 An ordinary export of the **closed recordings directory** therefore supports
@@ -119,3 +119,15 @@ temporary-folder helpers, SHA-256 and vt100:
    history remains independently usable alongside the external read-only
    preview. No native picker, Windows filesystem or live-app equivalence
    claim until those actual gates run separately.
+
+### Executable synthetic acceptance
+
+Run `python3 docs/gpui-qa/test_legacy_recording_fixture.py -v` (Python 3.11+,
+standard library only). It reconstructs the exact legacy recordings table
+and the legacy truncate-on-create sequence in a private temp directory.
+It distinguishes physical file keys from index rows, refuses to project
+`file_path` using an actual SQLite authorizer, and verifies whole-file
+hashes for equal preview-plus-sentinel prefixes and checks the file and
+row caps. This is a **fixture
+model**, not the GPUI legacy scanner: no real-user input, path resolver,
+binary-version rollback, native picker, NTFS or descriptor-race claim.
