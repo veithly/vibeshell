@@ -30,10 +30,29 @@ fn click(cx: &mut VisualTestContext, selector: &'static str) {
     cx.run_until_parked();
 }
 
-#[gpui::test]
-fn ssh_document_tab_save_conflict_and_cancel(cx: &mut TestAppContext) {
-    let fixture = SshFixture::new();
-    let profile = tempfile::tempdir().unwrap();
+const ORIGINAL: &str = "你好\r\n";
+
+fn multi_chunk() -> String {
+    "fixture edit line with bounded width and a newline\n".repeat(690)
+}
+
+fn open_fixture<'a>(
+    cx: &'a mut TestAppContext,
+    fixture: &SshFixture,
+    profile: &tempfile::TempDir,
+    path: &Path,
+) -> (
+    Entity<Workspace>,
+    &'a mut VisualTestContext,
+    vibeshell_native_core::Sftp,
+) {
+    let large;
+    let initial = if path.ends_with("interrupt.txt") {
+        large = multi_chunk();
+        large.as_str()
+    } else {
+        ORIGINAL
+    };
     cx.update(|cx| {
         panels::init(cx);
         cx.set_global(crate::terminal::PreferenceStore(Ok(profile
@@ -71,12 +90,9 @@ fn ssh_document_tab_save_conflict_and_cancel(cx: &mut TestAppContext) {
         })
     });
     click(cx, "toolbar-Files");
-    let tmp = tempfile::tempdir().unwrap();
-    let path = tmp.path().join("draft.md");
-    let initial = "你好\r\n";
-    fs::write(&path, initial).unwrap();
+    fs::write(path, initial).unwrap();
     click(cx, "Upload");
-    cx.simulate_path_prompt_response(|_| Some(vec![path.clone()]));
+    cx.simulate_path_prompt_response(|_| Some(vec![path.to_owned()]));
     cx.run_until_parked();
     click(cx, "Confirm upload");
     click(cx, "files-row-0");
@@ -92,6 +108,16 @@ fn ssh_document_tab_save_conflict_and_cancel(cx: &mut TestAppContext) {
         );
         w.documents.tabs[0].remote.as_ref().unwrap().queue.clone()
     });
+    (workspace, cx, queue)
+}
+
+#[gpui::test]
+fn ssh_document_tab_save_conflict_and_cancel(cx: &mut TestAppContext) {
+    let fixture = SshFixture::new();
+    let profile = tempfile::tempdir().unwrap();
+    let path = profile.path().join("draft.md");
+    let initial = ORIGINAL;
+    let (workspace, cx, queue) = open_fixture(cx, &fixture, &profile, &path);
     let request = |command| {
         queue
             .request(command)
@@ -291,4 +317,220 @@ fn encrypted_local_draft_requires_a_matching_clean_tab(cx: &mut TestAppContext) 
     click(cx, "confirm-draft-delete");
     wait(cx, |_| draft::list(&root).unwrap().is_empty());
     click(cx, "close-drafts");
+}
+
+fn reply(queue: &vibeshell_native_core::Sftp, command: Cmd) -> Result<Reply, String> {
+    queue
+        .request(command)
+        .unwrap()
+        .recv_timeout(Duration::from_secs(10))
+        .unwrap()
+}
+
+#[gpui::test]
+fn second_chunk_failure_keeps_original_and_recoverable_edits(cx: &mut TestAppContext) {
+    let fixture = SshFixture::new();
+    let profile = tempfile::tempdir().unwrap();
+    let (workspace, cx, queue) = open_fixture(
+        cx,
+        &fixture,
+        &profile,
+        &profile.path().join("interrupt.txt"),
+    );
+    let edit = String::from("new prefix");
+    cx.simulate_input(&edit);
+    cx.run_until_parked();
+    click(cx, "save-document");
+    click(cx, "confirm-remote-save");
+    wait(cx, |cx| {
+        cx.read_entity(&workspace, |w, _| !w.documents.tabs[0].saving)
+    });
+    cx.read_entity(&workspace, |w, cx| {
+        let tab = &w.documents.tabs[0];
+        assert!(
+            tab.error
+                .as_deref()
+                .is_some_and(|e| e.contains("Staged edit was not published")),
+            "{:?}",
+            tab.error
+        );
+        assert!(tab.dirty && tab.editor.read(cx).value().contains(&edit));
+        assert!(tab.confirm_remote.is_none());
+    });
+    assert!(
+        matches!(reply(&queue, Cmd::Read("/fixture/interrupt.txt".into())).unwrap(), Reply::Data(bytes) if bytes == multi_chunk().as_bytes())
+    );
+    assert!(
+        matches!(reply(&queue, Cmd::List(".".into())).unwrap(), Reply::Entries(items) if items.len() == 1 && items[0].name == "interrupt.txt")
+    );
+    cx.simulate_keystrokes("ctrl-w");
+    cx.run_until_parked();
+    click(cx, "keep-draft");
+    wait(cx, |cx| {
+        cx.read_entity(&workspace, |w, _| w.documents.tabs.is_empty())
+    });
+    let root = profile.path().join("file-drafts-v1");
+    let records = draft::list(&root).unwrap();
+    assert_eq!(records.len(), 1);
+    assert!(
+        draft::load(&root, records[0].clone())
+            .unwrap()
+            .draft
+            .text
+            .contains(&edit)
+    );
+    assert_eq!(fixture.auth.load(Ordering::SeqCst), 1);
+}
+
+#[gpui::test]
+fn legacy_server_requires_a_distinct_risk_confirmation(cx: &mut TestAppContext) {
+    let fixture = SshFixture::new();
+    let profile = tempfile::tempdir().unwrap();
+    let (workspace, cx, queue) =
+        open_fixture(cx, &fixture, &profile, &profile.path().join("legacy.txt"));
+    let read = || match reply(&queue, Cmd::Read("/fixture/legacy.txt".into())).unwrap() {
+        Reply::Data(bytes) => String::from_utf8(bytes).unwrap(),
+        _ => panic!("missing text"),
+    };
+    cx.simulate_input("changed");
+    cx.run_until_parked();
+    for cancel in [true, false] {
+        click(cx, "save-document");
+        click(cx, "confirm-remote-save");
+        wait(cx, |cx| cx.debug_bounds("confirm-in-place").is_some());
+        assert_eq!(read(), ORIGINAL);
+        if cancel {
+            click(cx, "cancel-remote-save");
+            assert_eq!(read(), ORIGINAL);
+            assert!(cx.debug_bounds("confirm-in-place").is_none());
+        }
+    }
+    click(cx, "confirm-in-place");
+    wait(cx, |cx| {
+        cx.read_entity(&workspace, |w, _| w.documents.pending().is_none())
+    });
+    let confirmed = read();
+    assert!(confirmed.contains("changed"));
+    // The existing inline Edit button must not bypass the same risk guard.
+    cx.simulate_keystrokes("ctrl-w");
+    cx.run_until_parked();
+    click(cx, "Edit");
+    wait(cx, |cx| cx.debug_bounds("Back to files").is_some());
+    cx.simulate_input(" inline edit");
+    cx.run_until_parked();
+    click(cx, "Save");
+    click(cx, "Confirm save");
+    wait(cx, |cx| cx.debug_bounds("Overwrite in place").is_some());
+    assert_eq!(read(), confirmed);
+    click(cx, "Cancel");
+    assert_eq!(read(), confirmed);
+    click(cx, "Save");
+    click(cx, "Confirm save");
+    click(cx, "Overwrite in place");
+    wait(cx, |cx| cx.debug_bounds("Back to files").is_some());
+    assert!(read().contains("inline edit"));
+    assert_eq!(fixture.auth.load(Ordering::SeqCst), 1);
+}
+
+#[gpui::test]
+fn failed_status_after_publication_keeps_edits_unconfirmed(cx: &mut TestAppContext) {
+    let fixture = SshFixture::new();
+    let profile = tempfile::tempdir().unwrap();
+    let (workspace, cx, queue) =
+        open_fixture(cx, &fixture, &profile, &profile.path().join("unknown.txt"));
+    cx.simulate_input("pending-not-confirmed");
+    cx.run_until_parked();
+    click(cx, "save-document");
+    click(cx, "confirm-remote-save");
+    wait(cx, |cx| {
+        cx.read_entity(&workspace, |w, _| !w.documents.tabs[0].saving)
+    });
+    cx.read_entity(&workspace, |w, _| {
+        let tab = &w.documents.tabs[0];
+        assert!(
+            tab.dirty
+                && tab
+                    .error
+                    .as_deref()
+                    .is_some_and(|e| e.contains("not confirmed")),
+            "{:?}",
+            tab.error
+        );
+        assert!(tab.confirm_remote.is_none());
+    });
+    assert!(
+        matches!(reply(&queue,Cmd::Read("/fixture/unknown.txt".into())).unwrap(), Reply::Data(bytes) if String::from_utf8_lossy(&bytes).contains("pending-not-confirmed"))
+    );
+    assert_eq!(fixture.auth.load(Ordering::SeqCst), 1);
+}
+
+#[gpui::test]
+fn concurrent_same_size_edit_during_staging_is_not_overwritten(cx: &mut TestAppContext) {
+    let fixture = SshFixture::new();
+    let profile = tempfile::tempdir().unwrap();
+    let (workspace, cx, queue) = open_fixture(
+        cx,
+        &fixture,
+        &profile,
+        &profile.path().join("competing.txt"),
+    );
+    cx.simulate_input("pending");
+    cx.run_until_parked();
+    click(cx, "save-document");
+    click(cx, "confirm-remote-save");
+    wait(cx, |cx| {
+        cx.read_entity(&workspace, |w, _| !w.documents.tabs[0].saving)
+    });
+    cx.read_entity(&workspace, |w, _| {
+        let doc = &w.documents.tabs[0];
+        assert!(
+            doc.dirty && doc.error.as_deref().is_some_and(|e| e.contains("changed")),
+            "{:?}",
+            doc.error
+        );
+        assert!(doc.confirm_remote.is_none());
+    });
+    assert!(
+        matches!(reply(&queue,Cmd::Read("/fixture/competing.txt".into())).unwrap(), Reply::Data(bytes) if bytes == vec![b'z';ORIGINAL.len()])
+    );
+    assert!(
+        matches!(reply(&queue,Cmd::List(".".into())).unwrap(), Reply::Entries(entries) if entries.len() == 1)
+    );
+    assert_eq!(fixture.auth.load(Ordering::SeqCst), 1);
+}
+
+#[gpui::test]
+fn inconsistent_staging_metadata_does_not_publish(cx: &mut TestAppContext) {
+    let fixture = SshFixture::new();
+    let profile = tempfile::tempdir().unwrap();
+    let (_, _, queue) = open_fixture(cx, &fixture, &profile, &profile.path().join("test.txt"));
+    for marker in ["owner", "group", "mode"] {
+        let path = format!("/fixture/{marker}.txt");
+        reply(
+            &queue,
+            Cmd::Write {
+                path: path.clone(),
+                data: vec![],
+            },
+        )
+        .unwrap();
+        let saved = reply(
+            &queue,
+            Cmd::reviewed_document(
+                "/fixture/test.txt".into(),
+                ORIGINAL.as_bytes().to_vec(),
+                b"not allowed".to_vec(),
+                false,
+            ),
+        );
+        assert!(saved.unwrap_err().contains("ownership"));
+        assert!(
+            matches!(reply(&queue,Cmd::Read("/fixture/test.txt".into())).unwrap(), Reply::Data(bytes) if bytes == ORIGINAL.as_bytes())
+        );
+        reply(&queue, Cmd::RemoveFile(path)).unwrap();
+        assert!(
+            matches!(reply(&queue,Cmd::List(".".into())).unwrap(), Reply::Entries(entries) if entries.len() == 1)
+        );
+    }
+    assert_eq!(fixture.auth.load(Ordering::SeqCst), 1);
 }

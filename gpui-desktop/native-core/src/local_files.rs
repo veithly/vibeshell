@@ -154,6 +154,9 @@ pub(super) fn execute(
             );
             return Ok(SftpResponse::Data(data));
         }
+        SftpCommand::SaveDocument(_) => {
+            anyhow::bail!("An SSH session is required to save a remote document")
+        }
         SftpCommand::Write { path, data } => {
             ensure!(
                 data.len() <= EDIT_LIMIT,

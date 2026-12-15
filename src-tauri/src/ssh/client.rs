@@ -806,9 +806,9 @@ impl SshClient {
         Ok(())
     }
 
-    /// Open an SFTP subsystem session on a new channel.
-    /// Returns an `SftpSession` that can be used for file operations.
-    pub async fn open_sftp_session(&self) -> Result<SftpSession> {
+    /// One subsystem channel on this existing authenticated transport. Both
+    /// the high-level wrapper and extension-aware save share this handshake.
+    pub(crate) async fn open_sftp_channel(&self) -> Result<Channel<client::Msg>> {
         info!("[SSH] Opening SFTP subsystem channel...");
 
         let mut channel = self
@@ -824,6 +824,13 @@ impl SshClient {
         info!("[SSH] SFTP subsystem requested, initializing session...");
 
         Self::channel_accepted(&mut channel, "SFTP subsystem").await?;
+        Ok(channel)
+    }
+
+    /// Open an SFTP subsystem session on a new channel.
+    /// Returns an `SftpSession` that can be used for file operations.
+    pub async fn open_sftp_session(&self) -> Result<SftpSession> {
+        let channel = self.open_sftp_channel().await?;
         let sftp = tokio::time::timeout(
             Duration::from_secs(15),
             SftpSession::new(channel.into_stream()),

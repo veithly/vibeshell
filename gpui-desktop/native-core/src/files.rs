@@ -10,6 +10,7 @@ use crate::sftp::helpers::{
 };
 use anyhow::{anyhow, ensure, Result};
 use russh_sftp::client::SftpSession;
+mod document;
 mod transfer;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::{
@@ -28,6 +29,7 @@ pub enum SftpCommand {
     List(String),
     Read(String),
     Write { path: String, data: Vec<u8> },
+    SaveDocument(document::SaveRequest),
     Mkdir(String),
     Rename { from: String, to: String },
     RemoveFile(String),
@@ -53,6 +55,7 @@ pub enum SftpResponse {
     Entries(Vec<SftpEntry>),
     Data(Vec<u8>),
     Done,
+    InPlaceReview,
 }
 
 type Response = Result<SftpResponse, String>;
@@ -129,7 +132,7 @@ impl Backend {
                         Some(active) => active,
                         None => channel.insert(session.open_sftp_session().await?),
                     };
-                    let response = execute(sftp, command, &cwd, &transfer).await?;
+                    let response = execute(&session, sftp, command, &cwd, &transfer).await?;
                     session.mark_activity().await;
                     Ok::<_, anyhow::Error>(response)
                 }
@@ -194,6 +197,7 @@ impl Sftp {
 }
 
 async fn execute(
+    session: &crate::session::Session,
     sftp: &SftpSession,
     command: SftpCommand,
     cwd: &Mutex<Option<String>>,
@@ -248,6 +252,7 @@ async fn execute(
             );
             return Ok(SftpResponse::Data(data));
         }
+        SftpCommand::SaveDocument(review) => return review.execute(session, sftp).await,
         SftpCommand::Write { path, data } => {
             ensure!(
                 data.len() <= EDIT_LIMIT,

@@ -159,7 +159,7 @@ impl Workspace {
             editor.replace_all(item.draft.text.clone(), w, cx)
         });
         tab.dirty = tab.editor.read(cx).value().as_ref() != tab.original;
-        tab.confirm_remote = false;
+        tab.confirm_remote = None;
         tab.discard = false;
         tab.error = None;
         self.dismiss(w, cx);

@@ -54,6 +54,7 @@ impl Documents {
 // Do not park either the GPUI thread or an executor worker on network I/O.
 async fn response(
     rx: Receiver<Result<Response, String>>,
+    deadline: Option<std::time::Instant>,
     cx: &gpui::AsyncApp,
 ) -> Result<Response, String> {
     loop {
@@ -61,6 +62,11 @@ async fn response(
             Ok(result) => return result,
             Err(TryRecvError::Disconnected) => return Err("SFTP session closed.".into()),
             Err(TryRecvError::Empty) => {
+                if deadline.is_some_and(|at| std::time::Instant::now() >= at) {
+                    return Err(
+                        "SFTP save timeout. Verify the file before retrying; edits kept.".into(),
+                    );
+                }
                 cx.background_executor()
                     .timer(Duration::from_millis(25))
                     .await;
@@ -132,7 +138,7 @@ impl Workspace {
         cx.spawn_in(window, async move |weak, cx| {
             // Only decode the bytes returned by this session. The remote path
             // supplies a display name/extension; it is never opened locally.
-            let result = match response(rx, cx).await {
+            let result = match response(rx, None, cx).await {
                 Ok(Response::Data(bytes))
                     if bytes.len() <= crate::panels::paths::MAX_EDIT_BYTES =>
                 {
@@ -191,15 +197,21 @@ impl Workspace {
     }
 }
 
+pub(super) enum SaveOutcome {
+    Committed,
+    ReviewInPlace,
+}
+
 // SFTP v3 offers no compare-and-swap. Check again on this same transport
 // immediately before the reviewed write. Preserve the buffer on every error.
 pub(super) async fn save(
     remote: Remote,
     expected: &str,
     edited: &str,
+    in_place: bool,
     owner: &gpui::WeakEntity<Workspace>,
     cx: &mut gpui::AsyncApp,
-) -> Result<(), String> {
+) -> Result<SaveOutcome, String> {
     if edited.len() > crate::panels::paths::MAX_EDIT_BYTES || edited.contains('\0') {
         return Err("SFTP editing requires UTF-8 text up to 1 MiB without NUL bytes.".into());
     }
@@ -212,23 +224,17 @@ pub(super) async fn save(
     if !live(cx) {
         return Err(gone.into());
     }
-    let rx = remote.queue.request(Command::Read(remote.path.clone()))?;
-    let Response::Data(bytes) = response(rx, cx).await? else {
-        return Err("Unexpected SFTP response. Nothing was written.".into());
-    };
-    if bytes != expected.as_bytes() {
-        return Err("Remote file changed. Your edits are intact; nothing was overwritten.".into());
-    }
-    if !live(cx) {
-        return Err(gone.into());
-    }
-    let rx = remote.queue.request(Command::Write {
-        path: remote.path.clone(),
-        data: edited.as_bytes().to_vec(),
-    })?;
-    if matches!(response(rx, cx).await, Ok(Response::Done)) {
-        Ok(())
-    } else {
-        Err("SFTP save not confirmed. Check the remote file before retrying.".into())
+    let command = Command::reviewed_document(
+        remote.path.clone(),
+        expected.as_bytes().to_vec(),
+        edited.as_bytes().to_vec(),
+        in_place,
+    );
+    let deadline = command.save_deadline();
+    let rx = remote.queue.request(command)?;
+    match response(rx, deadline, cx).await? {
+        Response::Done => Ok(SaveOutcome::Committed),
+        Response::InPlaceReview if !in_place => Ok(SaveOutcome::ReviewInPlace),
+        _ => Err("SFTP save not confirmed. Check the remote file before retrying.".into()),
     }
 }

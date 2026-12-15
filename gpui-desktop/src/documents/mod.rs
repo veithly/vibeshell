@@ -5,7 +5,13 @@ mod io;
 mod preview;
 mod recovery;
 mod remote;
-use remote::Remote;
+use remote::{Remote, SaveOutcome};
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Review {
+    Atomic,
+    InPlace,
+}
 
 use std::{
     ffi::OsString,
@@ -33,7 +39,7 @@ struct Document {
     id: PageId,
     path: PathBuf,
     remote: Option<Remote>,
-    confirm_remote: bool,
+    confirm_remote: Option<Review>,
     editor: Entity<EditorState>,
     original: String,
     preview: preview::Preview,
@@ -259,7 +265,7 @@ impl Workspace {
             {
                 doc.dirty = editor.read(cx).value().as_ref() != doc.original;
                 doc.discard = false;
-                doc.confirm_remote = false;
+                doc.confirm_remote = None;
                 cx.notify();
             }
         })
@@ -268,7 +274,7 @@ impl Workspace {
             id,
             path,
             remote,
-            confirm_remote: false,
+            confirm_remote: None,
             original,
             filter: preview.search(window, cx),
             preview,
@@ -282,10 +288,10 @@ impl Workspace {
     }
 
     pub(super) fn save_document(&mut self, cx: &mut Context<Self>) {
-        self.save_reviewed(false, cx)
+        self.save_reviewed(None, cx)
     }
 
-    fn save_reviewed(&mut self, confirmed: bool, cx: &mut Context<Self>) {
+    fn save_reviewed(&mut self, confirmed: Option<Review>, cx: &mut Context<Self>) {
         let Some(tab) = self
             .documents
             .tabs
@@ -298,12 +304,12 @@ impl Workspace {
             return;
         }
         tab.discard = false;
-        if tab.remote.is_some() && !(confirmed && tab.confirm_remote) {
-            tab.confirm_remote = true;
+        if tab.remote.is_some() && (confirmed.is_none() || tab.confirm_remote != confirmed) {
+            tab.confirm_remote = Some(Review::Atomic);
             cx.notify();
             return;
         }
-        tab.confirm_remote = false;
+        tab.confirm_remote = None;
         let remote = tab.remote.clone();
         tab.saving = true;
         tab.error = None;
@@ -314,18 +320,40 @@ impl Workspace {
         cx.spawn(async move |this, cx| {
             let (result, edited) = if let Some(remote) = remote {
                 (
-                    remote::save(remote, &expected, &edited, &this, cx).await,
+                    remote::save(
+                        remote,
+                        &expected,
+                        &edited,
+                        confirmed == Some(Review::InPlace),
+                        &this,
+                        cx,
+                    )
+                    .await,
                     edited,
                 )
             } else {
-                cx.background_spawn(async move { (io::save(&path, &expected, &edited), edited) })
-                    .await
+                cx.background_spawn(async move {
+                    (
+                        io::save(&path, &expected, &edited).map(|_| SaveOutcome::Committed),
+                        edited,
+                    )
+                })
+                .await
             };
             let _ = this.update(cx, |this, cx| {
                 if let Some(doc) = this.documents.tabs.iter_mut().find(|d| d.id == id) {
                     doc.saving = false;
                     match result {
-                        Ok(()) => {
+                        Ok(SaveOutcome::ReviewInPlace) => {
+                            if doc.dirty && doc.editor.read(cx).value().as_ref() == edited {
+                                doc.confirm_remote = Some(Review::InPlace);
+                            } else {
+                                doc.error = Some(
+                                    "File unchanged: edits changed during save review.".into(),
+                                );
+                            }
+                        }
+                        Ok(SaveOutcome::Committed) => {
                             // Later typing remains unsaved, even if the user changed tabs.
                             doc.original = edited;
                             doc.dirty = doc.editor.read(cx).value().as_ref() != doc.original;
@@ -357,7 +385,7 @@ impl Workspace {
             return;
         }
         if tab.dirty && !(discard && tab.discard && self.active == Some(id)) {
-            tab.confirm_remote = false;
+            tab.confirm_remote = None;
             tab.discard = true;
             self.activate(id, window, cx);
             return;
@@ -487,25 +515,44 @@ impl Workspace {
                         },
                     )));
             }
-            if doc.confirm_remote {
+            if let Some(review) = doc.confirm_remote {
+                let direct = review == Review::InPlace;
                 header = header
                     .child(
-                        button("Confirm remote save", p, true)
-                            .debug_selector(|| "confirm-remote-save".into())
-                            .on_click(cx.listener(move |s, _, w, cx| {
-                                if s.active == Some(id) {
-                                    s.save_reviewed(true, cx);
-                                    s.refocus(w, cx)
-                                }
-                            })),
-                    )
-                    .child(
-                        button("Cancel", p, false).on_click(cx.listener(move |s, _, _, cx| {
-                            if let Some(doc) = s.documents.tabs.iter_mut().find(|t| t.id == id) {
-                                doc.confirm_remote = false;
-                                cx.notify();
+                        button(
+                            if direct {
+                                "Overwrite in place"
+                            } else {
+                                "Confirm remote save"
+                            },
+                            p,
+                            !direct,
+                        )
+                        .when(direct, |b| b.text_color(p.red))
+                        .debug_selector(move || {
+                            if direct {
+                                "confirm-in-place".into()
+                            } else {
+                                "confirm-remote-save".into()
+                            }
+                        })
+                        .on_click(cx.listener(move |s, _, w, cx| {
+                            if s.active == Some(id) {
+                                s.save_reviewed(Some(review), cx);
+                                s.refocus(w, cx)
                             }
                         })),
+                    )
+                    .child(
+                        button("Cancel", p, false)
+                            .debug_selector(|| "cancel-remote-save".into())
+                            .on_click(cx.listener(move |s, _, _, cx| {
+                                if let Some(doc) = s.documents.tabs.iter_mut().find(|t| t.id == id)
+                                {
+                                    doc.confirm_remote = None;
+                                    cx.notify();
+                                }
+                            })),
                     );
             } else {
                 header = header.child(
@@ -535,6 +582,13 @@ impl Workspace {
                 .flex_col()
                 .bg(crate::material::current(cx).panel(p))
                 .child(header)
+                .when_some(doc.confirm_remote, |d, review| {
+                    let (color, label) = match review {
+                        Review::InPlace => (p.red, "Atomic replacement unavailable. Nothing was written. In-place overwrite can damage the original if interrupted. Cancel to keep editing."),
+                        Review::Atomic => (p.fg_dark, "Stage and replace this remote file. Owner and mode are checked. ACLs, hard links and extended attributes may change. Avoid concurrent saves."),
+                    };
+                    d.child(div().px_3().pb_2().text_color(color).child(label))
+                })
                 .when_some(doc.error.clone(), |d, error| {
                     d.child(div().px_3().pb_2().text_color(p.red).child(error))
                 })

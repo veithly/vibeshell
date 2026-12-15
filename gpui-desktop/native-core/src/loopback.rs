@@ -29,6 +29,7 @@ use std::time::Duration;
 #[cfg(test)]
 const WAIT: Duration = Duration::from_secs(12);
 
+mod document_store;
 #[cfg(test)]
 mod transfers;
 
@@ -50,6 +51,7 @@ impl server::Server for Fixture {
         Peer {
             fixture: self.clone(),
             channels: HashMap::new(),
+            files: Arc::default(),
             shell: None,
             size: (0, 0),
             reverse: None,
@@ -58,6 +60,7 @@ impl server::Server for Fixture {
 }
 
 struct Peer {
+    files: Arc<tokio::sync::Mutex<MemoryFiles>>,
     fixture: Fixture,
     channels: HashMap<ChannelId, Channel<server::Msg>>,
     shell: Option<ChannelId>,
@@ -304,7 +307,11 @@ impl server::Handler for Peer {
         }
         let channel = self.channels.remove(&id).unwrap();
         s.channel_success(id)?;
-        russh_sftp::server::run(channel.into_stream(), MemoryFiles::default()).await;
+        russh_sftp::server::run(
+            channel.into_stream(),
+            document_store::SharedFiles::new(self.files.clone()),
+        )
+        .await;
         Ok(())
     }
 }
@@ -384,7 +391,7 @@ impl russh_sftp::server::Handler for MemoryFiles {
         flags: OpenFlags,
         attrs: FileAttributes,
     ) -> Result<Handle, StatusCode> {
-        if path.contains("/.vibeshell-") {
+        if path.contains("/.vibeshell-") && flags.contains(OpenFlags::WRITE) {
             assert!(flags.contains(OpenFlags::CREATE | OpenFlags::EXCLUDE | OpenFlags::WRITE));
             assert!(!flags.contains(OpenFlags::TRUNCATE));
             assert_eq!(attrs.permissions, Some(0o600));

@@ -46,6 +46,7 @@ enum Prompt {
     Delete(Entry),
     Transfer(Plan),
     Save,
+    InPlace,
     Discard,
 }
 
@@ -151,6 +152,7 @@ impl Panels {
         let Some(session) = self.files.session.as_ref() else {
             return;
         };
+        let deadline = command.save_deadline();
         let receiver = match session.request(command) {
             Ok(receiver) => receiver,
             Err(error) => return self.fail(error, cx),
@@ -167,6 +169,12 @@ impl Panels {
                     Ok(result) => break result,
                     Err(TryRecvError::Disconnected) => break Err("File service stopped.".into()),
                     Err(TryRecvError::Empty) => {
+                        if deadline.is_some_and(|at| std::time::Instant::now() >= at) {
+                            break Err(
+                                "SFTP save timeout. Verify the file before retrying; edits kept."
+                                    .into(),
+                            );
+                        }
                         cx.background_executor()
                             .timer(Duration::from_millis(40))
                             .await;
@@ -265,7 +273,7 @@ impl Panels {
 
     /// Re-read before any overwrite. This catches changes since opening, but
     /// isn't a compare-and-swap: SFTP does not provide that guarantee.
-    fn save(&mut self, cx: &mut Context<Self>) {
+    fn save(&mut self, in_place: bool, cx: &mut Context<Self>) {
         let Some(doc) = &self.files.document else {
             return;
         };
@@ -283,6 +291,50 @@ impl Panels {
             );
         }
         let path = doc.path.clone();
+        let data = edited.as_bytes().to_vec();
+        let saved = move |this: &mut Self, response: Response, cx: &mut Context<Self>| {
+            if matches!(response, Response::InPlaceReview) && !in_place {
+                if this
+                    .files
+                    .document
+                    .as_ref()
+                    .and_then(|d| d.editor.as_ref())
+                    .is_some_and(|e| e.read(cx).value().as_ref() == edited)
+                {
+                    this.files.prompt = Some(Prompt::InPlace);
+                } else {
+                    this.fail("File unchanged: edits changed during save review.", cx);
+                }
+                return;
+            }
+            if !matches!(response, Response::Done) {
+                return this.fail("Unexpected save response.", cx);
+            }
+            if let Some(doc) = &mut this.files.document {
+                // A user may continue editing while the write is in flight.
+                doc.dirty = doc
+                    .editor
+                    .as_ref()
+                    .is_some_and(|e| e.read(cx).value().as_ref() != edited);
+                doc.original = edited;
+                if let Some(entry) = this.files.entries.iter_mut().find(|e| e.path == doc.path) {
+                    entry.size = doc.original.len() as u64;
+                }
+                this.files.notice = Some(Ok(if doc.dirty {
+                    "Saved earlier changes. New edits remain."
+                } else {
+                    "Saved."
+                }
+                .into()));
+            }
+        };
+        if !self.files.is_local() {
+            // The remote queue performs its own exact re-read on this same
+            // request, so expiry starts at confirmation, before waiting in line.
+            let command =
+                Command::reviewed_document(path, doc.original.as_bytes().to_vec(), data, in_place);
+            return self.request("Saving…", command, cx, saved);
+        }
         self.request(
             "Checking for changes…",
             Command::Read(path.clone()),
@@ -300,38 +352,7 @@ impl Panels {
                         cx,
                     );
                 }
-                this.request(
-                    "Saving…",
-                    Command::Write {
-                        path,
-                        data: edited.as_bytes().to_vec(),
-                    },
-                    cx,
-                    move |this, response, cx| {
-                        if !matches!(response, Response::Done) {
-                            return this.fail("Unexpected save response.", cx);
-                        }
-                        if let Some(doc) = &mut this.files.document {
-                            // A user may continue editing while the write is in flight.
-                            doc.dirty = doc
-                                .editor
-                                .as_ref()
-                                .is_some_and(|e| e.read(cx).value().as_ref() != edited);
-                            doc.original = edited;
-                            if let Some(entry) =
-                                this.files.entries.iter_mut().find(|e| e.path == doc.path)
-                            {
-                                entry.size = doc.original.len() as u64;
-                            }
-                            this.files.notice = Some(Ok(if doc.dirty {
-                                "Saved earlier changes. New edits remain."
-                            } else {
-                                "Saved."
-                            }
-                            .into()));
-                        }
-                    },
-                );
+                this.request("Saving…", Command::Write { path, data }, cx, saved);
             },
         );
     }
@@ -435,9 +456,10 @@ impl Panels {
                 }
                 return;
             }
-            Prompt::Save => {
+            Prompt::Save | Prompt::InPlace => {
+                let in_place = matches!(prompt, Prompt::InPlace);
                 self.files.prompt = None;
-                return self.save(cx);
+                return self.save(in_place, cx);
             }
             Prompt::Discard => {
                 self.files.document = None;
@@ -488,8 +510,15 @@ impl Panels {
                 "Confirm delete",
                 None,
             ),
+            Prompt::InPlace => (
+                "Atomic replacement unavailable. Nothing was written. In-place overwrite can damage the original if interrupted. Cancel to keep editing.".into(),
+                "Overwrite in place",
+                None,
+            ),
             Prompt::Save => (
-                "Replace the file on disk with your edited text?".into(),
+                if self.files.is_local() { "Replace the file on disk with your edited text?" } else {
+                    "Stage and replace this remote file? Owner and mode are checked. ACLs, hard links and extended attributes may change. Avoid concurrent saves."
+                }.into(),
                 "Confirm save",
                 None,
             ),
@@ -528,7 +557,10 @@ impl Panels {
                 row()
                     .child(
                         button(cx, p, action, |this, _, cx| this.confirm(cx)).text_color(
-                            if matches!(prompt, Prompt::Delete(_) | Prompt::Discard) {
+                            if matches!(
+                                prompt,
+                                Prompt::Delete(_) | Prompt::Discard | Prompt::InPlace
+                            ) {
                                 p.red
                             } else {
                                 p.accent
