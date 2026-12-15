@@ -101,44 +101,20 @@ fn button(label: &'static str, p: Palette, primary: bool) -> Stateful<Div> {
         .child(label)
 }
 
-fn configure_panel(panels: &Entity<Panels>, cx: &mut App) {
-    let settings = cx.global::<terminal::Preferences>().clone();
-    panels.update(cx, |panel, cx| {
-        panel.set_terminal_settings(
-            &settings.font_family,
-            settings.font_size,
-            &settings.cursor_style,
-            settings.scrollback,
-            cx,
-        )
-    });
-}
-
-fn preferences(event: &panels::PanelEvent, cx: &mut App) -> Option<String> {
-    let panels::PanelEvent::TerminalSettings {
-        font_family,
-        font_size,
-        cursor_style,
-        scrollback,
-    } = event
-    else {
-        return None;
-    };
-    let settings = terminal::Preferences {
-        font_family: font_family.clone(),
-        font_size: *font_size,
-        cursor_style: cursor_style.clone(),
-        scrollback: *scrollback,
-    };
-    let error = settings.save().err();
-    cx.set_global(settings);
-    error.map(|e| format!("Could not save terminal preferences: {e}"))
+fn apply_appearance(appearance: gpui::WindowAppearance, cx: &mut App) {
+    let name = cx
+        .global::<terminal::Preferences>()
+        .effective_theme(appearance)
+        .to_owned();
+    if cx.try_global::<Theme>().is_none_or(|theme| theme.0 != name) {
+        panels::input_colors(&name, cx);
+        cx.set_global(Theme(name));
+    }
 }
 
 fn main() {
     application().run(|cx: &mut App| {
         panels::init(cx);
-        cx.set_global(terminal::Preferences::load());
         cx.on_window_closed(|cx, _| {
             if cx.windows().is_empty() {
                 cx.quit();
@@ -150,13 +126,15 @@ fn main() {
         // profile or restore a connection without an explicit user action.
         let backend = Backend::open();
         let snapshot = snapshot::load();
-        let name = snapshot
+        let store = terminal::PreferenceStore(snapshot::data_dir());
+        let legacy_theme = snapshot
             .as_ref()
             .ok()
-            .and_then(|s| s.as_ref())
-            .map(|s| s.theme.clone())
-            .unwrap_or_else(|| "paper-white".to_owned());
-        cx.set_global(Theme(name));
+            .and_then(Option::as_ref)
+            .map(|s| s.theme.as_str());
+        cx.set_global(terminal::Preferences::load(&store, legacy_theme));
+        cx.set_global(store);
+        apply_appearance(cx.window_appearance(), cx);
         let open = cx.open_window(chrome::options(cx), move |window, cx| {
             cx.activate(true);
             cx.new(|cx| Workspace::new(backend, None, snapshot, window, cx))

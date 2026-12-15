@@ -1,9 +1,9 @@
-//! Only display preferences are persistent. Never store the grid, input,
+//! Shared native preferences, independent of the workspace. Never store SSH credentials, the grid, input,
 //! clipboard, or SSH stream as part of restoring an application window.
 use std::{
     fs::{self, File},
     io::{Read, Write},
-    path::Path,
+    path::{Path, PathBuf},
     sync::atomic::{AtomicU64, Ordering},
 };
 
@@ -19,9 +19,34 @@ pub struct Preferences {
     pub font_size: f32,
     pub cursor_style: String,
     pub scrollback: usize,
+    pub cursor_blink: bool,
+    /// Missing in the original GPUI terminal-only file: import the snapshot's theme once.
+    #[serde(default)]
+    pub theme: Option<String>,
+    pub follow_system: bool,
+    pub light_theme: String,
+    pub dark_theme: String,
+    pub glass_enabled: bool,
+    pub window_material_opacity: f32,
+    pub terminal_background_opacity: f32,
+    pub show_hidden: bool,
+    pub wrap: bool,
+    pub default_port: u16,
+    pub default_username: String,
 }
 
 impl gpui::Global for Preferences {}
+
+/// Only main() supplies a production path; test windows cannot write it by accident.
+pub(crate) struct PreferenceStore(pub Result<PathBuf, String>);
+impl gpui::Global for PreferenceStore {}
+
+const LIGHT: [&str; 2] = ["paper-white", "warm-ivory"];
+const DARK: [&str; 3] = ["ink-black", "violet-black", "cyan-black"];
+
+fn known_theme(id: &str) -> bool {
+    LIGHT.contains(&id) || DARK.contains(&id)
+}
 
 impl Default for Preferences {
     fn default() -> Self {
@@ -30,20 +55,57 @@ impl Default for Preferences {
             font_size: 14.,
             cursor_style: "block".into(),
             scrollback: super::engine::HISTORY_LINES,
+            cursor_blink: true,
+            theme: Some("paper-white".into()),
+            follow_system: false,
+            light_theme: "paper-white".into(),
+            dark_theme: "ink-black".into(),
+            glass_enabled: true,
+            window_material_opacity: 0.12,
+            terminal_background_opacity: 0.6,
+            show_hidden: true,
+            wrap: false,
+            default_port: 22,
+            default_username: String::new(),
         }
     }
 }
 
 impl Preferences {
-    pub fn load() -> Self {
-        crate::snapshot::data_dir()
+    pub fn load(store: &PreferenceStore, legacy_theme: Option<&str>) -> Self {
+        let mut settings = store
+            .0
+            .as_ref()
             .ok()
-            .and_then(|dir| Self::read(&dir))
-            .unwrap_or_default()
+            .and_then(|path| Self::read(path))
+            .unwrap_or_else(|| Self {
+                theme: None,
+                ..Self::default()
+            });
+        if settings.theme.is_none() {
+            settings.theme = Some(
+                legacy_theme
+                    .filter(|name| known_theme(name))
+                    .unwrap_or("paper-white")
+                    .into(),
+            );
+        }
+        settings
     }
 
-    pub fn save(&self) -> Result<(), String> {
-        self.write(&crate::snapshot::data_dir()?)
+    pub fn save(&self, store: &PreferenceStore) -> Result<(), String> {
+        self.write(store.0.as_ref().map_err(Clone::clone)?)
+    }
+
+    pub fn effective_theme(&self, appearance: gpui::WindowAppearance) -> &str {
+        use gpui::WindowAppearance::{Dark, VibrantDark};
+        if !self.follow_system {
+            self.theme.as_deref().unwrap_or("paper-white")
+        } else if matches!(appearance, Dark | VibrantDark) {
+            &self.dark_theme
+        } else {
+            &self.light_theme
+        }
     }
 
     fn valid(&self) -> bool {
@@ -53,6 +115,14 @@ impl Preferences {
             && (10.0..=24.0).contains(&self.font_size)
             && matches!(self.cursor_style.as_str(), "block" | "bar" | "underline")
             && (1_000..=100_000).contains(&self.scrollback)
+            && self.theme.as_deref().is_none_or(known_theme)
+            && LIGHT.contains(&self.light_theme.as_str())
+            && DARK.contains(&self.dark_theme.as_str())
+            && (0.0..=1.0).contains(&self.window_material_opacity)
+            && (0.5..=1.0).contains(&self.terminal_background_opacity)
+            && self.default_port > 0
+            && self.default_username.len() <= 128
+            && !self.default_username.chars().any(char::is_control)
     }
 
     fn read(dir: &Path) -> Option<Self> {
@@ -71,13 +141,20 @@ impl Preferences {
 
     fn write(&self, dir: &Path) -> Result<(), String> {
         if !self.valid() {
-            return Err("Invalid terminal preferences".into());
+            return Err("Invalid settings".into());
         }
         let data = serde_json::to_vec(self).map_err(|e| e.to_string())?;
         fs::create_dir_all(dir).map_err(|e| e.to_string())?;
         let sequence = SEQUENCE.fetch_add(1, Ordering::Relaxed);
         let temp = dir.join(format!(".{FILE}.{}.{sequence}.tmp", std::process::id()));
-        let mut file = File::create_new(&temp).map_err(|e| e.to_string())?;
+        let mut options = File::options();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let mut file = options.open(&temp).map_err(|e| e.to_string())?;
         let result = file.write_all(&data).and_then(|()| file.sync_all());
         drop(file);
         result
@@ -93,6 +170,27 @@ impl Preferences {
 mod tests {
     use super::*;
     #[test]
+    fn follows_system_without_losing_manual_theme() {
+        use gpui::WindowAppearance::*;
+        let mut p = Preferences {
+            theme: Some("cyan-black".into()),
+            light_theme: "warm-ivory".into(),
+            dark_theme: "violet-black".into(),
+            ..Default::default()
+        };
+        assert_eq!(p.effective_theme(Light), "cyan-black");
+        p.follow_system = true;
+        for appearance in [Light, VibrantLight] {
+            assert_eq!(p.effective_theme(appearance), "warm-ivory");
+        }
+        for appearance in [Dark, VibrantDark] {
+            assert_eq!(p.effective_theme(appearance), "violet-black");
+        }
+        p.follow_system = false;
+        assert_eq!(p.effective_theme(Dark), "cyan-black");
+    }
+
+    #[test]
     fn invalid_preferences_never_replace_a_valid_file() {
         let dir = std::env::temp_dir().join(format!(
             "vs-term-{}-{}",
@@ -103,8 +201,49 @@ mod tests {
                 .as_nanos()
         ));
         fs::create_dir(&dir).unwrap();
-        let mut p = Preferences::default();
-        p.write(&dir).unwrap();
+        let store = PreferenceStore(Ok(dir.clone()));
+        fs::write(
+            dir.join(FILE),
+            br#"{"font_size":16,"font_family":"Monaco","scrollback":1000,"cursor_style":"block"}"#,
+        )
+        .unwrap();
+        let mut p = Preferences::load(&store, Some("warm-ivory"));
+        assert_eq!(p.font_size, 16.);
+        assert_eq!(p.theme.as_deref(), Some("warm-ivory"));
+        assert!(p.cursor_blink && p.glass_enabled);
+        p.default_port = 2222;
+        p.default_username = "fixture".into();
+        p.show_hidden = false;
+        p.wrap = true;
+        p.window_material_opacity = 0.28;
+        p.terminal_background_opacity = 0.75;
+        p.save(&store).unwrap();
+        assert_eq!(Preferences::load(&store, Some("ink-black")), p);
+        for invalid in [
+            Preferences {
+                window_material_opacity: f32::NAN,
+                ..p.clone()
+            },
+            Preferences {
+                terminal_background_opacity: 0.49,
+                ..p.clone()
+            },
+            Preferences {
+                default_port: 0,
+                ..p.clone()
+            },
+            Preferences {
+                dark_theme: "paper-white".into(),
+                ..p.clone()
+            },
+            Preferences {
+                default_username: "bad\nuser".into(),
+                ..p.clone()
+            },
+        ] {
+            assert!(invalid.save(&store).is_err());
+            assert_eq!(Preferences::read(&dir), Some(p.clone()));
+        }
         p.font_size = 17.;
         p.cursor_style = "bar".into();
         p.write(&dir).unwrap();

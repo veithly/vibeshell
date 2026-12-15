@@ -313,7 +313,12 @@ impl Workspace {
         }
         if matches!(dialog, Dialog::AddProfile | Dialog::Settings) {
             return backdrop.child(
-                card.w(px(580.))
+                card.w(relative(0.94))
+                    .max_w(px(if dialog == Dialog::Settings {
+                        896.
+                    } else {
+                        580.
+                    }))
                     .h(relative(0.87))
                     .child(self.panels.clone()),
             );

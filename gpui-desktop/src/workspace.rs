@@ -21,9 +21,10 @@ impl Workspace {
         let focus = cx.focus_handle();
         focus.focus(window, cx);
         let panels = cx.new(Panels::new);
-        crate::configure_panel(&panels, cx);
-        cx.observe_global::<crate::terminal::Preferences>(|this, cx| {
-            crate::configure_panel(&this.panels, cx)
+        cx.observe_global::<crate::terminal::Preferences>(|_, cx| cx.notify())
+            .detach();
+        cx.observe_window_appearance(window, |_, window, cx| {
+            crate::apply_appearance(window.appearance(), cx);
         })
         .detach();
         let search =
@@ -43,10 +44,6 @@ impl Workspace {
                         this.show_launcher(true, window, cx)
                     }
                     PanelEvent::Close => this.dismiss(window, cx),
-                    PanelEvent::Theme(name) => cx.set_global(Theme(name.clone())),
-                    PanelEvent::TerminalSettings { .. } => {
-                        this.notice = crate::preferences(event, cx)
-                    }
                     PanelEvent::AddProfile(spec) => {
                         let backend = this.backend.clone();
                         let spec = spec.clone();
@@ -404,7 +401,7 @@ impl Workspace {
     }
 
     pub(crate) fn panel(&mut self, page: Page, window: &mut Window, cx: &mut Context<Self>) {
-        if page != Page::Connect
+        if !matches!(page, Page::Connect | Page::Settings)
             && let Some(current) = self.current()
         {
             current.update(cx, |s, cx| s.show(page, &self.backend, cx));

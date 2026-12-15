@@ -71,10 +71,6 @@ impl Session {
                             this.panel = None;
                             this.focus_terminal(window, cx);
                         }
-                        PanelEvent::Theme(name) => cx.set_global(Theme(name.clone())),
-                        PanelEvent::TerminalSettings { .. } => {
-                            this.notice = crate::preferences(event, cx)
-                        }
                         // Add-server forms are mounted in the workspace launcher only.
                         PanelEvent::AddProfile(_) => return,
                     }
@@ -129,7 +125,7 @@ impl Session {
                 cx,
             )
         });
-        crate::configure_panel(&self.panels, cx);
+        cx.notify();
     }
 
     fn apply_theme(&mut self, cx: &mut Context<Self>) {
