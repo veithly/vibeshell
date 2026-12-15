@@ -6,7 +6,7 @@ mod paint;
 mod palette;
 mod preferences;
 
-pub use preferences::{PreferenceStore, Preferences};
+pub(crate) use preferences::{PreferenceStore, Preferences};
 
 use std::ops::Range;
 
