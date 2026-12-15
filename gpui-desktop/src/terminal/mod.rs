@@ -5,6 +5,7 @@ mod ime;
 mod paint;
 mod palette;
 mod preferences;
+pub(crate) use preferences::tauri as tauri_preferences;
 
 pub(crate) use preferences::{PreferenceStore, Preferences};
 

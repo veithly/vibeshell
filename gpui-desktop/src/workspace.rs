@@ -87,6 +87,12 @@ impl Workspace {
             if !visibility.is_visible() {
                 this.suspend_hidden_plugins(true, cx);
                 this.revoke_obscured_agent_links(true, cx);
+                if this.dialog == Some(Dialog::Settings) {
+                    this.panels.update(cx, |p, cx| {
+                        p.hide_preference_review();
+                        cx.notify();
+                    });
+                }
             }
         })
         .detach();
@@ -374,7 +380,10 @@ impl Workspace {
 
     pub(crate) fn dismiss(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.dialog == Some(Dialog::Settings) {
-            self.panels.update(cx, |p, _| p.hide_recording_review());
+            self.panels.update(cx, |p, _| {
+                p.hide_recording_review();
+                p.hide_preference_review();
+            });
         }
         self.hide_drafts();
         self.dialog = None;
@@ -493,6 +502,9 @@ impl Workspace {
             // Cancel Quit must not resurrect its target, secrets or import queue.
             if self.dialog == Some(Dialog::AddProfile) {
                 self.panels.update(cx, |p, _| p.abandon_profile());
+            }
+            if self.dialog == Some(Dialog::Settings) {
+                self.panels.update(cx, |p, _| p.hide_preference_review());
             }
             self.dialog = Some(Dialog::Quit);
             self.focus.focus(window, cx);

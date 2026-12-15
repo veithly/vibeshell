@@ -9,7 +9,10 @@ use std::{
 
 use serde::{Deserialize, Serialize};
 
+pub(crate) mod tauri;
+
 const FILE: &str = "gpui-terminal-v1.json";
+const LOCK: &str = "gpui-terminal-v1.json.lock";
 static SEQUENCE: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -33,6 +36,8 @@ pub struct Preferences {
     pub wrap: bool,
     pub default_port: u16,
     pub default_username: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) legacy_undo: Option<tauri::Undo>,
 }
 
 impl gpui::Global for Preferences {}
@@ -67,6 +72,7 @@ impl Default for Preferences {
             wrap: false,
             default_port: 22,
             default_username: String::new(),
+            legacy_undo: None,
         }
     }
 }
@@ -123,6 +129,7 @@ impl Preferences {
             && self.default_port > 0
             && self.default_username.len() <= 128
             && !self.default_username.chars().any(char::is_control)
+            && self.legacy_undo.as_ref().is_none_or(tauri::Undo::valid)
     }
 
     fn read(dir: &Path) -> Option<Self> {
@@ -140,11 +147,50 @@ impl Preferences {
     }
 
     fn write(&self, dir: &Path) -> Result<(), String> {
+        self.write_reviewed(dir, None)
+    }
+
+    fn write_reviewed(
+        &self,
+        dir: &Path,
+        expected: Option<&tauri::PreferenceVersion>,
+    ) -> Result<(), String> {
+        fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+        let path = dir.join(LOCK);
+        match path.symlink_metadata() {
+            Ok(meta) if !private_regular(&meta) => {
+                return Err("Settings lock is not private".into());
+            }
+            Ok(_) => (),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
+            Err(e) => return Err(e.to_string()),
+        }
+        let mut options = File::options();
+        options.read(true).write(true).create(true).truncate(false);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let lock = options.open(path).map_err(|e| e.to_string())?;
+        if !private_regular(&lock.metadata().map_err(|e| e.to_string())?) {
+            return Err("Settings lock is not private".into());
+        }
+        lock.try_lock()
+            .map_err(|_| "Another window is saving settings. Review again.".to_owned())?;
+        if let Some(expected) = expected
+            && &tauri::PreferenceVersion::read(dir)? != expected
+        {
+            return Err("Saved preferences changed. Review them again before applying.".into());
+        }
+        self.write_while_locked(dir)
+    }
+
+    fn write_while_locked(&self, dir: &Path) -> Result<(), String> {
         if !self.valid() {
             return Err("Invalid settings".into());
         }
         let data = serde_json::to_vec(self).map_err(|e| e.to_string())?;
-        fs::create_dir_all(dir).map_err(|e| e.to_string())?;
         let sequence = SEQUENCE.fetch_add(1, Ordering::Relaxed);
         let temp = dir.join(format!(".{FILE}.{}.{sequence}.tmp", std::process::id()));
         let mut options = File::options();
@@ -163,6 +209,26 @@ impl Preferences {
                 let _ = fs::remove_file(&temp);
                 err.to_string()
             })
+    }
+}
+
+fn private_regular(meta: &fs::Metadata) -> bool {
+    if !meta.is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        meta.nlink() == 1 && meta.mode() & 0o077 == 0
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        meta.file_attributes() & 0x400 == 0 // FILE_ATTRIBUTE_REPARSE_POINT
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        true
     }
 }
 

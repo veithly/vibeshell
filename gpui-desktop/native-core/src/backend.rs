@@ -227,6 +227,7 @@ fn validate_preview_entries(root: &Path) -> anyhow::Result<()> {
         "gpui_dbconn.salt",
         "gpui_dbconn.lock",
         "gpui-terminal-v1.json",
+        "gpui-terminal-v1.json.lock",
         "gpui-workspace-v1.json",
     ] {
         check_preview_entry(root, name, false)?;

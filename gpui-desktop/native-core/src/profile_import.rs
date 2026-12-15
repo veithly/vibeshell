@@ -62,7 +62,7 @@ fn ensure_local_snapshot(path: &Path) -> Result<()> {
     Ok(())
 }
 
-fn check_snapshot(path: &Path) -> Result<fs::Metadata> {
+pub(crate) fn check_snapshot(path: &Path) -> Result<fs::Metadata> {
     ensure_local_snapshot(path)?;
     let meta = fs::symlink_metadata(path)?;
     ensure!(meta.is_file() && (100..=512 * 1024 * 1024).contains(&meta.len()));
@@ -88,7 +88,7 @@ fn check_snapshot(path: &Path) -> Result<fs::Metadata> {
 
 /// No URI options are taken from the selected filename. Immutable read-only
 /// mode prevents SQLite from creating WAL/SHM files beside the original.
-fn open_snapshot(path: &Path) -> Result<Connection> {
+pub(crate) fn open_projected_snapshot(path: &Path, tables: &[&str]) -> Result<Connection> {
     #[cfg(unix)]
     let path = &path.canonicalize()?;
     let mut url = reqwest::Url::from_file_path(path).map_err(|_| anyhow!("invalid path"))?;
@@ -106,7 +106,7 @@ fn open_snapshot(path: &Path) -> Result<Connection> {
     conn.set_db_config(DbConfig::SQLITE_DBCONFIG_ENABLE_TRIGGER, false)?;
     conn.execute_batch("PRAGMA query_only=ON; PRAGMA temp_store=MEMORY;")?;
     // Never let a view or generated column redirect our allowlisted projection.
-    for table in ["servers", "groups"] {
+    for table in tables {
         let ordinary: bool = conn.query_row(
             "SELECT EXISTS(SELECT 1 FROM pragma_table_list
              WHERE schema='main' AND name=?1 AND type='table')
@@ -210,7 +210,7 @@ impl ImportList {
 
     fn scan(path: &Path) -> Result<Self> {
         let before = check_snapshot(path)?;
-        let conn = open_snapshot(path)?;
+        let conn = open_projected_snapshot(path, &["servers", "groups"])?;
         let mut groups = HashMap::new();
         let mut stmt = conn.prepare("SELECT id,name FROM main.groups LIMIT ?1")?;
         let mut rows = stmt.query([MAX_ROWS + 1])?;

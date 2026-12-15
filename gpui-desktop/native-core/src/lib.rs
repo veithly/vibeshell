@@ -74,6 +74,7 @@ mod plugin_panel;
 pub use plugin_panel::{PluginChange, PluginReview};
 
 pub mod profile_import;
+pub mod ui_preferences_import;
 
 pub mod profile_edit;
 

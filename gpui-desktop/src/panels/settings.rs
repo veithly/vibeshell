@@ -34,6 +34,7 @@ pub(crate) fn input_colors(name: &str, cx: &mut App) {
     colors.border = p.bg_hl.into();
 }
 
+mod migration;
 mod security;
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
@@ -44,6 +45,7 @@ enum Section {
     Ssh,
     Security,
     Files,
+    Import,
     About,
 }
 
@@ -53,6 +55,7 @@ pub(super) struct SettingsState {
     ssh: Option<(Entity<InputState>, Entity<InputState>)>,
     sliders: Vec<Control>,
     hosts: security::HostKeys,
+    migration: migration::State,
     pub(super) refresh: bool,
     confirm: bool,
     error: Option<String>,
@@ -66,6 +69,7 @@ impl SettingsState {
         self.error = None;
         self.ssh = None;
         self.hosts.clear();
+        self.migration.clear();
         self.refresh = true;
     }
 }
@@ -619,6 +623,7 @@ impl Panels {
             (Section::Ssh, "SSH defaults"),
             (Section::Security, "Security"),
             (Section::Files, "Files"),
+            (Section::Import, "Import preferences"),
             (Section::About, "About"),
         ] {
             let active = self.settings.section == section;
@@ -626,6 +631,7 @@ impl Panels {
                 button(cx, p, label, move |this, _, _| {
                     this.settings.section = section;
                     this.settings.hosts.clear();
+                    this.settings.migration.clear();
                     this.settings.confirm = false;
                     this.settings.error = None;
                     this.settings.saved = false;
@@ -640,6 +646,7 @@ impl Panels {
             Section::Ssh => self.ssh_defaults(window,p,cx),
             Section::Security => self.security_view(p, cx),
             Section::Files => self.file_settings(p,cx),
+            Section::Import => self.preference_migration(p,cx),
             Section::About => group().child(heading("VibeShell"))
                 .child(note(p,format!("GPUI desktop {} · {} / {}",env!("CARGO_PKG_VERSION"),std::env::consts::OS,std::env::consts::ARCH)))
                 .child(note(p,"Settings, SSH profiles and trusted keys are stored separately from the Tauri app.")),
@@ -691,13 +698,15 @@ impl Panels {
                             }
                         })),
                 )
-                .child(
-                    button(cx, p, "Reset settings", |this, _, _| {
-                        this.settings.confirm = true
-                    })
-                    .debug_selector(|| "reset-settings".into())
-                    .text_color(p.red),
-                );
+                .when(self.settings.section != Section::Import, |footer| {
+                    footer.child(
+                        button(cx, p, "Reset settings", |this, _, _| {
+                            this.settings.confirm = true
+                        })
+                        .debug_selector(|| "reset-settings".into())
+                        .text_color(p.red),
+                    )
+                });
         }
         div()
             .size_full()

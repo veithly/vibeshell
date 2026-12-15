@@ -190,6 +190,8 @@ impl Panels {
         }
         if page == Page::Settings {
             self.settings.open();
+        } else if self.page == Page::Settings {
+            self.hide_preference_review();
         }
         if page != Page::Agent {
             self.stop_agent();
@@ -218,6 +220,7 @@ impl Panels {
 
     fn close(&mut self, cx: &mut Context<Self>) {
         self.stop_agent();
+        self.hide_preference_review();
         if self.saving_profile() {
             return;
         }
