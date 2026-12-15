@@ -36,11 +36,19 @@ mod transfers;
 #[cfg(test)]
 mod reviewed_routes;
 
+#[derive(Default)]
+struct SftpTraffic {
+    channels: AtomicUsize,
+    renames: AtomicUsize,
+    closes_after_publish: AtomicUsize,
+}
+
 #[derive(Clone)]
 struct Fixture {
     exec_requests: Arc<AtomicUsize>,
     status_reads: Arc<AtomicUsize>,
     auth: Arc<AtomicUsize>,
+    traffic: Arc<SftpTraffic>,
     client_key: Option<russh::keys::PublicKey>,
     destination: Option<u16>,
 }
@@ -307,9 +315,14 @@ impl server::Handler for Peer {
         }
         let channel = self.channels.remove(&id).unwrap();
         s.channel_success(id)?;
+        self.fixture.traffic.channels.fetch_add(1, Ordering::SeqCst);
         russh_sftp::server::run(
             channel.into_stream(),
-            document_store::SharedFiles::new(self.files.clone()),
+            document_store::SharedFiles::new(
+                self.files.clone(),
+                self.fixture.traffic.clone(),
+                (s.handle(), id),
+            ),
         )
         .await;
         Ok(())
@@ -594,7 +607,14 @@ fn serve(
     client_key: Option<russh::keys::PublicKey>,
     destination: Option<u16>,
 ) -> (u16, Arc<AtomicUsize>, String) {
-    serve_counted(rt, client_key, destination, Arc::default(), Arc::default())
+    serve_counted(
+        rt,
+        client_key,
+        destination,
+        Arc::default(),
+        Arc::default(),
+        Arc::default(),
+    )
 }
 
 fn serve_counted(
@@ -603,6 +623,7 @@ fn serve_counted(
     destination: Option<u16>,
     status_reads: Arc<AtomicUsize>,
     exec_requests: Arc<AtomicUsize>,
+    traffic: Arc<SftpTraffic>,
 ) -> (u16, Arc<AtomicUsize>, String) {
     let socket = rt
         .block_on(tokio::net::TcpListener::bind(("127.0.0.1", 0)))
@@ -613,6 +634,7 @@ fn serve_counted(
         status_reads,
         exec_requests,
         auth: auth.clone(),
+        traffic,
         client_key,
         destination,
     };
@@ -646,6 +668,7 @@ pub struct SshFixture {
     pub auth: Arc<AtomicUsize>,
     pub status_reads: Arc<AtomicUsize>,
     pub exec_requests: Arc<AtomicUsize>,
+    traffic: Arc<SftpTraffic>,
     _runtime: tokio::runtime::Runtime,
     _root: tempfile::TempDir,
 }
@@ -657,6 +680,7 @@ impl SshFixture {
         let backend = crate::Backend::open_at(root.path()).unwrap();
         let rt = tokio::runtime::Runtime::new().unwrap();
         let (destination, _, _) = serve(&rt, None, None);
+        let traffic = Arc::<SftpTraffic>::default();
         let status_reads = Arc::<AtomicUsize>::default();
         let exec_requests = Arc::<AtomicUsize>::default();
         let (port, auth, _) = serve_counted(
@@ -665,6 +689,7 @@ impl SshFixture {
             Some(destination),
             status_reads.clone(),
             exec_requests.clone(),
+            traffic.clone(),
         );
         let profile = backend
             .add_profile(crate::AddServerSpec {
@@ -684,9 +709,19 @@ impl SshFixture {
             auth,
             status_reads,
             exec_requests,
+            traffic,
             _runtime: rt,
             _root: root,
         }
+    }
+
+    /// Number of SFTP channels, POSIX renames, and channel closes after a publish.
+    pub fn sftp_counts(&self) -> (usize, usize, usize) {
+        (
+            self.traffic.channels.load(Ordering::SeqCst),
+            self.traffic.renames.load(Ordering::SeqCst),
+            self.traffic.closes_after_publish.load(Ordering::SeqCst),
+        )
     }
 }
 

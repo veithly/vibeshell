@@ -11,8 +11,17 @@ use std::{
 use vibeshell_native_core::{SftpCommand as Cmd, SftpResponse as Reply, SshFixture, Target};
 
 #[track_caller]
-fn wait(cx: &mut VisualTestContext, mut ready: impl FnMut(&mut VisualTestContext) -> bool) {
-    let deadline = Instant::now() + Duration::from_secs(12);
+fn wait(cx: &mut VisualTestContext, ready: impl FnMut(&mut VisualTestContext) -> bool) {
+    wait_with_limit(cx, Duration::from_secs(12), ready);
+}
+
+#[track_caller]
+fn wait_with_limit(
+    cx: &mut VisualTestContext,
+    max_wait: Duration,
+    mut ready: impl FnMut(&mut VisualTestContext) -> bool,
+) {
+    let deadline = Instant::now() + max_wait;
     while !ready(cx) {
         assert!(Instant::now() < deadline, "GPUI did not settle");
         std::thread::sleep(Duration::from_millis(5));
@@ -467,6 +476,56 @@ fn failed_status_after_publication_keeps_edits_unconfirmed(cx: &mut TestAppConte
     assert!(
         matches!(reply(&queue,Cmd::Read("/fixture/unknown.txt".into())).unwrap(), Reply::Data(bytes) if String::from_utf8_lossy(&bytes).contains("pending-not-confirmed"))
     );
+    assert_eq!(fixture.auth.load(Ordering::SeqCst), 1);
+}
+
+#[gpui::test]
+fn channel_close_after_publication_keeps_edits_unconfirmed_without_retry(cx: &mut TestAppContext) {
+    let fixture = SshFixture::new();
+    let profile = tempfile::tempdir().unwrap();
+    let (workspace, cx, queue) = open_fixture(
+        cx,
+        &fixture,
+        &profile,
+        &profile.path().join("disconnect.txt"),
+    );
+    let (before, 0, 0) = fixture.sftp_counts() else {
+        panic!("unexpected publication before review");
+    };
+    cx.simulate_input("unacknowledged edit");
+    cx.run_until_parked();
+    let edited = cx.read_entity(&workspace, |w, cx| {
+        w.documents.tabs[0].editor.read(cx).value().to_string()
+    });
+    assert!(edited.contains("unacknowledged edit"));
+    click(cx, "save-document");
+    click(cx, "confirm-remote-save");
+    // The raw SFTP client currently waits up to 10s for a pending reply even
+    // after EOF. Give that bounded wait enough headroom on slow hosts.
+    wait_with_limit(cx, Duration::from_secs(20), |cx| {
+        cx.read_entity(&workspace, |w, _| !w.documents.tabs[0].saving)
+    });
+    cx.read_entity(&workspace, |w, cx| {
+        let tab = &w.documents.tabs[0];
+        assert!(
+            tab.dirty
+                && tab
+                    .error
+                    .as_deref()
+                    .is_some_and(|e| e.contains("not confirmed")),
+            "{:?}",
+            tab.error
+        );
+        assert_eq!(tab.original, ORIGINAL);
+        assert_eq!(tab.editor.read(cx).value().as_ref(), edited);
+        assert!(tab.confirm_remote.is_none());
+    });
+    assert!(
+        matches!(reply(&queue, Cmd::Read("/fixture/disconnect.txt".into())).unwrap(), Reply::Data(bytes) if bytes == edited.as_bytes())
+    );
+    // Existing Files channel survives. Exactly one additional channel,
+    // POSIX rename and close, with no reconnect or second publication.
+    assert_eq!(fixture.sftp_counts(), (before + 1, 1, 1));
     assert_eq!(fixture.auth.load(Ordering::SeqCst), 1);
 }
 

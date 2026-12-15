@@ -1,25 +1,37 @@
 //! Each disposable SSH peer shares its in-memory files between authenticated
 //! SFTP channels. Never share storage across logins or touch the host.
-use super::{success, MemoryFiles};
+use super::{success, MemoryFiles, SftpTraffic};
+use russh::{server, ChannelId};
 use russh_sftp::{
     protocol::{
         Attrs, Data, FileAttributes, Handle, Name, OpenFlags, Packet, Status, StatusCode, Version,
     },
     server::Handler,
 };
-use std::{collections::HashMap, sync::Arc};
+use std::{
+    collections::HashMap,
+    sync::{atomic::Ordering, Arc},
+};
 use tokio::sync::Mutex;
 
 pub(super) struct SharedFiles {
     inner: Arc<Mutex<MemoryFiles>>,
     modes: HashMap<String, u32>,
+    traffic: Arc<SftpTraffic>,
+    channel: (server::Handle, ChannelId),
 }
 
 impl SharedFiles {
-    pub(super) fn new(inner: Arc<Mutex<MemoryFiles>>) -> Self {
+    pub(super) fn new(
+        inner: Arc<Mutex<MemoryFiles>>,
+        traffic: Arc<SftpTraffic>,
+        channel: (server::Handle, ChannelId),
+    ) -> Self {
         Self {
             inner,
             modes: HashMap::new(),
+            traffic,
+            channel,
         }
     }
 
@@ -172,6 +184,7 @@ impl Handler for SharedFiles {
             value
         }
         assert_eq!(request, "posix-rename@openssh.com");
+        self.traffic.renames.fetch_add(1, Ordering::SeqCst);
         let mut packet = data.as_slice();
         let from = string(&mut packet);
         let to = string(&mut packet);
@@ -185,9 +198,21 @@ impl Handler for SharedFiles {
         let mut inner = self.inner.lock().await;
         assert!(inner.files.contains_key(&to));
         let data = inner.files.remove(&from).ok_or(StatusCode::NoSuchFile)?;
-        let lost = to == "/fixture/unknown.txt";
+        let failure = to == "/fixture/unknown.txt";
+        let disconnect = to == "/fixture/disconnect.txt";
         inner.files.insert(to, data);
-        if lost {
+        drop(inner);
+        if disconnect {
+            // Close precisely the publishing SSH channel after commit. Do not
+            // return any response to russh-sftp. This task is owned by the
+            // disposable fixture runtime and holds no file lock while parked.
+            self.channel.0.close(self.channel.1).await.unwrap();
+            self.traffic
+                .closes_after_publish
+                .fetch_add(1, Ordering::SeqCst);
+            return std::future::pending().await;
+        }
+        if failure {
             return Err(StatusCode::Failure);
         }
         Ok(Packet::Status(success(id)))
