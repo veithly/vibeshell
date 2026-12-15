@@ -670,6 +670,11 @@ impl Panels {
                 this.files.prompt = Some(Prompt::Mkdir(this.prompt_input("Name", "", w, cx)));
             }))
             .child(button(cx, p, "Upload", |this, _, cx| this.upload(cx)))
+            .when(!self.files.is_local(), |bar| {
+                bar.child(button(cx, p, "Upload folder", |this, _, cx| {
+                    this.folder_picker(Direction::Upload, cx)
+                }))
+            })
     }
 
     // Never insert controls above the list after selecting a row: that can
@@ -699,6 +704,11 @@ impl Panels {
         }
         if let Some(entry) = self.files.selected() {
             controls = controls
+                .when(entry.is_dir && !self.files.is_local(), |bar| {
+                    bar.child(button(cx, p, "Download folder", |this, _, cx| {
+                        this.folder_picker(Direction::Download, cx)
+                    }))
+                })
                 .child(
                     button(
                         cx,

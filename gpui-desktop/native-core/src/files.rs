@@ -34,6 +34,8 @@ pub enum SftpCommand {
     Rmdir(String),
     Upload { local: PathBuf, remote: String },
     Download { remote: String, local: PathBuf },
+    UploadFolder { local: PathBuf, remote: String },
+    DownloadFolder { remote: String, local: PathBuf },
 }
 
 #[derive(Debug, Clone)]
@@ -156,7 +158,10 @@ impl Sftp {
     ) -> Result<(mpsc::Receiver<Response>, Transfer), String> {
         if !matches!(
             command,
-            SftpCommand::Upload { .. } | SftpCommand::Download { .. }
+            SftpCommand::Upload { .. }
+                | SftpCommand::Download { .. }
+                | SftpCommand::UploadFolder { .. }
+                | SftpCommand::DownloadFolder { .. }
         ) {
             return Err("Expected an upload or download".into());
         }
@@ -256,6 +261,12 @@ async fn execute(
             transfer::ensure_absent(sftp, &to).await?;
             // Standard SFTP v3 RENAME, not the replacing posix-rename extension.
             sftp.rename(from, to).await?;
+        }
+        SftpCommand::UploadFolder { local, remote } => {
+            transfer.folder(sftp, &local, &remote, cwd, true).await?;
+        }
+        SftpCommand::DownloadFolder { local, remote } => {
+            transfer.folder(sftp, &local, &remote, cwd, false).await?;
         }
         SftpCommand::Upload { local, remote } => {
             transfer.upload(sftp, &local, &remote).await?;

@@ -281,6 +281,7 @@ impl server::Handler for Peer {
 #[derive(Default)]
 struct MemoryFiles {
     files: HashMap<String, Vec<u8>>,
+    dirs: std::collections::HashSet<String>,
     listed: bool,
 }
 fn success(id: u32) -> Status {
@@ -331,7 +332,7 @@ impl russh_sftp::server::Handler for MemoryFiles {
         if file.len() as u64 != offset || (offset > 0 && path.starts_with("/fail-write/")) {
             return Err(StatusCode::Failure);
         }
-        if offset > 0 && path.starts_with("/slow/") {
+        if offset > 0 && (path.starts_with("/slow/") || path.starts_with("/fixture/slow/")) {
             tokio::time::sleep(std::time::Duration::from_millis(150)).await;
         }
         file.extend_from_slice(&bytes);
@@ -364,15 +365,35 @@ impl russh_sftp::server::Handler for MemoryFiles {
         Ok(success(id))
     }
 
+    async fn mkdir(
+        &mut self,
+        id: u32,
+        path: String,
+        _: FileAttributes,
+    ) -> Result<Status, StatusCode> {
+        let (parent, _) = path.rsplit_once('/').ok_or(StatusCode::Failure)?;
+        if (parent != "/fixture" && !self.dirs.contains(parent))
+            || self.files.contains_key(&path)
+            || !self.dirs.insert(path)
+        {
+            return Err(StatusCode::Failure);
+        }
+        Ok(success(id))
+    }
+
     async fn lstat(
         &mut self,
         id: u32,
         path: String,
     ) -> Result<russh_sftp::protocol::Attrs, StatusCode> {
-        let file = self.files.get(&path).ok_or(StatusCode::NoSuchFile)?;
         let mut attrs = FileAttributes::empty();
-        attrs.set_regular(true);
-        attrs.size = Some(file.len() as u64);
+        if path == "/fixture" || self.dirs.contains(&path) {
+            attrs.set_dir(true);
+        } else {
+            let file = self.files.get(&path).ok_or(StatusCode::NoSuchFile)?;
+            attrs.set_regular(true);
+            attrs.size = Some(file.len() as u64);
+        }
         Ok(russh_sftp::protocol::Attrs { id, attrs })
     }
 
@@ -416,36 +437,49 @@ impl russh_sftp::server::Handler for MemoryFiles {
         }
         Ok(success(id))
     }
-    async fn realpath(&mut self, id: u32, _: String) -> Result<Name, StatusCode> {
+    async fn realpath(&mut self, id: u32, path: String) -> Result<Name, StatusCode> {
         Ok(Name {
             id,
-            files: vec![File::dummy("/fixture")],
+            files: vec![File::dummy(if path.starts_with('/') {
+                path
+            } else {
+                "/fixture".to_owned()
+            })],
         })
     }
     async fn opendir(&mut self, id: u32, path: String) -> Result<Handle, StatusCode> {
         self.listed = false;
         Ok(Handle { id, handle: path })
     }
-    async fn readdir(&mut self, id: u32, _: String) -> Result<Name, StatusCode> {
-        if self.listed || self.files.is_empty() {
+    async fn readdir(&mut self, id: u32, directory: String) -> Result<Name, StatusCode> {
+        if self.listed {
             return Err(StatusCode::Eof);
         }
         self.listed = true;
-        Ok(Name {
-            id,
-            files: self
-                .files
-                .iter()
-                .map(|(path, bytes)| {
-                    // File::dummy supplies a directory attribute, which
-                    // incorrectly hides every file-only panel action.
+        let mut files = Vec::new();
+        for (path, bytes) in &self.files {
+            // Single-file failure fixtures flatten their synthetic prefixes.
+            if !self.dirs.is_empty() && path.rsplit_once('/').map(|(p, _)| p) != Some(&directory) {
+                continue;
+            }
+            let mut attrs = FileAttributes::empty();
+            attrs.set_regular(true);
+            attrs.size = Some(bytes.len() as u64);
+            files.push(File::new(path.rsplit('/').next().unwrap(), attrs));
+        }
+        for path in &self.dirs {
+            if let Some((parent, name)) = path.rsplit_once('/') {
+                if parent == directory {
                     let mut attrs = FileAttributes::empty();
-                    attrs.set_regular(true);
-                    attrs.size = Some(bytes.len() as u64);
-                    File::new(path.rsplit('/').next().unwrap(), attrs)
-                })
-                .collect(),
-        })
+                    attrs.set_dir(true);
+                    files.push(File::new(name, attrs));
+                }
+            }
+        }
+        if files.is_empty() {
+            return Err(StatusCode::Eof);
+        }
+        Ok(Name { id, files })
     }
 }
 

@@ -180,6 +180,9 @@ pub(super) fn execute(
             }
             fs::rename(child(&from)?, target)?;
         }
+        SftpCommand::UploadFolder { .. } | SftpCommand::DownloadFolder { .. } => {
+            anyhow::bail!("Folder transfers require an active SFTP session")
+        }
         SftpCommand::Upload { local, remote } => transfer.local_copy(&local, &child(&remote)?)?,
         SftpCommand::Download { remote, local } => transfer.local_copy(&child(&remote)?, &local)?,
     }

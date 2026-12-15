@@ -15,6 +15,8 @@ use std::{
 };
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
+mod folder;
+
 const COPYING: u8 = 0;
 const CANCELED: u8 = 1;
 const PUBLISHING: u8 = 2;
@@ -25,16 +27,26 @@ struct State {
     phase: AtomicU8,
     copied: AtomicU64,
     total: AtomicU64,
+    child: std::sync::Mutex<Option<Transfer>>,
 }
 
-/// One control per request, independent of which tab has focus. A successful
-/// cancellation must prevent publication even if the last write just finished.
+/// One control per request, independent of which tab has focus. Canceling a
+/// file prevents publication unless already committed to the final rename.
+/// For folders this also stops subsequent items; prior copies are retained.
 #[derive(Clone, Default)]
 pub struct Transfer(Arc<State>);
 
 impl Transfer {
     pub fn cancel(&self) -> bool {
-        self.transition(CANCELED)
+        if !self.transition(CANCELED) {
+            return false;
+        }
+        if let Ok(active) = self.0.child.lock() {
+            if let Some(file) = active.as_ref() {
+                file.cancel();
+            }
+        }
+        true
     }
 
     pub fn canceled(&self) -> bool {
@@ -46,8 +58,16 @@ impl Transfer {
     }
 
     pub fn progress(&self) -> (u64, u64) {
+        let child = self.0.child.lock().ok();
+        let pending = child
+            .as_deref()
+            .and_then(|slot| slot.as_ref())
+            .map_or(0, |file| file.0.copied.load(Ordering::Acquire));
         (
-            self.0.copied.load(Ordering::Acquire),
+            self.0
+                .copied
+                .load(Ordering::Acquire)
+                .saturating_add(pending),
             self.0.total.load(Ordering::Acquire),
         )
     }

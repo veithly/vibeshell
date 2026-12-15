@@ -11,12 +11,23 @@ pub(super) enum Direction {
 
 pub(super) struct Plan {
     pub(super) direction: Direction,
+    folder: bool,
     items: Vec<(PathBuf, String)>,
 }
 
 impl Plan {
     pub(super) fn review(&self) -> String {
         let (local, remote) = &self.items[0];
+        if self.folder {
+            let local = local.display().to_string();
+            let (source, dest) = match self.direction {
+                Direction::Upload => (local.as_str(), remote.as_str()),
+                Direction::Download => (remote.as_str(), local.as_str()),
+            };
+            return format!(
+                "Copy folder {source} to {dest}, including hidden files?\nUp to 10,000 entries and 32 levels. No links, merges or overwrites. Completed items remain if stopped."
+            );
+        }
         if self.items.len() == 1 {
             return match self.direction {
                 Direction::Upload => format!(
@@ -99,10 +110,77 @@ impl Panels {
         }
         self.files.prompt = Some(Prompt::Transfer(Plan {
             direction: Direction::Upload,
+            folder: false,
             items,
         }));
         self.files.notice = None;
         cx.notify();
+    }
+
+    /// Folder copies are opt-in. A file picker or drag cannot silently
+    /// promote a single file transfer into recursive access.
+    pub(super) fn folder_picker(&mut self, direction: Direction, cx: &mut Context<Self>) {
+        if !self.files.ready() || self.files.is_local() || self.files.document.is_some() {
+            return;
+        }
+        let selected = if direction == Direction::Download {
+            let Some(entry) = self.files.selected().filter(|e| e.is_dir).cloned() else {
+                return;
+            };
+            if paths::download_name(&entry.name) != entry.name {
+                return self.fail("Select a portable folder name.", cx);
+            }
+            Some(entry)
+        } else {
+            None
+        };
+        let generation = self.files.generation;
+        self.files.busy = Some("Selecting a folder…");
+        let label = if selected.is_some() {
+            "Choose destination folder"
+        } else {
+            "Choose folder to upload"
+        };
+        let picker = cx.prompt_for_paths(PathPromptOptions {
+            files: false,
+            directories: true,
+            multiple: false,
+            prompt: Some(label.into()),
+        });
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let picked = picker.await;
+            let _ = this.update(cx, |this, cx| {
+                if this.files.generation != generation {
+                    return;
+                }
+                this.files.busy = None;
+                cx.notify();
+                let folder = match picked {
+                    Ok(Ok(Some(mut paths))) if paths.len() == 1 => paths.pop().unwrap(),
+                    Ok(Ok(None)) => return,
+                    _ => return this.fail("The system directory picker is unavailable.", cx),
+                };
+                let item = if let Some(entry) = selected {
+                    (folder.join(entry.name), entry.path)
+                } else {
+                    let Some(name) = folder.file_name().and_then(|s| s.to_str()) else {
+                        return this.fail("Select a named folder with a UTF-8 name.", cx);
+                    };
+                    match this.files.target(name) {
+                        Ok(remote) => (folder, remote),
+                        Err(error) => return this.fail(error, cx),
+                    }
+                };
+                this.files.prompt = Some(Prompt::Transfer(Plan {
+                    direction,
+                    folder: true,
+                    items: vec![item],
+                }));
+                this.files.notice = None;
+            });
+        })
+        .detach();
     }
 
     pub(super) fn download_selection(&mut self, cx: &mut Context<Self>) {
@@ -149,6 +227,7 @@ impl Panels {
                             .collect();
                         this.files.prompt = Some(Prompt::Transfer(Plan {
                             direction: Direction::Download,
+                            folder: false,
                             items,
                         }));
                         this.files.notice = None;
@@ -166,6 +245,7 @@ impl Panels {
         self.start_batch(
             Plan {
                 direction: Direction::Download,
+                folder: false,
                 items: vec![(local, remote)],
             },
             cx,
@@ -192,10 +272,11 @@ impl Panels {
         cx.spawn(async move |weak, cx| {
             for (index, (local, remote)) in plan.items.into_iter().enumerate() {
                 let name = remote.rsplit('/').next().unwrap_or(&remote).to_owned();
-                let command = if upload {
-                    Command::Upload { local, remote }
-                } else {
-                    Command::Download { remote, local }
+                let command = match (plan.direction, plan.folder) {
+                    (Direction::Upload, true) => Command::UploadFolder { local, remote },
+                    (Direction::Download, true) => Command::DownloadFolder { remote, local },
+                    (Direction::Upload, false) => Command::Upload { local, remote },
+                    (Direction::Download, false) => Command::Download { remote, local },
                 };
                 // Dispatch inside update, so a dropped/replaced panel can never
                 // start a new item, and a cancel click cannot race the next one.

@@ -132,6 +132,51 @@ fn confirm_and_download_batches_on_one_session(cx: &mut TestAppContext) {
     assert_eq!(fs::read(dest.join("a.txt")).unwrap(), b"untouched");
     assert_eq!(fs::read(dest.join("b.bin")).unwrap(), bytes);
     assert_eq!(dest.read_dir().unwrap().count(), 2);
+    // An explicit directory picker and review are required in both directions.
+    let tree = tmp.path().join("tree");
+    fs::create_dir_all(tree.join("图/empty")).unwrap();
+    fs::write(tree.join("图/.payload"), &bytes).unwrap();
+    let choose_folder = |cx: &mut VisualTestContext, folder: &PathBuf| {
+        cx.simulate_path_prompt_response(|opts| {
+            assert!(opts.directories && !opts.multiple && !opts.files);
+            Some(vec![folder.clone()])
+        });
+        cx.run_until_parked();
+        cx.read_entity(&panel, |p, _| {
+            let Some(Prompt::Transfer(plan)) = &p.files.prompt else {
+                panic!("Missing folder confirmation")
+            };
+            let review = plan.review();
+            assert!(review.contains("including hidden files") && review.contains("/fixture/tree"));
+        });
+    };
+    click(cx, "Upload folder");
+    choose_folder(cx, &tree);
+    click(cx, "Cancel");
+    assert_eq!(cx.read_entity(&panel, |p, _| p.files.entries.len()), 2);
+    click(cx, "Upload folder");
+    choose_folder(cx, &tree);
+    click(cx, "Confirm upload");
+    wait(cx, ready);
+    cx.read_entity(&panel, |p, _| {
+        let receipt = p.files.report.as_ref().unwrap();
+        assert!(receipt.failures.is_empty(), "{:?}", receipt.failures);
+        assert_eq!(receipt.completed, 1);
+        assert!(p.files.entries[0].is_dir && p.files.entries[0].name == "tree");
+    });
+    click(cx, "files-row-0");
+    click(cx, "Download folder");
+    choose_folder(cx, &dest);
+    assert!(!dest.join("tree").exists());
+    click(cx, "Confirm download");
+    wait(cx, ready);
+    cx.read_entity(&panel, |p, _| {
+        let receipt = p.files.report.as_ref().unwrap();
+        assert!(receipt.failures.is_empty(), "{:?}", receipt.failures);
+        assert_eq!(receipt.completed, 1);
+    });
+    assert_eq!(fs::read(dest.join("tree/图/.payload")).unwrap(), bytes);
+    assert!(dest.join("tree/图/empty").is_dir());
     assert_eq!(fixture.auth.load(Ordering::SeqCst), 1);
     assert!(!cx.read_entity(&session, |s, cx| s.dirty(cx)));
 }
