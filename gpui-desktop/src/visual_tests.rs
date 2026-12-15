@@ -169,3 +169,72 @@ fn capture_workspace() {
         (1600, 1200),
     );
 }
+
+#[test]
+#[ignore = "requires a Vulkan adapter and synthetic local files"]
+fn capture_documents() {
+    let fixture = tempfile::tempdir().unwrap();
+    fs::write(fixture.path().join("README.md"), "# VibeShell\n").unwrap();
+    fs::write(
+        fixture.path().join("settings.json"),
+        "{\n  \"label\": \"Local file · 文件\",\n  \"version\": 1\n}\n",
+    )
+    .unwrap();
+    let destination = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../test-results")
+        .join(format!(
+            "gpui-documents-{}",
+            SystemTime::now()
+                .duration_since(SystemTime::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+    fs::create_dir_all(&destination).unwrap();
+    eprintln!("GPUI document frames: {}", destination.display());
+    let platform = gpui_platform::current_platform(true);
+    let mut cx = HeadlessAppContext::with_platform(
+        platform.text_system(),
+        Arc::new(()),
+        gpui_platform::current_headless_renderer,
+    );
+    cx.update(|cx| {
+        panels::init(cx);
+        cx.set_global(Theme("paper-white".into()));
+        panels::input_colors("paper-white", cx);
+    });
+    for (width, height) in [(800, 600), (1200, 800)] {
+        let cwd = fixture.path().to_owned();
+        let view = cx
+            .open_window(
+                size(px(width as f32), px(height as f32)),
+                move |window, cx| {
+                    cx.new(|cx| {
+                        let mut w =
+                            Workspace::new(Err("No backend".into()), None, Ok(None), window, cx);
+                        w.queue_documents(
+                            &cwd,
+                            ["README.md".into(), "settings.json".into()],
+                            window,
+                            cx,
+                        );
+                        w
+                    })
+                },
+            )
+            .unwrap();
+        cx.simulate_window_scale_factor_change(view.into(), 1.);
+        cx.run_until_parked();
+        view.update(&mut cx, |w, _, _| {
+            assert_eq!(w.page_ids().count(), 2);
+            assert!(w.tabs.is_empty() && w.active_editor().is_some());
+        })
+        .unwrap();
+        capture(
+            &mut cx,
+            view.into(),
+            &destination,
+            &format!("{width}-documents"),
+            (width, height),
+        );
+    }
+}

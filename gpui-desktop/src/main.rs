@@ -141,7 +141,13 @@ fn main() {
         apply_appearance(cx.window_appearance(), cx);
         let open = cx.open_window(chrome::options(cx), move |window, cx| {
             cx.activate(true);
-            cx.new(|cx| Workspace::new(backend, None, snapshot, window, cx))
+            cx.new(|cx| {
+                let mut workspace = Workspace::new(backend, None, snapshot, window, cx);
+                if let Ok(cwd) = std::env::current_dir() {
+                    workspace.queue_documents(&cwd, std::env::args_os().skip(1), window, cx);
+                }
+                workspace
+            })
         });
         cx.spawn(async move |cx| {
             if let Err(error) = open.await {

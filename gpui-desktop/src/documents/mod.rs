@@ -2,6 +2,11 @@
 //! keyboard navigation with sessions, not their transports or snapshot.
 mod io;
 
+use std::{
+    ffi::OsString,
+    path::{Path, PathBuf},
+};
+
 use crate::{
     Workspace, button, icon, launcher::tool, layout::PageId, terminal::Preferences, theme::Palette,
 };
@@ -15,11 +20,12 @@ use gpui_base::input::{Editor, EditorState, InputEvent};
 pub(super) struct Documents {
     tabs: Vec<Document>,
     opening: bool,
+    launch_paths: Vec<PathBuf>,
 }
 
 struct Document {
     id: PageId,
-    path: std::path::PathBuf,
+    path: PathBuf,
     editor: Entity<EditorState>,
     original: String,
     dirty: bool,
@@ -76,21 +82,71 @@ impl Workspace {
         }
     }
 
+    /// Explicit cold-start paths only. Never run a command, handle a URL,
+    /// or consume file associations from another running instance.
+    pub(super) fn queue_documents(
+        &mut self,
+        cwd: &Path,
+        args: impl IntoIterator<Item = OsString>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.owner.is_some() {
+            return;
+        }
+        self.documents.launch_paths = args
+            .into_iter()
+            .filter(|arg| {
+                let text = arg.to_string_lossy();
+                !text.is_empty() && !text.starts_with('-') && !text.contains("://")
+            })
+            .map(|arg| cwd.join(arg))
+            .collect();
+        self.open_launch_documents(window, cx);
+    }
+
+    pub(super) fn open_launch_documents(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // Restore first, so saved session IDs never collide with document IDs.
+        if self.dialog.is_none() && !self.documents.launch_paths.is_empty() {
+            let paths = std::mem::take(&mut self.documents.launch_paths);
+            self.load_documents(Some(paths), window, cx);
+        }
+    }
+
     pub(super) fn pick_documents(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.load_documents(None, window, cx);
+    }
+
+    fn load_documents(
+        &mut self,
+        paths: Option<Vec<PathBuf>>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if self.owner.is_some() || self.dialog.is_some() || self.documents.opening {
             return;
         }
         self.cancel_gesture(cx);
         self.documents.opening = true;
-        let picker = cx.prompt_for_paths(PathPromptOptions {
-            files: true,
-            directories: false,
-            multiple: true,
-            prompt: Some("Open text files".into()),
+        let picker = paths.is_none().then(|| {
+            cx.prompt_for_paths(PathPromptOptions {
+                files: true,
+                directories: false,
+                multiple: true,
+                prompt: Some("Open text files".into()),
+            })
         });
         cx.spawn_in(window, async move |this, cx| {
-            let result = match picker.await {
-                Ok(Ok(Some(paths))) => {
+            let selection = if let Some(picker) = picker {
+                match picker.await {
+                    Ok(Ok(selected)) => Ok(selected),
+                    _ => Err("The system file picker is unavailable."),
+                }
+            } else {
+                Ok(paths)
+            };
+            let result = match selection {
+                Ok(Some(paths)) => {
                     let Ok((open, used)) = this.read_with(cx, |s, _| {
                         let tabs = &s.documents.tabs;
                         (
@@ -105,8 +161,8 @@ impl Workspace {
                             .await,
                     ))
                 }
-                Ok(Ok(None)) => Ok(None),
-                _ => Err("The system file picker is unavailable."),
+                Ok(None) => Ok(None),
+                Err(error) => Err(error),
             };
             let _ = this.update_in(cx, |this, window, cx| {
                 this.documents.opening = false;
@@ -168,7 +224,9 @@ impl Workspace {
         {
             self.activate(id, window, cx);
         }
-        self.notice = batch.error;
+        if batch.error.is_some() {
+            self.notice = batch.error;
+        }
         cx.notify();
     }
 

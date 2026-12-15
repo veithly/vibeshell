@@ -407,3 +407,37 @@ fn detached_tab_drag_return(cx: &mut TestAppContext) {
     });
     assert!(!cx.windows().contains(&receiver));
 }
+
+#[gpui::test]
+fn documents_cold_start_waits_for_modal_and_never_launches_a_shell(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("run.sh"), "exit 1\n").unwrap();
+    std::fs::write(dir.path().join("--flag"), "not a document").unwrap();
+    let (workspace, cx) = workspace(cx);
+    cx.update(|window, cx| {
+        workspace.update(cx, |w, cx| {
+            // A modal may own focus before the main window has drawn.
+            w.dialog = Some(Dialog::Settings);
+            w.queue_documents(
+                dir.path(),
+                ["--flag".into(), "https://invalid/".into(), "run.sh".into()],
+                window,
+                cx,
+            );
+            assert!(w.page_ids().next().is_none());
+        });
+    });
+    cx.run_until_parked();
+    cx.read_entity(&workspace, |w, _| assert_eq!(w.active, None));
+    cx.simulate_keystrokes("escape");
+    cx.run_until_parked();
+    cx.read_entity(&workspace, |w, cx| {
+        assert!(w.tabs.is_empty());
+        assert_eq!(w.page_ids().count(), 1);
+        assert!(w.notice.is_none());
+        assert_eq!(
+            w.active_editor().unwrap().read(cx).value().as_ref(),
+            "exit 1\n"
+        );
+    });
+}

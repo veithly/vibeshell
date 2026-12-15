@@ -53,3 +53,31 @@ command, or read private credentials from the released application.
 
 Keep the remaining features and untested cases visible in the
 [acceptance matrix](../docs/gpui-qa/README.md).
+
+## Standalone local text tabs
+
+In the main window, use **Open local files** (the document icon next to +)
+or **Cmd/Ctrl+O**. Select one or more UTF-8 documents. You can also pass
+explicit paths on cold start, for example `vibeshell-gpui ./README.md`.
+Files open in separate tabs without launching a local shell or connecting
+to SSH. When offered workspace restoration, finish that choice first.
+
+- **Ctrl+Tab** and **Ctrl+Shift+Tab** cycle through terminal and document tabs.
+  **Cmd/Ctrl+S** saves the active document; **Cmd/Ctrl+W** closes it. A dot
+  marks unsaved edits. Save or discard them before leaving the app.
+- **Cmd/Ctrl+Shift+O** opens the SSH launcher. **Cmd/Ctrl+,** opens Settings.
+  **Cmd/Ctrl+N** opens Add Server; use **Ctrl+Shift+N** in a terminal, where
+  plain Ctrl+N remains a shell key, like Ctrl+W and Ctrl+S.
+- The editor rejects NULs, invalid UTF-8 and files over 4 MiB. Opening is
+  bounded to 128 documents and 32 MiB of original text. Saving checks for
+  external changes before replacement but cannot guarantee exclusive access.
+  File paths, contents and unsaved edits are not part of session restoration.
+- This covers local text editing, not Markdown rendering, media/archive
+  previews, file associations, reusing a running instance, or splitting and
+  detaching document tabs. The session Files button remains the browser for
+  local shell and SFTP file operations.
+
+On Linux, the separate opt-in offscreen check is
+`cargo test --locked --manifest-path gpui-desktop/Cargo.toml -p vibeshell-gpui --features ui-tests --bin vibeshell-gpui visual_tests::capture_documents -- --exact --ignored --nocapture`.
+It opens synthetic documents at 800×600 and 1200×800. This does not exercise
+the native OS picker.

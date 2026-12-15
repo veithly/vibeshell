@@ -301,7 +301,7 @@ impl Workspace {
             .rounded_lg()
             .bg(material.floating(
                 p,
-                !self.tabs.is_empty(),
+                self.page_ids().next().is_some(),
                 matches!(dialog, Dialog::AddProfile | Dialog::Settings),
             ))
             .overflow_hidden()

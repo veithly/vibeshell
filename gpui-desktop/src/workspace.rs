@@ -330,6 +330,7 @@ impl Workspace {
         self.dialog = None;
         self.notice = None;
         self.refocus(window, cx);
+        self.open_launch_documents(window, cx);
         cx.notify();
     }
 
