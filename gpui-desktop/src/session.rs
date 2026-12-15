@@ -146,6 +146,14 @@ impl Session {
     }
 
     pub fn show(&mut self, page: Page, backend: &Result<Backend, String>, cx: &mut Context<Self>) {
+        if page == Page::Plugins {
+            let target = self
+                .connected
+                .clone()
+                .map(|id| (id, self.target == Target::Local, self.title.clone()));
+            self.panels
+                .update(cx, |p, _| p.set_plugins(backend, target));
+        }
         if page == Page::Files {
             let Some(id) = self.connected.clone() else {
                 return;
@@ -210,6 +218,7 @@ impl Session {
                     cx.notify();
                 }
                 Ok(BackendEvent::Closed) | Err(TryRecvError::Disconnected) => {
+                    self.panels.update(cx, |p, cx| p.plugin_disconnected(cx));
                     self.connected = None;
                     self.ended = true;
                     self.challenge = None;

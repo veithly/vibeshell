@@ -2,6 +2,7 @@
 //! fields and editor selections stay alive when switching between pages.
 mod files;
 mod paths;
+mod plugins;
 mod profile;
 mod settings;
 use crate::terminal::Preferences;
@@ -24,6 +25,7 @@ pub fn init(cx: &mut App) {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Page {
+    Plugins,
     Files,
     Settings,
     Connect,
@@ -39,6 +41,7 @@ pub struct Panels {
     page: Page,
     theme: String,
     files: Files,
+    plugins: plugins::Plugins,
     profile: Option<ProfileForm>,
     show_hidden: bool,
     wrap: bool,
@@ -144,6 +147,7 @@ impl Panels {
             page: Page::Files,
             theme: "paper-white".into(),
             files: Files::default(),
+            plugins: plugins::Plugins::default(),
             profile: None,
             show_hidden: prefs.show_hidden,
             wrap: prefs.wrap,
@@ -159,6 +163,9 @@ impl Panels {
         }
         if page == Page::Settings {
             self.settings.open();
+        }
+        if page != Page::Plugins {
+            self.plugins.cancel_review();
         }
         self.page = page;
         self.theme = theme.to_string();
@@ -180,6 +187,7 @@ impl Panels {
             return;
         }
         self.profile = None;
+        self.plugins.cancel_review();
         cx.emit(PanelEvent::Close);
     }
 }
@@ -192,6 +200,10 @@ impl Render for Panels {
         }
         let p = palette(&self.theme);
         let (title, body) = match self.page {
+            Page::Plugins => (
+                "Plugins",
+                self.plugin_view(window, p, cx).into_any_element(),
+            ),
             Page::Files => (
                 if self.files.is_local() {
                     "Local files"

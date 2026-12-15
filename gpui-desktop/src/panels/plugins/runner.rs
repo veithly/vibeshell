@@ -1,0 +1,401 @@
+use super::{
+    Panels, PluginEntry, PluginRecord, Plugins, Prompt, button, chip, field, input, row, stack,
+};
+use crate::theme::Palette;
+use gpui::{ClipboardItem, Context, Div, FontWeight, Window, div, prelude::*, px};
+use serde_json::Value;
+use std::{collections::BTreeMap, sync::mpsc::TryRecvError, time::Duration};
+use vibeshell_native_core::{
+    PluginReview,
+    plugins::{PluginAction, PluginInputKind, PluginOutputKind},
+    services::session::ServerStatus,
+};
+
+impl Plugins {
+    fn prepare(&self, cx: &Context<Panels>) -> Result<PluginReview, String> {
+        let target = self.target.as_ref().ok_or("Session disconnected.")?;
+        let record = self.record().ok_or("Choose a plugin.")?;
+        let mut inputs = BTreeMap::new();
+        let id = match &record.manifest.entry {
+            PluginEntry::Native { .. } => "status",
+            PluginEntry::Commands { actions } => {
+                let action = actions
+                    .get(self.action.ok_or("Select an action.")?)
+                    .ok_or("Action unavailable.")?;
+                for (definition, value) in action.inputs.iter().zip(&self.fields) {
+                    let text = value.read(cx).value().to_string();
+                    if text.trim().is_empty() {
+                        if definition.required {
+                            return Err(format!("{} is required.", definition.label));
+                        }
+                        continue;
+                    }
+                    let input = match definition.kind {
+                        PluginInputKind::Boolean => {
+                            Value::Bool(text.parse().map_err(|_| "Choose true or false.")?)
+                        }
+                        _ => Value::String(text),
+                    };
+                    inputs.insert(definition.id.clone(), input);
+                }
+                action.id.as_str()
+            }
+        };
+        self.host()?
+            .review_plugin(record, &target.id, target.local, id, inputs)
+    }
+}
+
+impl Panels {
+    pub(super) fn pick_action(
+        &mut self,
+        index: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let s = &mut self.plugins;
+        let Some(record) = s.record() else {
+            return;
+        };
+        let fields = match &record.manifest.entry {
+            PluginEntry::Native { .. } => Vec::new(),
+            PluginEntry::Commands { actions } => {
+                let Some(action) = actions.get(index) else {
+                    return;
+                };
+                action
+                    .inputs
+                    .iter()
+                    .map(|_| field("Action input", "", false, window, cx))
+                    .collect()
+            }
+        };
+        s.action = Some(index);
+        s.fields = fields;
+        s.result = None;
+        s.prompt = None;
+        s.notice = None;
+    }
+
+    fn execute_review(&mut self, cx: &mut Context<Self>) {
+        let s = &mut self.plugins;
+        let Some(Prompt::Review(review)) = s.prompt.take() else {
+            return;
+        };
+        if s.busy.is_some() || s.target.is_none() {
+            return;
+        }
+        let rx = match s.host().and_then(|backend| review.run(backend)) {
+            Ok(rx) => rx,
+            Err(error) => {
+                s.notice = Some(Err(error));
+                return;
+            }
+        };
+        let generation = s.generation;
+        s.busy = Some("Running the reviewed action…");
+        s.notice = None;
+        s.result = None;
+        cx.spawn(async move |this, cx| {
+            let result = loop {
+                match rx.try_recv() {
+                    Ok(result) => break result,
+                    Err(TryRecvError::Disconnected) => break Err("Plugin worker stopped.".into()),
+                    Err(TryRecvError::Empty) => {
+                        cx.background_executor()
+                            .timer(Duration::from_millis(40))
+                            .await;
+                        if !this
+                            .read_with(cx, |this, _| this.plugins.generation == generation)
+                            .unwrap_or(false)
+                        {
+                            return;
+                        }
+                    }
+                }
+            };
+            let _ = this.update(cx, |this, cx| {
+                let s = &mut this.plugins;
+                if generation != s.generation {
+                    return;
+                }
+                s.busy = None;
+                if s.target.is_some() {
+                    match result {
+                        Ok(value) => s.result = Some(value),
+                        Err(e) => s.notice = Some(Err(e)),
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn action_inputs(&self, action: &PluginAction, p: Palette, cx: &Context<Self>) -> Div {
+        let mut form = stack().child(action.description.clone());
+        for (index, (spec, editor)) in action.inputs.iter().zip(&self.plugins.fields).enumerate() {
+            form = form.child(format!(
+                "{}{}",
+                spec.label,
+                if spec.required { " *" } else { "" }
+            ));
+            if !spec.description.is_empty() {
+                form = form.child(div().text_color(p.fg_dark).child(spec.description.clone()));
+            }
+            let mut options = match spec.kind {
+                PluginInputKind::Boolean => vec!["true".into(), "false".into()],
+                PluginInputKind::Select => spec.options.clone(),
+                _ => {
+                    if !spec.placeholder.is_empty() {
+                        form = form.child(
+                            div()
+                                .text_color(p.fg_dark)
+                                .child(format!("Example: {}", spec.placeholder)),
+                        );
+                    }
+                    form = form.child(row().child(input(editor, p)));
+                    continue;
+                }
+            };
+            if !spec.required {
+                options.insert(0, String::new());
+            }
+            let mut choices = row();
+            for (i, value) in options.into_iter().enumerate() {
+                let active = editor.read(cx).value().as_ref() == value.as_str();
+                let label = if value.is_empty() {
+                    "Default".into()
+                } else {
+                    value.clone()
+                };
+                choices = choices.child(chip(
+                    ("option", index * 34 + i),
+                    label,
+                    active,
+                    p,
+                    cx,
+                    move |this, w, cx| {
+                        if let Some(editor) = this.plugins.fields.get(index) {
+                            editor.update(cx, |input, cx| input.set_value(value.clone(), w, cx));
+                        }
+                    },
+                ));
+            }
+            form = form.child(choices);
+        }
+        form
+    }
+
+    pub(super) fn action_view(
+        &self,
+        r: &PluginRecord,
+        index: usize,
+        p: Palette,
+        cx: &Context<Self>,
+    ) -> Div {
+        let s = &self.plugins;
+        let action = match &r.manifest.entry {
+            PluginEntry::Commands { actions } => actions.get(index),
+            PluginEntry::Native { .. } => None,
+        };
+        let mut pane = stack()
+            .child(
+                row()
+                    .child(button(cx, p, "‹ Actions", |this, _, _| {
+                        let selected = this.plugins.selected;
+                        this.plugins.select(selected);
+                    }))
+                    .child(r.manifest.name.clone()),
+            )
+            .child(
+                div().font_weight(FontWeight::SEMIBOLD).child(
+                    action
+                        .map(|a| a.name.clone())
+                        .unwrap_or_else(|| "Performance snapshot".into()),
+                ),
+            );
+        if s.target.is_none() {
+            return pane.child("Session disconnected.");
+        }
+        if let Some(Prompt::Review(review)) = &s.prompt {
+            let description = if review.guarded() {
+                "Approval required. Review this operation carefully."
+            } else {
+                "Review the action for this host."
+            };
+            // A separate confirmation screen prevents editing after preview.
+            // Escape invisible/control characters in untrusted argument text.
+            return pane
+                .child(div().text_color(p.orange).child(description))
+                .child(
+                    div()
+                        .p(px(10.))
+                        .rounded_md()
+                        .bg(p.bg_dark)
+                        .child(visible_command(review.command())),
+                )
+                .child(
+                    "Commands are recorded in activity history. Never include passwords or tokens.",
+                )
+                .child(
+                    row()
+                        .child(button(cx, p, "Cancel", |this, _, _| {
+                            this.plugins.cancel_review()
+                        }))
+                        .child(
+                            button(cx, p, "Run once", |this, _, cx| this.execute_review(cx))
+                                .bg(if review.guarded() { p.red } else { p.accent })
+                                .text_color(p.on_accent),
+                        ),
+                );
+        }
+        if let Some(action) = action {
+            pane = pane.child(self.action_inputs(action, p, cx));
+        }
+        pane = pane.child(
+            row().child(
+                button(cx, p, "Review action", |this, _, cx| {
+                    let s = &mut this.plugins;
+                    s.notice = None;
+                    match s.prepare(cx) {
+                        Ok(review) => s.prompt = Some(Prompt::Review(review)),
+                        Err(error) => s.notice = Some(Err(error)),
+                    }
+                })
+                .bg(p.accent)
+                .text_color(p.on_accent),
+            ),
+        );
+        if let Some(result) = &s.result {
+            pane = pane.child(
+                row()
+                    .child(format!(
+                        "{} ms{}",
+                        result.duration_ms,
+                        if result.truncated {
+                            " · truncated"
+                        } else {
+                            ""
+                        }
+                    ))
+                    .child(button(cx, p, "Copy output", |this, _, cx| {
+                        if let Some(r) = &this.plugins.result {
+                            cx.write_to_clipboard(ClipboardItem::new_string(r.output.clone()));
+                        }
+                    })),
+            );
+            let data = &result.output;
+            if action.is_none()
+                && let Ok(status) = serde_json::from_str::<ServerStatus>(data)
+            {
+                pane = pane.child(metrics(status, p));
+            } else if let Some(action) = action.filter(|a| a.output.kind == PluginOutputKind::Table)
+            {
+                pane = pane.child(table(action, data, p));
+            } else {
+                let text = if data.is_empty() {
+                    "Completed without output.".into()
+                } else {
+                    data.chars().take(16000).collect::<String>()
+                };
+                if text.len() < data.len() {
+                    pane = pane.child("Preview limited. Copy output for the full result.");
+                }
+                pane = pane.child(div().p(px(8.)).rounded_md().bg(p.bg_dark).child(text));
+            }
+        }
+        pane
+    }
+}
+
+fn visible_command(command: &str) -> String {
+    let mut display = String::new();
+    for c in command.chars() {
+        if c == '\n' {
+            display.push_str("\\n\n");
+        } else if c.is_control()
+            || matches!(c,'\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+        {
+            display.extend(c.escape_default());
+        } else {
+            display.push(c);
+        }
+    }
+    display
+}
+
+fn metrics(status: ServerStatus, p: Palette) -> Div {
+    use super::super::paths::size_label;
+    let mut pane = stack()
+        .p(px(8.))
+        .bg(p.bg_dark)
+        .rounded_md()
+        .child(format!(
+            "{} · up {}h {}m",
+            status.hostname,
+            status.uptime_seconds / 3600,
+            status.uptime_seconds / 60 % 60
+        ))
+        .child(format!(
+            "CPU {:.1}% · {} cores · load {:.2}",
+            status.cpu.usage_percent, status.cpu.core_count, status.cpu.load_average[0]
+        ))
+        .child(format!(
+            "Memory {:.1}% · {} / {}",
+            status.memory.usage_percent,
+            size_label(status.memory.used),
+            size_label(status.memory.total)
+        ));
+    for disk in status.disks.into_iter().take(24) {
+        pane = pane.child(format!(
+            "{}   {:.1}% · {} free",
+            disk.mount_point,
+            disk.usage_percent,
+            size_label(disk.available)
+        ));
+    }
+    for network in status.network.into_iter().take(24) {
+        pane = pane.child(format!(
+            "{}   ↓ {}   ↑ {}",
+            network.interface,
+            size_label(network.rx_bytes),
+            size_label(network.tx_bytes)
+        ));
+    }
+    pane
+}
+
+fn table(action: &PluginAction, data: &str, p: Palette) -> Div {
+    let columns = &action.output.columns;
+    let cells = |values: Vec<String>| {
+        let mut line = div().flex().flex_none().gap(px(10.));
+        for value in values {
+            line = line.child(div().w(px(132.)).flex_none().truncate().child(value));
+        }
+        line
+    };
+    let mut rows = stack().child(
+        cells(columns.clone())
+            .font_weight(FontWeight::SEMIBOLD)
+            .text_color(p.accent),
+    );
+    for (i, line) in data.lines().filter(|s| !s.trim().is_empty()).enumerate() {
+        if i >= 100 {
+            rows = rows.child("Showing 100 rows. Copy output for the rest.");
+            break;
+        }
+        rows = rows.child(cells(
+            line.splitn(columns.len(), action.output.delimiter.as_str())
+                .map(str::to_owned)
+                .collect(),
+        ));
+    }
+    div().child(
+        div()
+            .id("plugin-table")
+            .w_full()
+            .overflow_x_scroll()
+            .child(rows),
+    )
+}

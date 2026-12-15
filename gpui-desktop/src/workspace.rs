@@ -408,6 +408,10 @@ impl Workspace {
             current.update(cx, |s, cx| s.show(page, &self.backend, cx));
             return;
         }
+        if page == Page::Plugins {
+            self.panels
+                .update(cx, |panel, _| panel.set_plugins(&self.backend, None));
+        }
         self.dialog = Some(if page == Page::Connect {
             Dialog::AddProfile
         } else {
@@ -446,6 +450,7 @@ impl Workspace {
                 "t" if self.owner.is_none() => self.show_launcher(false, window, cx),
                 "w" if self.active.is_some() => self.ask_close(self.active.unwrap(), window, cx),
                 "," => self.panel(Page::Settings, window, cx),
+                "p" if m.shift => self.panel(Page::Plugins, window, cx),
                 "o" if self.owner.is_none() => self.show_launcher(true, window, cx),
                 _ => return,
             }

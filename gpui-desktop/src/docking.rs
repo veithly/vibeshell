@@ -417,6 +417,10 @@ impl Workspace {
                 }),
         )
         .child(
+            tool("Plugins", icon::PLUGINS, p)
+                .on_click(cx.listener(|s, _, w, cx| s.panel(Page::Plugins, w, cx))),
+        )
+        .child(
             tool("Settings", icon::SETTINGS, p)
                 .on_click(cx.listener(|s, _, w, cx| s.panel(Page::Settings, w, cx))),
         )

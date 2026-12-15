@@ -3,7 +3,9 @@
 use crate::{
     backend::{runtime, Backend},
     local_shell::LocalShellState,
-    plugins::{agent, PluginExecuteRequest, PluginExecutionResult, PluginRecord, MAX_PLUGIN_SETTINGS_BYTES},
+    plugins::{
+        agent, PluginExecuteRequest, PluginExecutionResult, PluginRecord, MAX_PLUGIN_SETTINGS_BYTES,
+    },
     services::plugin as host,
     session::SessionState,
 };
@@ -54,8 +56,10 @@ impl PluginReview {
                 }
             } else {
                 match backend.sessions.get(id).await {
-                    Some(session) => session.get_state().await == SessionState::Connected
-                        && !agent::is_local(&backend.sessions, id).await,
+                    Some(session) => {
+                        session.get_state().await == SessionState::Connected
+                            && !agent::is_local(&backend.sessions, id).await
+                    }
                     None => false,
                 }
             };
@@ -91,7 +95,9 @@ impl Backend {
     // Another open window may have reimported an external plugin, changed its
     // requested permissions or edited settings. Never grant a stale selection.
     fn check_plugin(&self, selected: &PluginRecord) -> Result<(), String> {
-        let current = self.plugins()?.into_iter()
+        let current = self
+            .plugins()?
+            .into_iter()
             .find(|r| r.manifest.id == selected.manifest.id)
             .ok_or("Plugin removed. Refresh the catalog.")?;
         if serde_json::to_value(&current).map_err(|e| e.to_string())?
@@ -102,7 +108,11 @@ impl Backend {
         Ok(())
     }
 
-    pub fn change_plugin(&self, selected: &PluginRecord, change: PluginChange) -> Result<(), String> {
+    pub fn change_plugin(
+        &self,
+        selected: &PluginRecord,
+        change: PluginChange,
+    ) -> Result<(), String> {
         self.check_plugin(selected)?;
         let db = self.database();
         let id = &selected.manifest.id;
@@ -121,10 +131,12 @@ impl Backend {
                 if json.len() > MAX_PLUGIN_SETTINGS_BYTES {
                     return Err("Plugin preferences exceed 16 KiB.".into());
                 }
-                db.plugin_installation_update_settings(id, &json).map_err(|e| e.to_string())?;
+                db.plugin_installation_update_settings(id, &json)
+                    .map_err(|e| e.to_string())?;
             }
             PluginChange::Uninstall if selected.installed => {
-                db.plugin_installation_delete(id).map_err(|e| e.to_string())?;
+                db.plugin_installation_delete(id)
+                    .map_err(|e| e.to_string())?;
             }
             _ => return Err("Installation changed. Refresh the catalog.".into()),
         }
@@ -153,14 +165,25 @@ impl Backend {
             sudo_password: None,
         };
         let prepared = agent::prepare(self.database(), &request, local)?;
-        let program = prepared.command.split_ascii_whitespace().next().unwrap_or_default();
+        let program = prepared
+            .command
+            .split_ascii_whitespace()
+            .next()
+            .unwrap_or_default();
         if matches!(program.rsplit('/').next(), Some("sudo" | "doas" | "pkexec")) {
             return Err("Elevated actions are unavailable in the native preview.".into());
         }
-        if cfg!(windows) && local && !prepared.native_status && std::env::var_os("SHELL").is_none() {
-            return Err("Local command actions require a POSIX shell. Use an SSH session instead.".into());
+        if cfg!(windows) && local && !prepared.native_status && std::env::var_os("SHELL").is_none()
+        {
+            return Err(
+                "Local command actions require a POSIX shell. Use an SSH session instead.".into(),
+            );
         }
-        Ok(PluginReview { request, local, prepared })
+        Ok(PluginReview {
+            request,
+            local,
+            prepared,
+        })
     }
 }
 
@@ -186,30 +209,46 @@ mod tests {
                 "program": "inert-fixture", "args": ["{{input.text}}"],
                 "inputs": [{"id": "text", "label": "Text", "required": true}]
             }]}
-        }).to_string()
+        })
+        .to_string()
     }
 
     #[test]
     fn catalog_lifecycle_is_persistent_and_checks_stale_grants() {
         let (dir, b) = fixture();
-        let get = |b: &Backend| b.plugins().unwrap().into_iter()
-            .find(|r| r.manifest.id == "server-performance").unwrap();
+        let get = |b: &Backend| {
+            b.plugins()
+                .unwrap()
+                .into_iter()
+                .find(|r| r.manifest.id == "server-performance")
+                .unwrap()
+        };
         let first = get(&b);
         assert!(!first.installed);
         b.change_plugin(&first, PluginChange::Install).unwrap();
         let installed = get(&b);
         assert!(installed.enabled);
-        assert!(b.change_plugin(&installed, PluginChange::Preferences(json!([]))).is_err());
-        assert!(b.change_plugin(&installed, PluginChange::Preferences(
-            json!({"test": "x".repeat(MAX_PLUGIN_SETTINGS_BYTES)}))).is_err());
+        assert!(b
+            .change_plugin(&installed, PluginChange::Preferences(json!([])))
+            .is_err());
+        assert!(b
+            .change_plugin(
+                &installed,
+                PluginChange::Preferences(json!({"test": "x".repeat(MAX_PLUGIN_SETTINGS_BYTES)}))
+            )
+            .is_err());
         let prefs = json!({"refreshInterval":"60s","defaultExpanded":false});
-        b.change_plugin(&installed, PluginChange::Preferences(prefs.clone())).unwrap();
+        b.change_plugin(&installed, PluginChange::Preferences(prefs.clone()))
+            .unwrap();
         drop(b);
         let b = Backend::open_at(dir.path()).unwrap();
         let current = get(&b);
         assert_eq!(current.settings, prefs);
-        assert!(b.review_plugin(&current, "fixture", true, "status", BTreeMap::new()).is_ok());
-        b.change_plugin(&current, PluginChange::Enable(false)).unwrap();
+        assert!(b
+            .review_plugin(&current, "fixture", true, "status", BTreeMap::new())
+            .is_ok());
+        b.change_plugin(&current, PluginChange::Enable(false))
+            .unwrap();
         assert!(b.change_plugin(&current, PluginChange::Uninstall).is_err());
         assert!(get(&b).granted_permissions.is_empty());
         b.change_plugin(&get(&b), PluginChange::Uninstall).unwrap();
@@ -223,19 +262,36 @@ mod tests {
         let disabled = b.import_plugin(&json).unwrap();
         assert!(!disabled.enabled && disabled.granted_permissions.is_empty());
         let args = BTreeMap::from([("text".into(), json!("two words"))]);
-        let review = |p: &PluginRecord, local| b.review_plugin(p, "missing", local, "read", args.clone());
+        let review =
+            |p: &PluginRecord, local| b.review_plugin(p, "missing", local, "read", args.clone());
         assert!(review(&disabled, false).is_err());
-        b.change_plugin(&disabled, PluginChange::Enable(true)).unwrap();
-        let enabled = b.plugins().unwrap().into_iter().find(|r| r.manifest.id == "example.inert").unwrap();
+        b.change_plugin(&disabled, PluginChange::Enable(true))
+            .unwrap();
+        let enabled = b
+            .plugins()
+            .unwrap()
+            .into_iter()
+            .find(|r| r.manifest.id == "example.inert")
+            .unwrap();
         assert!(review(&enabled, true).is_err());
         let preview = review(&enabled, false).unwrap();
         assert_eq!(preview.command(), "inert-fixture 'two words'");
-        let result = preview.run(&b).unwrap().recv_timeout(std::time::Duration::from_secs(5)).unwrap();
+        let result = preview
+            .run(&b)
+            .unwrap()
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .unwrap();
         assert!(result.unwrap_err().contains("no longer connected"));
-        let fresh = b.import_plugin(&json.replace("inert-fixture", "other-fixture")).unwrap();
+        let fresh = b
+            .import_plugin(&json.replace("inert-fixture", "other-fixture"))
+            .unwrap();
         assert!(fresh.granted_permissions.is_empty() && !fresh.enabled);
-        assert!(b.change_plugin(&disabled, PluginChange::Enable(true)).is_err());
+        assert!(b
+            .change_plugin(&disabled, PluginChange::Enable(true))
+            .is_err());
         assert!(review(&enabled, false).is_err());
-        assert!(b.import_plugin(&json.replace("example.inert", "server-performance")).is_err());
+        assert!(b
+            .import_plugin(&json.replace("example.inert", "server-performance"))
+            .is_err());
     }
 }
