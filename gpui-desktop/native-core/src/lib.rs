@@ -68,3 +68,5 @@ pub use loopback::SshFixture;
 
 mod plugin_panel;
 pub use plugin_panel::{PluginChange, PluginReview};
+
+pub mod profile_import;

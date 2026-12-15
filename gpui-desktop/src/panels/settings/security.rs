@@ -24,6 +24,7 @@ impl Panels {
     pub(crate) fn with_settings_backend(backend: Option<&Backend>, cx: &mut Context<Self>) -> Self {
         let mut panels = Self::new(cx);
         panels.settings.hosts.backend = backend.cloned();
+        panels.profile_backend = backend.cloned();
         panels
     }
 

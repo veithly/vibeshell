@@ -5,6 +5,8 @@ use gpui_base::input::InputState;
 use std::{io::Read, path::PathBuf};
 use vibeshell_native_core::AddServerSpec;
 
+mod import;
+
 #[derive(PartialEq, Eq, Clone, Copy)]
 enum Authentication {
     Password,
@@ -31,6 +33,8 @@ pub(super) struct ProfileForm {
     agent_forwarding: bool,
     advanced: bool,
     saving: bool,
+    picking_import: bool,
+    queue: Option<import::Queue>,
     error: Option<String>,
 }
 
@@ -38,7 +42,7 @@ fn item(label: &'static str, state: &Field, p: Palette) -> Div {
     row()
         .flex_none()
         .child(div().w(px(110.)).text_color(p.fg_dark).child(label))
-        .child(input(state, p))
+        .child(input(state, p).debug_selector(move || format!("profile-{label}")))
 }
 
 fn optional(value: String) -> Option<String> {
@@ -65,7 +69,47 @@ impl ProfileForm {
             advanced: false,
             agent_forwarding: false,
             saving: false,
+            picking_import: false,
+            queue: None,
             error: None,
+        }
+    }
+
+    fn auth_fields(
+        &self,
+        pane: gpui::Stateful<Div>,
+        p: Palette,
+        cx: &Context<Panels>,
+    ) -> gpui::Stateful<Div> {
+        match self.auth {
+            Authentication::Password => pane.child(item("Password", &self.password, p)),
+            Authentication::Key => pane
+                .child(
+                    row()
+                        .flex_none()
+                        .child(button(cx, p, "Choose key…", |this, _, cx| {
+                            this.pick_key(cx)
+                        }))
+                        .child(
+                            div().flex_1().min_w_0().truncate().child(
+                                self.key_path
+                                    .as_deref()
+                                    .and_then(|path| path.file_name())
+                                    .map(|name| name.to_string_lossy().into_owned())
+                                    .unwrap_or_else(|| "No file chosen".into()),
+                            ),
+                        ),
+                )
+                .child(item("Passphrase", &self.passphrase, p)),
+            Authentication::Teleport => pane
+                .when(self.queue.is_none(), |pane| {
+                    pane.child(item("Teleport proxy", &self.proxy, p))
+                })
+                .child(
+                    div()
+                        .text_color(p.fg_dark)
+                        .child("Uses your existing tsh login."),
+                ),
         }
     }
 
@@ -156,7 +200,7 @@ impl Panels {
         let Some(form) = &mut self.profile else {
             return;
         };
-        if form.saving {
+        if form.saving || form.picking_import {
             return;
         }
         let owner = form.name.entity_id();
@@ -191,7 +235,7 @@ impl Panels {
         let Some(form) = &mut self.profile else {
             return;
         };
-        if form.saving {
+        if form.saving || form.picking_import || form.queue.is_some() {
             return;
         }
         let spec = match form.spec(cx) {
@@ -238,6 +282,9 @@ impl Panels {
         let form = self
             .profile
             .get_or_insert_with(|| ProfileForm::new(window, cx));
+        if let Some(queue) = &form.queue {
+            return queue.view(form, p, cx);
+        }
         let mut pane = div()
             .id("profile-form")
             .size_full()
@@ -246,6 +293,22 @@ impl Panels {
             .flex_col()
             .gap(px(12.))
             .p(px(16.))
+            .when(self.profile_backend.is_some() && !form.saving, |pane| {
+                pane.child(
+                    row()
+                        .flex_none()
+                        .child(button(cx, p, "Import from Tauri…", |this, window, cx| {
+                            this.pick_import(window, cx)
+                        }))
+                        .child(div().text_size(px(12.)).text_color(p.fg_dark).child(
+                            if form.picking_import {
+                                "Reading profiles…"
+                            } else {
+                                "Select a closed vibeshell.db · replaces this draft"
+                            },
+                        )),
+                )
+            })
             .child(item("Name", &form.name, p))
             .child(item("Host", &form.host, p))
             .child(item("Port", &form.port, p))
@@ -269,32 +332,7 @@ impl Panels {
             );
         }
         pane = pane.child(auth);
-        pane = match form.auth {
-            Authentication::Password => pane.child(item("Password", &form.password, p)),
-            Authentication::Key => pane
-                .child(
-                    row()
-                        .flex_none()
-                        .child(button(cx, p, "Choose key…", |this, _, cx| {
-                            this.pick_key(cx)
-                        }))
-                        .child(
-                            div().flex_1().min_w_0().truncate().child(
-                                form.key_path
-                                    .as_deref()
-                                    .and_then(|path| path.file_name())
-                                    .map(|name| name.to_string_lossy().into_owned())
-                                    .unwrap_or_else(|| "No file chosen".into()),
-                            ),
-                        ),
-                )
-                .child(item("Passphrase", &form.passphrase, p)),
-            Authentication::Teleport => pane.child(item("Teleport proxy", &form.proxy, p)).child(
-                div()
-                    .text_color(p.fg_dark)
-                    .child("Uses your existing tsh login."),
-            ),
-        };
+        pane = form.auth_fields(pane, p, cx);
         pane = pane.child(row().flex_none().child(button(
             cx,
             p,
