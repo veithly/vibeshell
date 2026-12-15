@@ -47,11 +47,12 @@ fn optional(value: String) -> Option<String> {
 
 impl ProfileForm {
     fn new(window: &mut Window, cx: &mut Context<Panels>) -> Self {
+        let prefs = cx.global::<crate::terminal::Preferences>().clone();
         Self {
             name: field("Name", "", false, window, cx),
             host: field("Host", "", false, window, cx),
-            port: field("Port", "22", false, window, cx),
-            user: field("Username", "", false, window, cx),
+            port: field("Port", &prefs.default_port.to_string(), false, window, cx),
+            user: field("Username", &prefs.default_username, false, window, cx),
             password: field("Password", "", true, window, cx),
             passphrase: field("Passphrase", "", true, window, cx),
             proxy: field("Teleport proxy", "", false, window, cx),

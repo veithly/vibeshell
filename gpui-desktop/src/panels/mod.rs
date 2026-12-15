@@ -4,7 +4,8 @@ mod files;
 mod paths;
 mod profile;
 mod settings;
-use settings::{FilePreferences, TerminalPreferences};
+use crate::terminal::Preferences;
+pub(crate) use settings::input_colors;
 
 use crate::theme::{Palette, palette};
 use files::Files;
@@ -18,10 +19,7 @@ use vibeshell_native_core::AddServerSpec;
 
 pub fn init(cx: &mut App) {
     gpui_base::init(cx);
-    cx.set_global(FilePreferences {
-        show_hidden: true,
-        wrap: false,
-    });
+    cx.set_global(Preferences::default());
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -34,14 +32,7 @@ pub enum Page {
 // Never derive Debug: AddProfile may carry credentials.
 pub enum PanelEvent {
     Close,
-    Theme(String),
     AddProfile(AddServerSpec),
-    TerminalSettings {
-        font_family: String,
-        font_size: f32,
-        cursor_style: String,
-        scrollback: usize,
-    },
 }
 
 pub struct Panels {
@@ -52,7 +43,7 @@ pub struct Panels {
     show_hidden: bool,
     wrap: bool,
     update_wrap: bool,
-    terminal: TerminalPreferences,
+    settings: settings::SettingsState,
 }
 
 impl EventEmitter<PanelEvent> for Panels {}
@@ -129,8 +120,8 @@ fn row() -> Div {
 
 impl Panels {
     pub fn new(cx: &mut Context<Self>) -> Self {
-        cx.observe_global::<FilePreferences>(|this, cx| {
-            let prefs = *cx.global::<FilePreferences>();
+        cx.observe_global::<Preferences>(|this, cx| {
+            let prefs = cx.global::<Preferences>();
             if this.show_hidden != prefs.show_hidden {
                 this.files.clear_selection();
                 this.show_hidden = prefs.show_hidden;
@@ -139,10 +130,16 @@ impl Panels {
                 this.wrap = prefs.wrap;
                 this.update_wrap = true;
             }
+            this.settings.refresh = true;
             cx.notify();
         })
         .detach();
-        let prefs = *cx.global::<FilePreferences>();
+        cx.observe_global::<crate::Theme>(|this, cx| {
+            this.theme = cx.global::<crate::Theme>().0.clone();
+            cx.notify();
+        })
+        .detach();
+        let prefs = cx.global::<Preferences>();
         Self {
             page: Page::Files,
             theme: "paper-white".into(),
@@ -151,7 +148,7 @@ impl Panels {
             show_hidden: prefs.show_hidden,
             wrap: prefs.wrap,
             update_wrap: false,
-            terminal: TerminalPreferences::default(),
+            settings: Default::default(),
         }
     }
 
@@ -159,6 +156,9 @@ impl Panels {
         if self.page == Page::Connect && page != Page::Connect && !self.saving_profile() {
             // Do not retain abandoned secrets behind another page.
             self.profile = None;
+        }
+        if page == Page::Settings {
+            self.settings.open();
         }
         self.page = page;
         self.theme = theme.to_string();
@@ -204,7 +204,10 @@ impl Render for Panels {
                 "Add server",
                 self.profile_view(window, p, cx).into_any_element(),
             ),
-            Page::Settings => ("Settings", self.settings(p, cx).into_any_element()),
+            Page::Settings => (
+                "Settings",
+                self.settings_view(window, p, cx).into_any_element(),
+            ),
         };
         div()
             .size_full()

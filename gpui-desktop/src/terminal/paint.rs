@@ -89,7 +89,8 @@ impl Terminal {
         let (cols, rows) = self.dimensions();
         let cursor = self.cursor();
         let focused = self.focus.is_focused(window);
-        let show_cursor = !screen.hide_cursor() && screen.scrollback() == 0;
+        let show_cursor =
+            (!focused || self.cursor_visible) && !screen.hide_cursor() && screen.scrollback() == 0;
         let selected = self.selection.map(|(a, b)| a.min(b)..=a.max(b));
         // Batch neighboring ASCII cells with equal attributes. Anchor each
         // fallback/combined/wide glyph separately to avoid cumulative drift.

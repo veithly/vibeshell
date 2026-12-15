@@ -35,6 +35,8 @@ pub struct Terminal {
     font: Font,
     font_size: f32,
     cursor_style: String,
+    cursor_visible: bool,
+    blink: Option<gpui::Task<()>>,
     pristine: bool,
     bounds: Bounds<Pixels>,
     column_width: Pixels,
@@ -81,6 +83,8 @@ impl Terminal {
             font: Self::resolve_font(&settings.font_family, cx),
             font_size: settings.font_size,
             cursor_style: settings.cursor_style,
+            cursor_visible: true,
+            blink: None,
             pristine: true,
             bounds: Bounds::default(),
             column_width: px(settings.font_size * 0.6),
@@ -172,6 +176,8 @@ impl Terminal {
     fn input(&mut self, bytes: Vec<u8>, cx: &mut Context<Self>) {
         if !bytes.is_empty() {
             self.clear_selection();
+            self.cursor_visible = true;
+            self.blink = None;
             self.engine.bottom();
             cx.emit(TerminalEvent::Input(bytes));
             cx.notify();
@@ -375,7 +381,31 @@ impl Terminal {
 }
 
 impl Render for Terminal {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        // One timer per visible, focused, blinking caret. Input, focus loss and
+        // mode changes cancel it; a hidden or scrolled cursor never ticks.
+        let blink = self.focus.is_focused(window)
+            && window.is_window_active()
+            && cx
+                .try_global::<Preferences>()
+                .is_some_and(|prefs| prefs.cursor_blink)
+            && !self.engine.screen().hide_cursor()
+            && self.engine.screen().scrollback() == 0;
+        if !blink {
+            self.blink = None;
+            self.cursor_visible = true;
+        } else if self.blink.is_none() {
+            self.blink = Some(cx.spawn(async move |weak, cx| {
+                cx.background_executor()
+                    .timer(std::time::Duration::from_millis(550))
+                    .await;
+                let _ = weak.update(cx, |terminal, cx| {
+                    terminal.cursor_visible = !terminal.cursor_visible;
+                    terminal.blink = None;
+                    cx.notify();
+                });
+            }));
+        }
         let measure = cx.entity();
         let paint = measure.clone();
         let mut view = div()
