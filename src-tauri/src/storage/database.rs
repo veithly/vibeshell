@@ -436,17 +436,63 @@ impl Database {
         server: &Server,
         update: Option<&CredentialUpdate>,
     ) -> Result<()> {
+        self.server_update_reviewed(server, update, None)
+    }
+
+    /// An editor can stay open while another window changes the same record.
+    /// Compare all reviewed fields under the write transaction, not just a
+    /// second-resolution timestamp, before moving any stored credential.
+    pub fn server_update_reviewed(
+        &self,
+        server: &Server,
+        update: Option<&CredentialUpdate>,
+        reviewed: Option<&Server>,
+    ) -> Result<()> {
         crate::services::server::validate_transport(server).map_err(anyhow::Error::msg)?;
         if server.is_teleport() && update.is_some() {
             anyhow::bail!("Teleport credentials are managed by tsh login");
         }
         let mut conn = self.conn.lock().unwrap();
 
-        let now = Utc::now().timestamp();
+        let mut now = Utc::now().timestamp();
         let tags_json = serde_json::to_string(&server.tags)?;
         let auth_type_str = auth_type_to_string(&server.auth_type);
 
         let tx = conn.transaction()?;
+        if let Some(expected) = reviewed {
+            let actual = tx
+                .query_row("SELECT * FROM servers WHERE id = ?1", [&server.id], |row| {
+                    self.row_to_server(row)
+                })
+                .optional()?;
+            if actual.as_ref() != Some(expected) {
+                anyhow::bail!("Profile changed since opening. Close and reopen the editor.");
+            }
+            // Also distinguish two credential-only edits in the same second.
+            now = now.max(expected.updated_at.saturating_add(1));
+            let exists = |sql: &str, arg: [&String; 1]| tx.prepare(sql)?.exists(arg);
+            if let Some(group) = &server.group_id {
+                if !exists("SELECT 1 FROM groups WHERE id = ?1", [group])? {
+                    anyhow::bail!("Group no longer exists");
+                }
+            }
+            if let Some(jump) = &server.jump_host_id {
+                if jump == &server.id || !exists(
+                    "SELECT 1 FROM servers WHERE id = ?1 AND connection_kind='ssh' AND jump_host_id IS NULL",
+                    [jump],
+                )? || exists("SELECT 1 FROM servers WHERE jump_host_id=?1", [&server.id])? {
+                    anyhow::bail!("Choose a different direct SSH jump host; nested jumps are not supported");
+                }
+            }
+            if server.name != expected.name
+                && exists(
+                    "SELECT 1 FROM server_credentials WHERE server_name=?1",
+                    [&server.name],
+                )?
+            {
+                anyhow::bail!("Another credential already uses that name.");
+            }
+        }
         let (old_name, old_auth, old_transport): (String, String, String) = tx.query_row(
             "SELECT name, auth_type, connection_kind FROM servers WHERE id = ?1",
             [&server.id],

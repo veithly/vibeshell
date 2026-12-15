@@ -3,7 +3,7 @@ use crate::theme::Palette;
 use gpui::{App, Context, Div, Entity, PathPromptOptions, Window, div, prelude::*, px};
 use gpui_base::input::InputState;
 use std::{io::Read, path::PathBuf};
-use vibeshell_native_core::AddServerSpec;
+use vibeshell_native_core::{AddServerSpec, profile_edit::ProfileEdit, storage::AuthType};
 
 mod import;
 
@@ -17,6 +17,7 @@ enum Authentication {
 type Field = Entity<InputState>;
 
 pub(super) struct ProfileForm {
+    edit: Option<ProfileEdit>,
     name: Field,
     host: Field,
     port: Field,
@@ -53,6 +54,7 @@ impl ProfileForm {
     fn new(window: &mut Window, cx: &mut Context<Panels>) -> Self {
         let prefs = cx.global::<crate::terminal::Preferences>().clone();
         Self {
+            edit: None,
             name: field("Name", "", false, window, cx),
             host: field("Host", "", false, window, cx),
             port: field("Port", &prefs.default_port.to_string(), false, window, cx),
@@ -73,6 +75,56 @@ impl ProfileForm {
             queue: None,
             error: None,
         }
+    }
+
+    fn for_edit(edit: ProfileEdit, window: &mut Window, cx: &mut Context<Panels>) -> Self {
+        let s = &edit.server;
+        let mut f = Self::new(window, cx);
+        f.name = field("Name", &s.name, false, window, cx);
+        f.host = field("Host", &s.host, false, window, cx);
+        f.port = field("Port", &s.port.to_string(), false, window, cx);
+        f.user = field("Username", &s.username, false, window, cx);
+        f.group = field(
+            "Group",
+            edit.group.as_deref().unwrap_or(""),
+            false,
+            window,
+            cx,
+        );
+        f.tags = field("Tags", &s.tags.join(", "), false, window, cx);
+        f.jump_host = field(
+            "Jump host",
+            edit.jump.as_deref().unwrap_or(""),
+            false,
+            window,
+            cx,
+        );
+        f.post_login = field(
+            "Post-login command",
+            s.post_login_command.as_deref().unwrap_or(""),
+            false,
+            window,
+            cx,
+        );
+        f.agent_forwarding = s.agent_forwarding;
+        f.proxy = field(
+            "Teleport proxy",
+            s.teleport_proxy.as_deref().unwrap_or(""),
+            false,
+            window,
+            cx,
+        );
+        f.auth = if s.is_teleport() {
+            Authentication::Teleport
+        } else if s.auth_type == AuthType::Password {
+            Authentication::Password
+        } else {
+            Authentication::Key
+        };
+        f.advanced =
+            s.post_login_command.is_some() || s.agent_forwarding || s.jump_host_id.is_some();
+        f.edit = Some(edit);
+        f
     }
 
     fn auth_fields(
@@ -139,17 +191,25 @@ impl ProfileForm {
         if spec.name.is_empty() || spec.host.is_empty() || spec.username.is_empty() {
             return Err("Name, host and username are required.".into());
         }
+        if let Some(edit) = &self.edit
+            && value(&self.tags) == edit.server.tags.join(", ")
+        {
+            spec.tags = edit.server.tags.clone();
+        }
         match self.auth {
             Authentication::Password => {
-                spec.credential = Some(optional(value(&self.password)).ok_or("Enter a password.")?);
+                spec.credential = optional(value(&self.password));
+                if spec.credential.is_none() && self.edit.is_none() {
+                    return Err("Enter a password.".into());
+                }
             }
             Authentication::Key => {
-                let key = self
-                    .key_path
-                    .as_deref()
-                    .ok_or("Choose a private key file.")?;
-                spec.key_path = Some(key.to_str().ok_or("The key path must be UTF-8.")?.into());
                 spec.passphrase = optional(value(&self.passphrase));
+                if let Some(key) = &self.key_path {
+                    spec.key_path = Some(key.to_str().ok_or("The key path must be UTF-8.")?.into());
+                } else if self.edit.is_none() || spec.passphrase.is_some() {
+                    return Err("Choose a private key file.".into());
+                }
                 spec.auth_type = if spec.passphrase.is_some() {
                     "key_with_passphrase"
                 } else {
@@ -192,6 +252,29 @@ fn load_key(mut spec: AddServerSpec) -> Result<AddServerSpec, String> {
 }
 
 impl Panels {
+    pub(crate) fn edit_profile(
+        &mut self,
+        edit: Result<ProfileEdit, String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.profile = Some(match edit {
+            Ok(edit) => ProfileForm::for_edit(edit, window, cx),
+            Err(error) => {
+                let mut form = ProfileForm::new(window, cx);
+                form.error = Some(error);
+                form
+            }
+        });
+        cx.notify();
+    }
+
+    pub(super) fn editing_profile(&self) -> bool {
+        self.profile
+            .as_ref()
+            .is_some_and(|form| form.edit.is_some())
+    }
+
     pub(super) fn saving_profile(&self) -> bool {
         self.profile.as_ref().is_some_and(|form| form.saving)
     }
@@ -247,6 +330,20 @@ impl Panels {
         };
         form.saving = true;
         form.error = None;
+        if let Some(edit) = form.edit.clone() {
+            let backend = self.profile_backend.clone();
+            cx.spawn(async move |this, cx| {
+                let result = cx
+                    .background_spawn(async move {
+                        let b = backend.ok_or("Profile store is unavailable.")?;
+                        b.update_profile(edit, load_key(spec)?)
+                    })
+                    .await;
+                let _ = this.update(cx, |this, cx| this.profile_result(result, cx));
+            })
+            .detach();
+            return;
+        }
         cx.spawn(async move |this, cx| {
             let result = cx.background_spawn(async move { load_key(spec) }).await;
             let _ = this.update(cx, |this, cx| match result {
@@ -293,22 +390,25 @@ impl Panels {
             .flex_col()
             .gap(px(12.))
             .p(px(16.))
-            .when(self.profile_backend.is_some() && !form.saving, |pane| {
-                pane.child(
-                    row()
-                        .flex_none()
-                        .child(button(cx, p, "Import from Tauri…", |this, window, cx| {
-                            this.pick_import(window, cx)
-                        }))
-                        .child(div().text_size(px(12.)).text_color(p.fg_dark).child(
-                            if form.picking_import {
-                                "Reading profiles…"
-                            } else {
-                                "Select a closed vibeshell.db · replaces this draft"
-                            },
-                        )),
-                )
-            })
+            .when(
+                self.profile_backend.is_some() && !form.saving && form.edit.is_none(),
+                |pane| {
+                    pane.child(
+                        row()
+                            .flex_none()
+                            .child(button(cx, p, "Import from Tauri…", |this, window, cx| {
+                                this.pick_import(window, cx)
+                            }))
+                            .child(div().text_size(px(12.)).text_color(p.fg_dark).child(
+                                if form.picking_import {
+                                    "Reading profiles…"
+                                } else {
+                                    "Select a closed vibeshell.db · replaces this draft"
+                                },
+                            )),
+                    )
+                },
+            )
             .child(item("Name", &form.name, p))
             .child(item("Host", &form.host, p))
             .child(item("Port", &form.port, p))
@@ -319,6 +419,11 @@ impl Panels {
             (Authentication::Key, "Private key"),
             (Authentication::Teleport, "Teleport"),
         ] {
+            if let Some(edit) = &form.edit
+                && (kind == Authentication::Teleport) != edit.server.is_teleport()
+            {
+                continue;
+            }
             auth = auth.child(
                 button(cx, p, label, move |this, _, _| {
                     if let Some(f) = &mut this.profile {
@@ -333,6 +438,11 @@ impl Panels {
         }
         pane = pane.child(auth);
         pane = form.auth_fields(pane, p, cx);
+        if form.edit.is_some() && form.auth != Authentication::Teleport {
+            pane = pane.child(div().text_size(px(12.)).text_color(p.fg_dark).child(
+                "Leave credentials blank to keep them. Changing endpoint, route or login requires new credentials."
+            ));
+        }
         pane = pane.child(row().flex_none().child(button(
             cx,
             p,
@@ -386,9 +496,18 @@ impl Panels {
         .when(!form.saving, |pane| {
             pane.child(
                 row().flex_none().child(
-                    button(cx, p, "Save server", |this, _, cx| this.save_profile(cx))
-                        .bg(p.accent)
-                        .text_color(p.on_accent),
+                    button(
+                        cx,
+                        p,
+                        if form.edit.is_some() {
+                            "Save changes"
+                        } else {
+                            "Save server"
+                        },
+                        |this, _, cx| this.save_profile(cx),
+                    )
+                    .bg(p.accent)
+                    .text_color(p.on_accent),
                 ),
             )
         })
@@ -473,5 +592,87 @@ mod ui_tests {
                 assert!(this.profile.is_none());
             })
             .unwrap();
+    }
+}
+
+#[cfg(all(test, feature = "ui-tests"))]
+mod editor_tests {
+    use super::*;
+    use crate::{Dialog, Theme, Workspace, panels};
+    use gpui::{TestAppContext, VisualTestContext, size};
+    use std::time::{Duration, Instant};
+    use vibeshell_native_core::Backend;
+
+    fn click(cx: &mut VisualTestContext, selector: &'static str) {
+        let b = cx
+            .debug_bounds(selector)
+            .unwrap_or_else(|| panic!("no {selector}"));
+        cx.simulate_click(b.center(), Default::default());
+        cx.run_until_parked();
+    }
+
+    #[gpui::test]
+    fn launcher_edit_saves_original_profile_without_connecting(cx: &mut TestAppContext) {
+        let temp = tempfile::tempdir().unwrap();
+        let db = Backend::open_at(temp.path()).unwrap();
+        let original = db
+            .add_profile(AddServerSpec {
+                name: "Before".into(),
+                host: "127.0.0.1".into(),
+                port: 2222,
+                username: "fixture".into(),
+                auth_type: "password".into(),
+                credential: Some(" saved ".into()),
+                ..Default::default()
+            })
+            .unwrap();
+        cx.update(|cx| {
+            panels::init(cx);
+            cx.set_global(Theme("paper-white".into()));
+        });
+        let (workspace, cx) = cx.add_window_view(|window, cx| {
+            Workspace::new(Ok(db.clone()), None, Ok(None), window, cx)
+        });
+        cx.simulate_resize(size(px(1280.), px(900.)));
+        cx.run_until_parked();
+        cx.simulate_keystrokes("ctrl-shift-o");
+        cx.run_until_parked();
+        click(cx, "edit-server-0");
+        let panel = cx.read_entity(&workspace, |s, _| {
+            assert_eq!(s.dialog, Some(Dialog::AddProfile));
+            assert!(s.tabs.is_empty());
+            s.panels.clone()
+        });
+        cx.update(|window, cx| {
+            panel.update(cx, |p, cx| {
+                let f = p.profile.as_ref().unwrap();
+                assert!(f.password.read(cx).value().is_empty());
+                assert_eq!(f.name.read(cx).value().as_ref(), "Before");
+                f.name
+                    .update(cx, |field, cx| field.set_value("After", window, cx));
+            })
+        });
+        cx.run_until_parked();
+        click(cx, "Save changes");
+        let deadline = Instant::now() + Duration::from_secs(8);
+        while !cx.read_entity(&workspace, |s, _| s.dialog == Some(Dialog::Launcher)) {
+            assert!(Instant::now() < deadline, "save timed out");
+            std::thread::sleep(Duration::from_millis(10));
+            cx.run_until_parked();
+        }
+        cx.read_entity(&workspace, |s, _| {
+            assert!(s.tabs.is_empty());
+            assert_eq!(s.profiles.len(), 1);
+            assert_eq!(s.profiles[0].id, original.id);
+            assert_eq!(s.profiles[0].name, "After");
+        });
+        assert_eq!(
+            db.database()
+                .credential_get("After")
+                .unwrap()
+                .unwrap()
+                .credential,
+            " saved "
+        );
     }
 }

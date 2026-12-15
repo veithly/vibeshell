@@ -235,7 +235,11 @@ impl Render for Panels {
                 self.file_view(window, p, cx).into_any_element(),
             ),
             Page::Connect => (
-                "Add server",
+                if self.editing_profile() {
+                    "Edit server"
+                } else {
+                    "Add server"
+                },
                 self.profile_view(window, p, cx).into_any_element(),
             ),
             Page::Settings => (

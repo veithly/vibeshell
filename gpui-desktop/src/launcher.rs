@@ -180,6 +180,7 @@ impl Workspace {
             cards = cards.child(
                 div()
                     .id(("profile", index))
+                    .relative()
                     .role(Role::Button)
                     .aria_label(title.clone())
                     .flex()
@@ -224,6 +225,44 @@ impl Workspace {
                             .text_size(px(12.))
                             .text_color(p.fg_dark)
                             .child(detail),
+                    )
+                    .when_some(
+                        match &target {
+                            Target::Saved(id) => Some(id.clone()),
+                            Target::Local => None,
+                        },
+                        |card, id| {
+                            card.child(
+                                div()
+                                    .id(("edit-server", index))
+                                    .debug_selector(move || format!("edit-server-{index}"))
+                                    .role(Role::Button)
+                                    .aria_label(format!("Edit {title}"))
+                                    .when(self.grid, |d| d.absolute().right(px(10.)).top(px(12.)))
+                                    .when(!self.grid, |d| d.ml_auto())
+                                    .rounded_md()
+                                    .bg(p.bg_dark)
+                                    .text_color(p.fg)
+                                    .text_size(px(12.))
+                                    .px_2()
+                                    .py_1()
+                                    .flex_none()
+                                    .hover(move |d| d.text_color(p.accent))
+                                    .child("Edit")
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        cx.stop_propagation();
+                                        let edit = this
+                                            .backend
+                                            .as_ref()
+                                            .map_err(Clone::clone)
+                                            .and_then(|backend| backend.edit_profile(&id));
+                                        this.panel(Page::Connect, window, cx);
+                                        this.panels.update(cx, |panel, cx| {
+                                            panel.edit_profile(edit, window, cx)
+                                        });
+                                    })),
+                            )
+                        },
                     )
                     .on_click(cx.listener(move |this, _, w, cx| {
                         this.launch(title.clone(), target.clone(), w, cx)

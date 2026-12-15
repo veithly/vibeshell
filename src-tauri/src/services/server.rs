@@ -44,11 +44,8 @@ impl std::fmt::Debug for AddServerSpec {
     }
 }
 
-/// Insert a server row and optionally save device-local credentials.
-///
-/// `group_name` / `jump_host` are resolved by unique name when the corresponding
-/// ID is not provided (CLI convenience).
-pub fn add_server_spec(db: &Database, spec: AddServerSpec) -> Result<Server, String> {
+/// Keep the GUI edit path on the same input checks as new profiles.
+pub(crate) fn validate_server_fields(spec: &AddServerSpec) -> Result<(), String> {
     let name = spec.name.trim().to_string();
     let host = spec.host.trim().to_string();
     let username = spec.username.trim().to_string();
@@ -104,6 +101,18 @@ pub fn add_server_spec(db: &Database, spec: AddServerSpec) -> Result<Server, Str
         return Err("Saving credentials on mobile requires Keychain or Keystore support".into());
     }
 
+    Ok(())
+}
+
+/// Insert a server row and optionally save device-local credentials.
+///
+/// `group_name` / `jump_host` are resolved by unique name when the corresponding
+/// ID is not provided (CLI convenience).
+pub fn add_server_spec(db: &Database, spec: AddServerSpec) -> Result<Server, String> {
+    validate_server_fields(&spec)?;
+    let name = spec.name.trim().to_string();
+    let host = spec.host.trim().to_string();
+    let username = spec.username.trim().to_string();
     if db
         .server_get_by_name(&name)
         .map_err(|e| format!("Failed to check existing servers: {e}"))?
