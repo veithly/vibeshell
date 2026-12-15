@@ -9,6 +9,19 @@ fn png() -> Vec<u8> {
     encoded.into_inner()
 }
 
+#[cfg(feature = "ui-tests")]
+fn chime() -> Vec<u8> {
+    let data: Vec<_> = (0..8000)
+        .flat_map(|i| {
+            let phase = i as f32 / 8000.;
+            let volume = (phase * std::f32::consts::PI).sin();
+            let amplitude = ((phase * 275. * std::f32::consts::TAU).sin() * volume * 26500.) as i16;
+            amplitude.to_le_bytes()
+        })
+        .collect();
+    wave::sample_wave(1, 1, 16, &data)
+}
+
 fn tar() -> Vec<u8> {
     let mut data = Vec::new();
     for name in ["docs/开发.md", "../never-extract"] {
@@ -211,6 +224,50 @@ fn previews_from_open_shortcut_preserve_source_and_only_save_edits(cx: &mut gpui
     assert_eq!(fs::read_dir(tmp.path()).unwrap().count(), 3);
 }
 
+#[cfg(all(feature = "ui-tests", debug_assertions))]
+#[gpui::test]
+fn open_waveform_inspect_cursor_and_close_without_writing(cx: &mut gpui::TestAppContext) {
+    use crate::{Theme, panels};
+    use gpui::{VisualTestContext, size};
+    use std::fs;
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("chime.WAV");
+    let original = chime();
+    fs::write(&path, &original).unwrap();
+    cx.update(|cx| {
+        panels::init(cx);
+        cx.set_global(Theme("paper-white".into()));
+    });
+    let (workspace, cx) = cx.add_window_view(|window, cx| {
+        Workspace::new(Err("No backend".into()), None, Ok(None), window, cx)
+    });
+    cx.simulate_resize(size(px(900.), px(600.)));
+    cx.run_until_parked();
+    cx.simulate_keystrokes("ctrl-o");
+    assert!(cx.did_prompt_for_paths());
+    cx.simulate_path_prompt_response(|_| Some(vec![path.clone()]));
+    cx.run_until_parked();
+    let current_frame = |cx: &mut VisualTestContext| {
+        cx.read_entity(&workspace, |w, _| {
+            let Preview::Wave(wave) = &w.documents.tabs[0].preview else {
+                panic!()
+            };
+            assert!(w.active_editor().is_none());
+            assert_eq!(wave.frames, 8000);
+            wave.frame
+        })
+    };
+    assert_eq!(current_frame(cx), 0);
+    let waveform = cx.debug_bounds("waveform").expect("Waveform rendered");
+    cx.simulate_click(waveform.center(), Default::default());
+    cx.run_until_parked();
+    assert!((3999..=4001).contains(&current_frame(cx)));
+    cx.simulate_keystrokes("ctrl-s ctrl-w");
+    cx.run_until_parked();
+    cx.read_entity(&workspace, |w, _| assert_eq!(w.page_ids().count(), 0));
+    assert_eq!(fs::read(&path).unwrap(), original);
+}
+
 #[cfg(all(feature = "ui-tests", target_os = "linux"))]
 #[test]
 #[ignore = "requires a Vulkan adapter and disposable local previews"]
@@ -222,6 +279,7 @@ fn capture_previews() {
     let cwd = fixture.path();
     fs::write(cwd.join("image.png"), png()).unwrap();
     fs::write(cwd.join("package.tar"), tar()).unwrap();
+    fs::write(cwd.join("chime.wav"), chime()).unwrap();
     fs::write(cwd.join("note.md"), "# Deployment notes\n\n**Ready** for testing.\n\n- [x] SSH\n- [ ] Transfer\n\n> Staging only\n\n[Inert link](https://example.invalid)\n").unwrap();
     let out = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../test-results")
@@ -245,7 +303,7 @@ fn capture_previews() {
         cx.set_global(Theme("paper-white".into()));
         panels::input_colors("paper-white", cx);
     });
-    for name in ["image.png", "package.tar", "note.md"] {
+    for name in ["image.png", "package.tar", "note.md", "chime.wav"] {
         let root = cwd.to_owned();
         let window = cx
             .open_window(size(px(800.), px(600.)), move |window, cx| {
@@ -273,6 +331,17 @@ fn capture_previews() {
                 pixel[0] > 200 && pixel[1] < 30 && pixel[2] < 110,
                 "image color channels or size: {pixel:?}"
             );
+        } else if name == "chime.wav" {
+            let accent = |x: u32| {
+                (140..330)
+                    .filter(|&y| {
+                        let p = frame.get_pixel(x, y);
+                        p[2] > 150 && p[0] < 100 && p[1] < 140
+                    })
+                    .count()
+            };
+            assert!(accent(400) > 90, "missing waveform");
+            assert!(accent(48) < 45, "waveform lost its amplitude envelope");
         } else {
             let ink = |x0, x1| {
                 (160..380)

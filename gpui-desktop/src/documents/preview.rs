@@ -2,6 +2,7 @@
 //! never resolve a URL or path mentioned in a document or archive entry.
 mod archive;
 mod raster;
+mod wave;
 
 use super::{
     Context, Div, Document, Entity, PageId, Palette, Path, Window, Workspace, button, div, px,
@@ -34,6 +35,7 @@ pub(super) enum Preview {
     Markdown(Mode),
     Raster(Raster),
     Archive(Archive),
+    Wave(wave::Wave),
 }
 
 pub(super) fn text(path: &Path, text: String) -> Loaded {
@@ -65,8 +67,8 @@ pub(super) fn from_bytes(path: &Path, bytes: Vec<u8>) -> Result<Loaded, String> 
         "tar" => Preview::Archive(archive::tar(&bytes)?),
         "tgz" => Preview::Archive(archive::tgz(&bytes)?),
         "gz" if name.ends_with(".tar.gz") => Preview::Archive(archive::tgz(&bytes)?),
-        "pdf" | "mp3" | "mp4" | "mov" | "mkv" | "ogg" | "webm" | "m4a" | "wav" | "flac" | "avi"
-        | "aac" => {
+        "wav" | "wave" => Preview::Wave(wave::Wave::decode(&bytes)?),
+        "pdf" | "mp3" | "mp4" | "mov" | "mkv" | "ogg" | "webm" | "m4a" | "flac" | "avi" | "aac" => {
             return Err("This media format has no native viewer yet.".into());
         }
         _ => return Ok(text(path, super::io::utf8(bytes)?)),
@@ -82,12 +84,13 @@ impl Preview {
         match self {
             Self::Raster(raster) => raster.memory(),
             Self::Archive(archive) => archive.memory,
+            Self::Wave(wave) => wave.memory(),
             _ => 0,
         }
     }
 
     pub(super) fn is_binary(&self) -> bool {
-        matches!(self, Self::Raster(_) | Self::Archive(_))
+        matches!(self, Self::Raster(_) | Self::Archive(_) | Self::Wave(_))
     }
 
     pub(super) fn has_editor(&self) -> bool {
@@ -324,6 +327,7 @@ pub(super) fn content(doc: &Document, p: Palette, cx: &Context<Workspace>) -> Di
         Preview::Markdown(mode) => markdown(doc, *mode, p, cx),
         Preview::Archive(archive) => directory(doc, archive, p, cx),
         Preview::Raster(raster) => div().flex_1().min_h_0().child(raster.view(doc.id, p, cx)),
+        Preview::Wave(wave) => wave.view(doc.id, p, cx),
     }
 }
 
