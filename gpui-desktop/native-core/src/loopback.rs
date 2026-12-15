@@ -843,11 +843,18 @@ fn saved_profile_trust_pty_resize_sftp_and_reconnect() {
     let files = backend.sftp(&id).unwrap();
     let request = |cmd| files.request(cmd).unwrap().recv_timeout(WAIT).unwrap();
     let path = "/fixture/你好.txt".to_owned();
-    request(SftpCommand::Write {
-        path: path.clone(),
-        data: b"exact\0bytes".to_vec(),
+    let seed = root.path().join("fixture.bin");
+    std::fs::write(&seed, b"exact\0bytes").unwrap();
+    request(SftpCommand::Upload {
+        local: seed,
+        remote: path.clone(),
     })
     .unwrap();
+    assert!(request(SftpCommand::Write {
+        path: path.clone(),
+        data: b"not reviewed".to_vec()
+    })
+    .is_err());
     assert!(
         matches!(request(SftpCommand::Read(path.clone())).unwrap(), SftpResponse::Data(data) if data==b"exact\0bytes")
     );

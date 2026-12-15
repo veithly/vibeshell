@@ -4,10 +4,7 @@
 use crate::backend::{runtime, Backend};
 use crate::local_shell::LocalShellState;
 use crate::session::{session::DocumentEndpoint, SessionState};
-use crate::sftp::helpers::{
-    join_remote_child, validate_remote_entry_name, write_remote_file_with_options,
-    WriteRemoteFileOptions,
-};
+use crate::sftp::helpers::{join_remote_child, validate_remote_entry_name};
 use anyhow::{anyhow, ensure, Result};
 use russh_sftp::client::SftpSession;
 mod document;
@@ -253,23 +250,9 @@ async fn execute(
             return Ok(SftpResponse::Data(data));
         }
         SftpCommand::SaveDocument(review) => return review.execute(session, sftp).await,
-        SftpCommand::Write { path, data } => {
-            ensure!(
-                data.len() <= EDIT_LIMIT,
-                "Content exceeds the 1 MiB editor limit"
-            );
-            write_remote_file_with_options(
-                sftp,
-                &path,
-                &data,
-                WriteRemoteFileOptions {
-                    create_parent_dirs: false,
-                    overwrite: true,
-                },
-            )
-            .await
-            .map_err(anyhow::Error::msg)?;
-        }
+        // Never let the local inline editor's Write variant become an
+        // unreviewed remote replacement. New files use exclusive Upload.
+        SftpCommand::Write { .. } => anyhow::bail!("Use a reviewed save for remote files"),
         SftpCommand::Mkdir(path) => sftp.create_dir(path).await?,
         SftpCommand::RemoveFile(path) => sftp.remove_file(path).await?,
         SftpCommand::Rmdir(path) => sftp.remove_dir(path).await?,

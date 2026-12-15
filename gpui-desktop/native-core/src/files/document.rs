@@ -80,7 +80,8 @@ fn payload(staged: &str, destination: &str) -> Vec<u8> {
 }
 
 /// Deadline starts at the review click, not when the queued job reaches the
-/// front. A timed-out review cannot issue a later rename or truncating open.
+/// front. A timed-out review cannot enqueue a new rename or resize.
+/// Packets already submitted may arrive late; never retry them automatically.
 pub struct SaveRequest {
     path: String,
     expected: Vec<u8>,

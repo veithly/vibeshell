@@ -201,10 +201,16 @@ fn ssh_document_tab_save_conflict_and_cancel(cx: &mut TestAppContext) {
         );
     });
     assert_eq!(read(), sent);
-    let _ = request(Cmd::Write {
-        path: "/fixture/draft.md".into(),
-        data: b"external".to_vec(),
-    });
+    // Another reviewed editor saves first on the same session.
+    assert!(matches!(
+        request(Cmd::reviewed_document(
+            "/fixture/draft.md".into(),
+            sent.as_bytes().to_vec(),
+            b"external".to_vec(),
+            false,
+        )),
+        Reply::Done
+    ));
     click(cx, "save-document");
     click(cx, "confirm-remote-save");
     wait(cx, |cx| {
@@ -508,9 +514,9 @@ fn inconsistent_staging_metadata_does_not_publish(cx: &mut TestAppContext) {
         let path = format!("/fixture/{marker}.txt");
         reply(
             &queue,
-            Cmd::Write {
-                path: path.clone(),
-                data: vec![],
+            Cmd::Upload {
+                local: profile.path().join("test.txt"),
+                remote: path.clone(),
             },
         )
         .unwrap();
