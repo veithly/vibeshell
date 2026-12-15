@@ -165,6 +165,7 @@ fn validate_preview_dir(path: &Path, protected: &[PathBuf]) -> anyhow::Result<Pa
 
 #[derive(Clone)]
 pub struct Backend {
+    pub(crate) profile_root: PathBuf,
     db: Arc<Database>,
     pub(crate) sessions: Arc<SessionManager>,
     pub(crate) local: Arc<LocalShellManager>,
@@ -212,6 +213,7 @@ impl Backend {
         )));
         let _ = sessions.local_shell_manager.set(local.clone());
         Ok(Self {
+            profile_root: root.to_owned(),
             db,
             sessions,
             local,

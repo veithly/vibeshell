@@ -76,3 +76,5 @@ pub use plugin_panel::{PluginChange, PluginReview};
 pub mod profile_import;
 
 pub mod profile_edit;
+
+pub mod bridge;

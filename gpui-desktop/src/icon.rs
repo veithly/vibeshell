@@ -26,3 +26,4 @@ pub const BACK: &str = "M3 12h17M3 12l7-7M3 12l7 7";
 pub const SEARCH: &str = "M17 10a7 7 0 1 1-14 0a7 7 0 1 1 14 0M15 15l6 6";
 pub const GRID: &str = "M3 3h7v7H3zM14 3h7v7h-7zM3 14h7v7H3zM14 14h7v7h-7z";
 pub const LIST: &str = "M3 5h1M3 12h1M3 19h1M8 5h13M8 12h13M8 19h13";
+pub const AGENT: &str = "M12 2l8 3v6c0 5-4 9-8 11-4-2-8-6-8-11V5zM8 12l3 3 5-6";

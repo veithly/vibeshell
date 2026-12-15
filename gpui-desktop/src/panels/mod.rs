@@ -1,5 +1,6 @@
 //! Native GPUI pages. The shell owns session lifecycle and persistence;
 //! fields and editor selections stay alive when switching between pages.
+mod agent;
 mod files;
 pub(crate) mod paths;
 mod plugins;
@@ -29,6 +30,7 @@ pub fn init(cx: &mut App) {
 pub enum Page {
     Recordings,
     Tunnels,
+    Agent,
     Plugins,
     Files,
     Settings,
@@ -47,6 +49,7 @@ pub struct Panels {
     files: Files,
     recordings: recordings::Recordings,
     tunnels: tunnels::Tunnels,
+    agent: agent::Agent,
     plugins: plugins::Plugins,
     profile: Option<ProfileForm>,
     profile_backend: Option<vibeshell_native_core::Backend>,
@@ -163,6 +166,7 @@ impl Panels {
             files: Files::default(),
             recordings: Default::default(),
             tunnels: Default::default(),
+            agent: agent::Agent::default(),
             plugins: plugins::Plugins::default(),
             profile: None,
             profile_backend: None,
@@ -181,6 +185,9 @@ impl Panels {
         }
         if page == Page::Settings {
             self.settings.open();
+        }
+        if page != Page::Agent {
+            self.stop_agent();
         }
         if page != Page::Plugins {
             self.plugins.cancel_review();
@@ -202,6 +209,7 @@ impl Panels {
     }
 
     fn close(&mut self, cx: &mut Context<Self>) {
+        self.stop_agent();
         if self.saving_profile() {
             return;
         }
@@ -232,6 +240,10 @@ impl Render for Panels {
         let (title, body) = match self.page {
             Page::Recordings => ("Recordings", self.recordings_view(p, cx).into_any_element()),
             Page::Tunnels => ("SSH Tunnels", self.tunnel_view(p, cx).into_any_element()),
+            Page::Agent => (
+                "Agent · SSH output",
+                self.agent_view(p, cx).into_any_element(),
+            ),
             Page::Plugins => (
                 "Plugins",
                 self.plugin_view(window, p, cx).into_any_element(),

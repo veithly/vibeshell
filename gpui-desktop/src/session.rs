@@ -191,6 +191,15 @@ impl Session {
                 );
             });
         }
+        if page == Page::Agent {
+            let (Some(id), Target::Saved(_), Ok(host)) = (&self.connected, &self.target, backend)
+            else {
+                return;
+            };
+            self.panels.update(cx, |panels, _| {
+                panels.set_agent(host.clone(), id.clone());
+            });
+        }
         if page == Page::Plugins {
             let target = self
                 .connected
@@ -278,6 +287,7 @@ impl Session {
                 }
                 Ok(BackendEvent::Closed) | Err(TryRecvError::Disconnected) => {
                     self.panels.update(cx, |p, cx| {
+                        p.stop_agent();
                         p.plugin_disconnected(cx);
                         p.recording_disconnected(cx);
                         p.tunnel_disconnected(cx);

@@ -594,6 +594,16 @@ impl Workspace {
                     .on_click(cx.listener(|s, _, w, cx| s.panel(Page::Tunnels, w, cx))),
             );
         }
+        if available
+            && self.current().is_some_and(|s| {
+                matches!(s.read(cx).target, vibeshell_native_core::Target::Saved(_))
+            })
+        {
+            bar = bar.child(
+                tool("Agent review", icon::AGENT, p)
+                    .on_click(cx.listener(|s, _, w, cx| s.panel(Page::Agent, w, cx))),
+            );
+        }
         bar.child(
             tool("Files", icon::FILES, p)
                 .when(!available, |d| d.opacity(0.45).cursor_default())
