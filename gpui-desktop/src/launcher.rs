@@ -12,6 +12,7 @@ use vibeshell_native_core::Target;
 pub(crate) fn tool(label: &'static str, path: &'static str, p: Palette) -> Stateful<Div> {
     div()
         .id(label)
+        .debug_selector(move || format!("toolbar-{label}"))
         .role(Role::Button)
         .aria_label(label)
         .flex_none()

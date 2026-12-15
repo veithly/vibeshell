@@ -375,6 +375,29 @@ mod ui_tests {
     use crate::panels::{Page, init};
 
     #[gpui::test]
+    fn settings_only_prefill_new_profiles(cx: &mut gpui::TestAppContext) {
+        use crate::terminal::Preferences;
+        cx.update(init);
+        let panel = cx.add_window(|_, cx| Panels::new(cx));
+        panel
+            .update(cx, |_, window, cx| {
+                let old = ProfileForm::new(window, cx);
+                cx.set_global(Preferences {
+                    default_username: "fixture".into(),
+                    default_port: 2222,
+                    ..Default::default()
+                });
+                let new = ProfileForm::new(window, cx);
+                assert_eq!(old.port.read(cx).value().to_string(), "22");
+                assert!(old.user.read(cx).value().is_empty());
+                assert_eq!(new.port.read(cx).value().to_string(), "2222");
+                assert_eq!(new.user.read(cx).value().to_string(), "fixture");
+                assert!(new.password.read(cx).value().is_empty());
+            })
+            .unwrap();
+    }
+
+    #[gpui::test]
     fn profile_validates_and_isolates_authentication_fields(cx: &mut gpui::TestAppContext) {
         cx.update(init);
         let panel = cx.add_window(|_, cx| Panels::new(cx));

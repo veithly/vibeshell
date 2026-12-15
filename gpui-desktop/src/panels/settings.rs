@@ -463,49 +463,90 @@ impl Panels {
             ))
     }
 
+    fn save_ssh_defaults(&mut self, window: &Window, cx: &mut Context<Self>) {
+        let Some((username, port)) = self.settings.ssh.as_ref() else {
+            return;
+        };
+        let user = username.read(cx).value().trim().to_owned();
+        let port = port
+            .read(cx)
+            .value()
+            .trim()
+            .parse::<u16>()
+            .ok()
+            .filter(|n| *n > 0);
+        self.settings.saved = false;
+        let Some(port) = port else {
+            self.settings.error = Some("Enter a port between 1 and 65535.".into());
+            return;
+        };
+        if user.len() > 128 || user.chars().any(char::is_control) {
+            self.settings.error =
+                Some("Enter a username of at most 128 bytes, without control characters.".into());
+            return;
+        }
+        self.change(window, cx, |prefs| {
+            prefs.default_port = port;
+            prefs.default_username = user;
+        });
+    }
+
     fn ssh_defaults(&mut self, window: &mut Window, p: Palette, cx: &mut Context<Self>) -> Div {
         if self.settings.ssh.is_none() {
             let prefs = cx.global::<Preferences>().clone();
-            self.settings.ssh = Some((
-                field(
-                    "Default username",
-                    &prefs.default_username,
-                    false,
-                    window,
-                    cx,
-                ),
-                field(
-                    "Default port",
-                    &prefs.default_port.to_string(),
-                    false,
-                    window,
-                    cx,
-                ),
-            ));
+            let username = field(
+                "Default username",
+                &prefs.default_username,
+                false,
+                window,
+                cx,
+            );
+            let port = field(
+                "Default port",
+                &prefs.default_port.to_string(),
+                false,
+                window,
+                cx,
+            );
+            for field in [&username, &port] {
+                cx.subscribe(
+                    field,
+                    |this, _, event: &gpui_base::input::InputEvent, cx| {
+                        if matches!(event, gpui_base::input::InputEvent::Change) {
+                            this.settings.saved = false;
+                            this.settings.error = None;
+                            cx.notify();
+                        }
+                    },
+                )
+                .detach();
+            }
+            self.settings.ssh = Some((username, port));
         }
         let (username, port) = self.settings.ssh.as_ref().unwrap();
-        group().child(heading("New SSH connections"))
-            .child(note(p,"Prefill Add server. Existing profiles and live sessions are not changed."))
-            .child(row().child(div().w(px(148.)).child("Default username")).child(input(username,p)))
-            .child(row().child(div().w(px(148.)).child("Default port")).child(input(port,p)))
-            .child(row().child(button(cx,p,"Save SSH defaults",|this,window,cx| {
-                let Some((username, port)) = this.settings.ssh.as_ref() else { return };
-                let user = username.read(cx).value().trim().to_owned();
-                let port = port.read(cx).value().trim().parse::<u16>().ok().filter(|n| *n > 0);
-                this.settings.saved = false;
-                let Some(port) = port else {
-                    this.settings.error = Some("Enter a port between 1 and 65535.".into());
-                    return;
-                };
-                if user.len() > 128 || user.chars().any(char::is_control) {
-                    this.settings.error = Some("Enter a username of at most 128 bytes, without control characters.".into());
-                    return;
-                }
-                this.change(window, cx, |prefs| {
-                    prefs.default_port = port;
-                    prefs.default_username = user;
-                });
-            }).bg(p.accent).text_color(p.on_accent)))
+        let save = button(cx, p, "Save SSH defaults", |this, window, cx| {
+            this.save_ssh_defaults(window, cx)
+        })
+        .debug_selector(|| "save-ssh".into())
+        .bg(p.accent)
+        .text_color(p.on_accent);
+        group()
+            .child(heading("New SSH connections"))
+            .child(note(
+                p,
+                "Prefill Add server. Existing profiles and live sessions are not changed.",
+            ))
+            .child(
+                row()
+                    .child(div().w(px(148.)).child("Default username"))
+                    .child(input(username, p)),
+            )
+            .child(
+                row()
+                    .child(div().w(px(148.)).child("Default port"))
+                    .child(input(port, p)),
+            )
+            .child(row().child(save))
     }
 
     fn file_settings(&self, p: Palette, cx: &Context<Self>) -> Div {
@@ -665,5 +706,119 @@ impl Panels {
                     .child(body),
             )
             .child(footer)
+    }
+}
+
+#[cfg(all(test, feature = "ui-tests", debug_assertions))]
+mod tests {
+    use super::*;
+    use crate::{Dialog, Workspace, panels};
+    use gpui::{TestAppContext, VisualTestContext, size};
+
+    fn click(cx: &mut VisualTestContext, selector: &'static str) {
+        let bounds = cx
+            .debug_bounds(selector)
+            .unwrap_or_else(|| panic!("Missing control: {selector}"));
+        cx.simulate_click(bounds.center(), Default::default());
+        cx.run_until_parked();
+    }
+
+    #[gpui::test]
+    fn settings_toolbar_roundtrip(cx: &mut TestAppContext) {
+        let dir = std::env::temp_dir().join(format!(
+            "vibeshell-settings-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir(&dir).unwrap();
+        cx.update(|cx| {
+            panels::init(cx);
+            cx.set_global(PreferenceStore(Ok(dir.clone())));
+            cx.set_global(crate::Theme("paper-white".into()));
+        });
+        let (workspace, cx) = cx.add_window_view(|window, cx| {
+            Workspace::new(Err("No fixture backend".into()), None, Ok(None), window, cx)
+        });
+        cx.simulate_resize(size(px(800.), px(600.)));
+        cx.run_until_parked();
+        click(cx, "toolbar-Settings");
+        let panel = cx.read_entity(&workspace, |view, _| {
+            assert_eq!(view.dialog, Some(Dialog::Settings));
+            view.panels.clone()
+        });
+        click(cx, "Opaque");
+        click(cx, "Window material opacity");
+        click(cx, "Terminal background opacity");
+        click(cx, "Terminal");
+        click(cx, "Font size");
+        click(cx, "Bar");
+        click(cx, "Steady");
+        click(cx, "Files");
+        click(cx, "Wrap lines");
+        click(cx, "Hide hidden");
+        cx.read_entity(&panel, |this, cx| {
+            let prefs = cx.global::<Preferences>();
+            assert!(!prefs.glass_enabled && !prefs.cursor_blink);
+            assert!(this.wrap && !this.show_hidden);
+            assert_eq!(prefs.cursor_style, "bar");
+            assert_eq!(prefs.font_size, 17.);
+            assert_eq!(prefs.window_material_opacity, 0.5);
+            assert_eq!(prefs.terminal_background_opacity, 0.75);
+            assert_eq!(
+                &Preferences::load(cx.global::<PreferenceStore>(), None),
+                prefs
+            );
+        });
+        click(cx, "SSH defaults");
+        let (username, port) = cx.read_entity(&panel, |this, _| this.settings.ssh.clone().unwrap());
+        cx.update(|window, cx| {
+            username.update(cx, |field, cx| field.set_value("fixture", window, cx));
+            port.update(cx, |field, cx| field.set_value("65536", window, cx));
+        });
+        click(cx, "save-ssh");
+        cx.read_entity(&panel, |this, cx| {
+            assert!(this.settings.error.is_some());
+            assert_eq!(cx.global::<Preferences>().default_port, 22);
+        });
+        cx.update(|window, cx| port.update(cx, |field, cx| field.set_value("2222", window, cx)));
+        click(cx, "save-ssh");
+        cx.simulate_keystrokes("escape");
+        cx.run_until_parked();
+        cx.read_entity(&workspace, |view, _| assert_eq!(view.dialog, None));
+        click(cx, "toolbar-Settings");
+        click(cx, "reset-settings");
+        click(cx, "reset-cancel");
+        cx.read_entity(&panel, |_, cx| {
+            let loaded = Preferences::load(cx.global::<PreferenceStore>(), None);
+            assert_eq!(loaded.default_port, 2222);
+            assert_eq!(loaded.default_username, "fixture");
+            assert_eq!(&loaded, cx.global::<Preferences>());
+        });
+        click(cx, "reset-settings");
+        click(cx, "reset-confirm");
+        cx.read_entity(&panel, |_, cx| {
+            assert_eq!(
+                Preferences::load(cx.global::<PreferenceStore>(), None),
+                Preferences::default()
+            );
+            assert_eq!(cx.global::<Preferences>(), &Preferences::default());
+        });
+        cx.update(|_, cx| cx.set_global(PreferenceStore(Err("Read-only fixture".into()))));
+        click(cx, "Appearance");
+        click(cx, "Opaque");
+        cx.read_entity(&panel, |this, cx| {
+            assert!(
+                this.settings
+                    .error
+                    .as_deref()
+                    .unwrap()
+                    .contains("Read-only")
+            );
+            assert!(cx.global::<Preferences>().glass_enabled);
+        });
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }
