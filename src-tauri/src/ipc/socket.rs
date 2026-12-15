@@ -18,9 +18,8 @@ use interprocess::local_socket::{GenericNamespaced, ListenerOptions, ToNsName};
 #[cfg(windows)]
 use interprocess::os::windows::local_socket::ListenerOptionsExt as _;
 #[cfg(windows)]
-use interprocess::os::windows::security_descriptor::{
-    AsSecurityDescriptorMutExt as _, SecurityDescriptor,
-};
+#[path = "windows_pipe.rs"]
+mod windows_pipe;
 
 use super::approval::ApprovalUi;
 use crate::mcp::approval::ApprovalRequest;
@@ -682,18 +681,9 @@ fn cleanup_stale_socket_file(
 fn listener_options(socket_name: SocketName) -> Result<ListenerOptions<'static>> {
     #[cfg(windows)]
     {
-        let mut security_descriptor =
-            SecurityDescriptor::new().context("Failed to create IPC security descriptor")?;
-        unsafe {
-            security_descriptor
-                .borrow_mut()
-                .set_dacl(std::ptr::null_mut(), false)
-                .context("Failed to configure IPC security descriptor")?;
-        }
-
         Ok(ListenerOptions::new()
             .name(socket_name)
-            .security_descriptor(security_descriptor))
+            .security_descriptor(windows_pipe::descriptor()?))
     }
     #[cfg(not(windows))]
     {
