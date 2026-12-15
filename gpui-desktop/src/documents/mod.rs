@@ -1,6 +1,8 @@
 //! Standalone, main-window document tabs. They share the tab rail and
 //! keyboard navigation with sessions, not their transports or snapshot.
+mod draft;
 mod io;
+mod recovery;
 mod remote;
 use remote::Remote;
 
@@ -22,6 +24,7 @@ use gpui_base::input::{Editor, EditorState, InputEvent};
 pub(super) struct Documents {
     tabs: Vec<Document>,
     opening: bool,
+    shelf: recovery::Shelf,
     launch_paths: Vec<PathBuf>,
 }
 
@@ -433,6 +436,17 @@ impl Workspace {
         } else if doc.dirty {
             if doc.discard {
                 header = header
+                    .when(draft::root(cx).is_some(), |h| {
+                        h.child(
+                            button("Keep draft & close", p, false)
+                                .debug_selector(|| "keep-draft".into())
+                                .on_click(cx.listener(move |s, _, w, cx| {
+                                    if s.active == Some(id) {
+                                        s.keep_draft(w, cx)
+                                    }
+                                })),
+                        )
+                    })
                     .child("Discard changes?")
                     .child(
                         button("Discard", p, false)

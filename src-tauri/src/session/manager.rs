@@ -757,12 +757,7 @@ impl SessionManager {
         let (ssh_output_tx, mut ssh_output_rx) = tokio::sync::mpsc::channel::<Vec<u8>>(256);
 
         // Create the session
-        let session = Arc::new(Session::new(
-            server.id.clone(),
-            server.name.clone(),
-            input_tx,
-            output_tx.clone(),
-        ));
+        let session = Arc::new(Session::for_profile(&server, input_tx, output_tx.clone()));
 
         info!("[SessionManager] Session created with ID: {}", session.id);
 
@@ -1047,12 +1042,7 @@ impl SessionManager {
     ) -> Result<Arc<Session>> {
         let (input_tx, mut input_rx) = tokio::sync::mpsc::channel::<Vec<u8>>(256);
         let (output_tx, _) = tokio::sync::broadcast::channel::<Vec<u8>>(256);
-        let session = Arc::new(Session::new(
-            server.id.clone(),
-            server.name.clone(),
-            input_tx,
-            output_tx,
-        ));
+        let session = Arc::new(Session::for_profile(&server, input_tx, output_tx));
 
         self.attach_teleport(&session, &server, pty_config).await?;
 

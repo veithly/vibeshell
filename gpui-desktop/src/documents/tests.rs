@@ -33,8 +33,12 @@ fn click(cx: &mut VisualTestContext, selector: &'static str) {
 #[gpui::test]
 fn ssh_document_tab_save_conflict_and_cancel(cx: &mut TestAppContext) {
     let fixture = SshFixture::new();
+    let profile = tempfile::tempdir().unwrap();
     cx.update(|cx| {
         panels::init(cx);
+        cx.set_global(crate::terminal::PreferenceStore(Ok(profile
+            .path()
+            .to_owned())));
         cx.set_global(Theme("paper-white".into()));
     });
     let (workspace, cx) = cx.add_window_view(|window, cx| {
@@ -134,6 +138,38 @@ fn ssh_document_tab_save_conflict_and_cancel(cx: &mut TestAppContext) {
                 .contains("pending")
         );
     });
+    cx.simulate_keystrokes("ctrl-w");
+    cx.run_until_parked();
+    click(cx, "keep-draft");
+    wait(cx, |cx| {
+        cx.read_entity(&workspace, |w, _| w.documents.tabs.is_empty())
+    });
+    assert_eq!(read(), sent);
+    cx.update(|_, cx| {
+        workspace.update(cx, |w, cx| {
+            w.notice = None;
+            cx.notify();
+        })
+    });
+    cx.run_until_parked();
+    click(cx, "Open in tab");
+    wait(cx, |cx| {
+        cx.read_entity(&workspace, |w, _| w.active == Some(3))
+    });
+    click(cx, "recover-drafts");
+    click(cx, "apply-draft");
+    cx.read_entity(&workspace, |w, cx| {
+        assert!(w.dialog.is_none(), "restore failed: {:?}", w.notice);
+        assert_eq!(w.documents.pending(), Some(3));
+        assert!(
+            w.active_editor()
+                .unwrap()
+                .read(cx)
+                .value()
+                .contains("pending")
+        );
+    });
+    assert_eq!(read(), sent);
     let _ = request(Cmd::Write {
         path: "/fixture/draft.txt".into(),
         data: b"external".to_vec(),
@@ -165,4 +201,89 @@ fn ssh_document_tab_save_conflict_and_cancel(cx: &mut TestAppContext) {
         assert!(w.documents.tabs.is_empty());
     });
     assert_eq!(fixture.auth.load(Ordering::SeqCst), 1);
+}
+
+#[gpui::test]
+fn encrypted_local_draft_requires_a_matching_clean_tab(cx: &mut TestAppContext) {
+    let tmp = tempfile::tempdir().unwrap();
+    let alpha = tmp.path().join("alpha.txt");
+    let other = tmp.path().join("other.txt");
+    let root = tmp.path().join("file-drafts-v1");
+    for path in [&alpha, &other] {
+        fs::write(path, b"hello\r\n").unwrap();
+    }
+    cx.update(|cx| {
+        panels::init(cx);
+        cx.set_global(Theme("paper-white".into()));
+        cx.set_global(crate::terminal::PreferenceStore(Ok(tmp.path().to_owned())));
+    });
+    let (workspace, cx) = cx.add_window_view(|window, cx| {
+        let mut ws = Workspace::new(Err("fixture".into()), None, Ok(None), window, cx);
+        ws.restore = Some(Snapshot {
+            theme: "paper-white".into(),
+            tabs: vec![],
+            groups: vec![],
+            active: None,
+        });
+        ws
+    });
+    cx.simulate_resize(size(px(1200.), px(800.)));
+    cx.run_until_parked();
+    let open = |cx: &mut VisualTestContext, path: &Path| {
+        click(cx, "toolbar-Open local files");
+        cx.simulate_path_prompt_response(|_| Some(vec![path.to_owned()]));
+        cx.run_until_parked();
+    };
+    open(cx, &alpha);
+    cx.simulate_input("keep me");
+    cx.run_until_parked();
+    assert!(!root.exists());
+    cx.simulate_keystrokes("ctrl-w");
+    cx.run_until_parked();
+    click(cx, "keep-draft");
+    wait(cx, |cx| {
+        cx.read_entity(&workspace, |w, _| w.documents.tabs.is_empty())
+    });
+    assert_eq!(draft::list(&root).unwrap().len(), 1);
+    assert_eq!(fs::read(&alpha).unwrap(), b"hello\r\n");
+    open(cx, &other);
+    click(cx, "recover-drafts");
+    click(cx, "apply-draft");
+    cx.read_entity(&workspace, |w, cx| {
+        assert!(w.dialog.is_some());
+        assert!(w.documents.pending().is_none());
+        assert_eq!(
+            w.active_editor().unwrap().read(cx).value().as_ref(),
+            "hello\r\n"
+        );
+    });
+    click(cx, "close-drafts");
+    open(cx, &alpha);
+    click(cx, "recover-drafts");
+    click(cx, "apply-draft");
+    cx.read_entity(&workspace, |w, cx| {
+        assert!(w.dialog.is_none());
+        assert!(w.documents.pending().is_some());
+        assert!(
+            w.active_editor()
+                .unwrap()
+                .read(cx)
+                .value()
+                .contains("keep me")
+        );
+    });
+    assert_eq!(fs::read(&alpha).unwrap(), b"hello\r\n");
+    cx.simulate_keystrokes("ctrl-s");
+    cx.run_until_parked();
+    wait(cx, |cx| {
+        cx.read_entity(&workspace, |w, _| w.documents.pending().is_none())
+    });
+    assert!(fs::read_to_string(&alpha).unwrap().contains("keep me"));
+    assert_eq!(fs::read(&other).unwrap(), b"hello\r\n");
+    click(cx, "recover-drafts");
+    click(cx, "delete-draft");
+    assert_eq!(draft::list(&root).unwrap().len(), 1);
+    click(cx, "confirm-draft-delete");
+    wait(cx, |_| draft::list(&root).unwrap().is_empty());
+    click(cx, "close-drafts");
 }

@@ -347,6 +347,14 @@ impl Workspace {
             .border_1()
             .border_color(p.bg_hl)
             .shadow_lg();
+        if dialog == Dialog::Drafts {
+            return backdrop.child(
+                card.w(relative(0.89))
+                    .max_w(px(860.))
+                    .h(relative(0.78))
+                    .child(self.draft_view(p, cx)),
+            );
+        }
         if dialog == Dialog::Launcher {
             return backdrop.child(
                 card.w(relative(0.86))

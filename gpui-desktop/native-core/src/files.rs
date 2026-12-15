@@ -3,7 +3,7 @@
 //! to a different host.
 use crate::backend::{runtime, Backend};
 use crate::local_shell::LocalShellState;
-use crate::session::SessionState;
+use crate::session::{session::DocumentEndpoint, SessionState};
 use crate::sftp::helpers::{
     join_remote_child, validate_remote_entry_name, write_remote_file_with_options,
     WriteRemoteFileOptions,
@@ -14,7 +14,7 @@ mod transfer;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::{
     path::PathBuf,
-    sync::{mpsc, Arc, Mutex},
+    sync::{mpsc, Arc, Mutex, OnceLock},
 };
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
@@ -60,6 +60,7 @@ type Request = (SftpCommand, mpsc::Sender<Response>, Transfer);
 
 #[derive(Clone)]
 pub struct Sftp {
+    endpoint: Arc<OnceLock<DocumentEndpoint>>,
     sender: queue::Sender<Request>,
     local: Arc<AtomicBool>,
     cwd: Arc<Mutex<Option<String>>>,
@@ -72,11 +73,13 @@ impl Backend {
         }
         let (sender, mut queue) = queue::channel::<Request>(16);
         let panel = Sftp {
+            endpoint: Arc::default(),
             sender,
             local: Arc::default(),
             cwd: Arc::default(),
         };
         let cwd = panel.cwd.clone();
+        let endpoint = panel.endpoint.clone();
         let local = panel.local.clone();
         let shells = self.local.clone();
         let sessions = self.sessions.clone();
@@ -119,6 +122,9 @@ impl Backend {
                         session.get_state().await == SessionState::Connected,
                         "SSH session disconnected"
                     );
+                    if let Some(identity) = session.document_endpoint.as_ref() {
+                        endpoint.get_or_init(|| identity.clone());
+                    }
                     let sftp = match &channel {
                         Some(active) => active,
                         None => channel.insert(session.open_sftp_session().await?),
@@ -139,6 +145,11 @@ impl Backend {
 }
 
 impl Sftp {
+    /// Populated only by a connected remote session, never by local files.
+    pub fn document_endpoint(&self) -> Option<&DocumentEndpoint> {
+        self.endpoint.get()
+    }
+
     /// Valid after the initial List request resolves.
     pub fn is_local(&self) -> bool {
         self.local.load(Ordering::Acquire)

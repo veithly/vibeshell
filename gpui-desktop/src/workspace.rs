@@ -346,6 +346,7 @@ impl Workspace {
     }
 
     pub(crate) fn dismiss(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.hide_drafts();
         self.dialog = None;
         self.notice = None;
         self.refocus(window, cx);
@@ -537,6 +538,7 @@ impl Workspace {
                 self.dialog,
                 Some(
                     Dialog::Launcher
+                        | Dialog::Drafts
                         | Dialog::Close(_)
                         | Dialog::Quit
                         | Dialog::SaveFailed

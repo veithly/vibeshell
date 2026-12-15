@@ -545,6 +545,17 @@ impl Workspace {
                         .on_click(cx.listener(|s, _, w, cx| s.pick_documents(w, cx))),
                 );
         }
+        if !detached
+            && cx
+                .try_global::<crate::terminal::PreferenceStore>()
+                .is_some_and(|store| store.0.is_ok())
+        {
+            bar = bar.child(
+                crate::button("Drafts", p, false)
+                    .debug_selector(|| "recover-drafts".into())
+                    .on_click(cx.listener(|s, _, w, cx| s.show_drafts(0, w, cx))),
+            );
+        }
         bar = bar.child(chrome::gutter(cx).flex_1().min_w(px(48.)));
         if detached {
             bar = bar.child(

@@ -150,6 +150,11 @@ impl Crypto {
             .ok_or_else(|| anyhow!("Device crypto failed to initialize"))
     }
 
+    /// Local GPUI draft recovery uses separate keys, never SSH credentials.
+    pub fn for_document_drafts(directory: &std::path::Path) -> Result<Self> {
+        Self::from_key_files(directory, "file_drafts")
+    }
+
     /// Shared loader; SSH and database passwords retain independent legacy keys.
     pub(crate) fn from_device_key_files(prefix: &str) -> Result<Self> {
         let dirs = directories::ProjectDirs::from("com", "vibeshell", "VibeShell")

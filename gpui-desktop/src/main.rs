@@ -46,6 +46,7 @@ struct Tab {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Dialog {
     Launcher,
+    Drafts,
     AddProfile,
     Settings,
     Restore,
