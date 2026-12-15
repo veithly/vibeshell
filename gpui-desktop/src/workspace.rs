@@ -328,7 +328,7 @@ impl Workspace {
         self.active = Some(id);
         self.reveal_active();
         self.refocus(window, cx);
-        if self.active_editor().is_some() {
+        if self.has_active_document() {
             cx.notify();
         } else {
             self.changed(cx);
@@ -573,7 +573,7 @@ impl Workspace {
                 "n" if self.owner.is_none() && (app || self.current().is_none()) => {
                     self.panel(Page::Connect, window, cx)
                 }
-                "w" if self.active_editor().is_some() => {
+                "w" if self.has_active_document() => {
                     if !event.is_held {
                         self.close_document(self.active.unwrap(), false, window, cx);
                     }
@@ -581,7 +581,7 @@ impl Workspace {
                 "w" if app && self.active.is_some() => {
                     self.ask_close(self.active.unwrap(), window, cx)
                 }
-                "s" if !m.shift && self.active_editor().is_some() => self.save_document(cx),
+                "s" if !m.shift && self.has_active_document() => self.save_document(cx),
                 "," => self.panel(Page::Settings, window, cx),
                 "p" if m.shift => self.panel(Page::Plugins, window, cx),
                 "o" if self.owner.is_none() && m.shift => self.show_launcher(true, window, cx),

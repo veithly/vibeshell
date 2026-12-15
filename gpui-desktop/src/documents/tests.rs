@@ -72,7 +72,7 @@ fn ssh_document_tab_save_conflict_and_cancel(cx: &mut TestAppContext) {
     });
     click(cx, "toolbar-Files");
     let tmp = tempfile::tempdir().unwrap();
-    let path = tmp.path().join("draft.txt");
+    let path = tmp.path().join("draft.md");
     let initial = "你好\r\n";
     fs::write(&path, initial).unwrap();
     click(cx, "Upload");
@@ -100,10 +100,15 @@ fn ssh_document_tab_save_conflict_and_cancel(cx: &mut TestAppContext) {
             .unwrap()
             .unwrap()
     };
-    let read = || match request(Cmd::Read("/fixture/draft.txt".into())) {
+    let read = || match request(Cmd::Read("/fixture/draft.md".into())) {
         Reply::Data(bytes) => String::from_utf8(bytes).unwrap(),
         _ => panic!("missing text"),
     };
+    click(cx, "preview-mode");
+    cx.read_entity(&workspace, |w, _| {
+        assert!(w.has_active_document() && w.active_editor().is_none())
+    });
+    click(cx, "split-mode");
     cx.simulate_input("first");
     cx.run_until_parked();
     cx.simulate_keystrokes("ctrl-s");
@@ -171,7 +176,7 @@ fn ssh_document_tab_save_conflict_and_cancel(cx: &mut TestAppContext) {
     });
     assert_eq!(read(), sent);
     let _ = request(Cmd::Write {
-        path: "/fixture/draft.txt".into(),
+        path: "/fixture/draft.md".into(),
         data: b"external".to_vec(),
     });
     click(cx, "save-document");

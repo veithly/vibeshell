@@ -2,6 +2,7 @@
 //! keyboard navigation with sessions, not their transports or snapshot.
 mod draft;
 mod io;
+mod preview;
 mod recovery;
 mod remote;
 use remote::Remote;
@@ -18,7 +19,7 @@ use gpui::{
     App, Context, Div, Entity, MouseButton, PathPromptOptions, Role, Stateful, Window, div,
     prelude::*, px,
 };
-use gpui_base::input::{Editor, EditorState, InputEvent};
+use gpui_base::input::{EditorState, InputEvent, InputState};
 
 #[derive(Default)]
 pub(super) struct Documents {
@@ -35,6 +36,8 @@ struct Document {
     confirm_remote: bool,
     editor: Entity<EditorState>,
     original: String,
+    preview: preview::Preview,
+    filter: Option<Entity<InputState>>,
     dirty: bool,
     saving: bool,
     discard: bool,
@@ -75,11 +78,16 @@ impl Workspace {
         id
     }
 
+    pub(super) fn has_active_document(&self) -> bool {
+        self.documents.ids().any(|id| Some(id) == self.active)
+    }
+
     pub(super) fn active_editor(&self) -> Option<&Entity<EditorState>> {
         self.documents
             .tabs
             .iter()
             .find(|t| Some(t.id) == self.active)
+            .filter(|d| d.preview.has_editor())
             .map(|d| &d.editor)
     }
 
@@ -140,7 +148,7 @@ impl Workspace {
                 files: true,
                 directories: false,
                 multiple: true,
-                prompt: Some("Open text files".into()),
+                prompt: Some("Open files".into()),
             })
         });
         cx.spawn_in(window, async move |this, cx| {
@@ -161,7 +169,9 @@ impl Workspace {
                                 .filter(|t| t.remote.is_none())
                                 .map(|t| t.path.clone())
                                 .collect(),
-                            tabs.iter().map(|t| t.original.len()).sum(),
+                            tabs.iter()
+                                .map(|t| t.original.len() + t.preview.memory())
+                                .sum(),
                         )
                     }) else {
                         return;
@@ -200,12 +210,12 @@ impl Workspace {
                 continue;
             }
             // A duplicate may have closed during asynchronous loading.
-            let Some(original) = text else { continue };
+            let Some(loaded) = text else { continue };
             if self.documents.tabs.len() >= io::MAX_TABS {
                 self.notice = Some("Close some files before opening another document.".into());
                 break;
             }
-            let id = self.insert_document(path, original, None, window, cx);
+            let id = self.insert_document(path, loaded, None, window, cx);
             selected = Some(id);
         }
         // Do not move focus out of a dialog that opened during a long read.
@@ -223,11 +233,15 @@ impl Workspace {
     fn insert_document(
         &mut self,
         path: PathBuf,
-        original: String,
+        loaded: preview::Loaded,
         remote: Option<Remote>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> PageId {
+        let preview::Loaded {
+            text: original,
+            preview,
+        } = loaded;
         let wrap = cx.global::<Preferences>().wrap;
         let id = self.allocate_page();
         let editor = cx.new(|cx| {
@@ -241,6 +255,7 @@ impl Workspace {
         cx.subscribe(&editor, move |this, editor, event: &InputEvent, cx| {
             if matches!(event, InputEvent::Change)
                 && let Some(doc) = this.documents.tabs.iter_mut().find(|d| d.id == id)
+                && !doc.preview.is_binary()
             {
                 doc.dirty = editor.read(cx).value().as_ref() != doc.original;
                 doc.discard = false;
@@ -255,6 +270,8 @@ impl Workspace {
             remote,
             confirm_remote: false,
             original,
+            filter: preview.search(window, cx),
+            preview,
             editor,
             dirty: false,
             saving: false,
@@ -277,7 +294,7 @@ impl Workspace {
         else {
             return;
         };
-        if tab.saving || !tab.dirty {
+        if tab.preview.is_binary() || tab.saving || !tab.dirty {
             return;
         }
         tab.discard = false;
@@ -345,7 +362,11 @@ impl Workspace {
             self.activate(id, window, cx);
             return;
         }
-        self.documents.tabs.remove(index);
+        self.documents
+            .tabs
+            .remove(index)
+            .preview
+            .release(window, cx);
         if self.active == Some(id) {
             self.active = self
                 .documents
@@ -497,7 +518,15 @@ impl Workspace {
                 );
             }
         } else {
-            header = header.child(div().text_color(p.fg_dark).child("UTF-8"));
+            header = header.child(
+                div()
+                    .text_color(p.fg_dark)
+                    .child(if doc.preview.is_binary() {
+                        "Read only"
+                    } else {
+                        "UTF-8"
+                    }),
+            );
         }
         Some(
             div()
@@ -509,23 +538,7 @@ impl Workspace {
                 .when_some(doc.error.clone(), |d, error| {
                     d.child(div().px_3().pb_2().text_color(p.red).child(error))
                 })
-                .child(
-                    div()
-                        .flex_1()
-                        .min_h_0()
-                        .min_w_0()
-                        .p_2()
-                        .overflow_hidden()
-                        .font_family(if cfg!(target_os = "windows") {
-                            "Consolas"
-                        } else if cfg!(target_os = "macos") {
-                            "Menlo"
-                        } else {
-                            "monospace"
-                        })
-                        .line_height(px(19.))
-                        .child(Editor::new(&doc.editor)),
-                ),
+                .child(preview::content(doc, p, cx)),
         )
     }
 }

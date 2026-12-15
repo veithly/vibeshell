@@ -8129,9 +8129,11 @@ name = "vibeshell-gpui"
 version = "0.1.0"
 dependencies = [
  "directories",
+ "flate2",
  "gpui",
  "gpui-base",
  "gpui_platform",
+ "image",
  "serde",
  "serde_json",
  "tempfile",

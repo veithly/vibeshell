@@ -1,0 +1,289 @@
+use super::*;
+use std::io::{Cursor, Write};
+
+fn png() -> Vec<u8> {
+    let mut encoded = Cursor::new(Vec::new());
+    image::RgbaImage::from_pixel(3, 2, image::Rgba([255, 8, 72, 255]))
+        .write_to(&mut encoded, image::ImageFormat::Png)
+        .unwrap();
+    encoded.into_inner()
+}
+
+fn tar() -> Vec<u8> {
+    let mut data = Vec::new();
+    for name in ["docs/开发.md", "../never-extract"] {
+        let mut header = [0u8; 512];
+        header[..name.len()].copy_from_slice(name.as_bytes());
+        header[124..136].copy_from_slice(b"00000000003\0");
+        header[148..156].fill(b' ');
+        header[156] = b'0';
+        let sum = header.iter().map(|&c| c as usize).sum::<usize>();
+        header[148..156].copy_from_slice(format!("{sum:06o}\0 ").as_bytes());
+        data.extend_from_slice(&header);
+        data.extend_from_slice(b"abc");
+        data.extend_from_slice(&[0; 509]);
+    }
+    data.extend_from_slice(&[0; 1024]);
+    data
+}
+
+fn zip() -> Vec<u8> {
+    let mut local = [0u8; 30];
+    local[..4].copy_from_slice(b"PK\x03\x04");
+    local[26] = 4;
+    let mut header = [0u8; 46];
+    header[..4].copy_from_slice(b"PK\x01\x02");
+    header[28] = 4;
+    let mut end = [0u8; 22];
+    end[..4].copy_from_slice(b"PK\x05\x06");
+    end[8] = 1;
+    end[10] = 1;
+    end[12] = 50;
+    end[16] = 34;
+    [&local[..], b"a/b/", &header, b"a/b/", &end].concat()
+}
+
+#[test]
+fn bounded_bytes_reject_wrong_formats_and_excessive_payloads() {
+    for name in [
+        "image.png",
+        "archive.zip",
+        "archive.tar",
+        "archive.tgz",
+        "doc.pdf",
+    ] {
+        assert!(from_bytes(Path::new(name), b"not this format".to_vec()).is_err());
+    }
+    assert!(from_bytes(Path::new("doc.md"), vec![0]).is_err());
+    assert!(from_bytes(Path::new("doc.md"), vec![b'a'; 4 * 1024 * 1024 + 1]).is_err());
+    assert!(from_bytes(Path::new("huge.png"), vec![1; INPUT_LIMIT + 1]).is_err());
+    let loaded = from_bytes(Path::new("notes.md"), b"\r\n# Header\r\n".to_vec()).unwrap();
+    assert_eq!(loaded.text, "\r\n# Header\r\n");
+    assert!(matches!(loaded.preview, Preview::Markdown(Mode::Split)));
+}
+
+#[test]
+fn decoded_static_image_is_bgra_and_charged_to_batch() {
+    let loaded = from_bytes(Path::new("demo.PNG"), png()).unwrap();
+    assert!(loaded.preview.is_binary() && !loaded.preview.has_editor());
+    assert_eq!(loaded.preview.memory(), 24);
+    let Preview::Raster(view) = loaded.preview else {
+        panic!()
+    };
+    assert_eq!(&view.image.as_bytes(0).unwrap()[..4], &[72, 8, 255, 255]);
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("test.png");
+    std::fs::write(&path, png()).unwrap();
+    let batch = super::super::io::load(vec![path], vec![], 32 * 1024 * 1024 - 20);
+    assert!(batch.files.is_empty() && batch.error.is_some());
+}
+
+#[test]
+fn zip_and_compressed_tar_are_list_only_and_validate_directory() {
+    let mut data = zip();
+    let entries = archive::zip(&data).unwrap().entries;
+    assert_eq!(entries.len(), 1);
+    assert!(entries[0].folder);
+    assert_eq!(entries[0].name, "a/b/");
+    data[30] = b'z';
+    assert!(archive::zip(&data).is_err());
+    for end in 0..data.len() {
+        assert!(archive::zip(&data[..end]).is_err());
+    }
+
+    let mut data = tar();
+    let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+    gz.write_all(&data).unwrap();
+    let encoded = gz.finish().unwrap();
+    let loaded = from_bytes(Path::new("package.tar.GZ"), encoded).unwrap();
+    let Preview::Archive(list) = loaded.preview else {
+        panic!()
+    };
+    assert_eq!(list.matches("开发.MD"), [0]);
+    assert_eq!(list.matches("never"), [1]);
+    assert_eq!(list.entries[1].size, 3);
+    assert_eq!(list.entries[1].name, "../never-extract");
+    data[0] = b'!';
+    assert!(archive::tar(&data).is_err());
+}
+
+#[test]
+fn all_markdown_embeds_use_the_same_local_placeholder() {
+    let ids: Vec<_> = [
+        "file:///not-loaded",
+        "https://example.invalid/image",
+        "data:image/png;base64,AA==",
+    ]
+    .into_iter()
+    .map(|url| {
+        let ImageSource::Render(image) = offline_image(&url.into()) else {
+            panic!()
+        };
+        image.id
+    })
+    .collect();
+    assert_eq!(ids[0], ids[1]);
+    assert_eq!(ids[1], ids[2]);
+}
+
+#[cfg(all(feature = "ui-tests", debug_assertions))]
+#[gpui::test]
+fn previews_from_open_shortcut_preserve_source_and_only_save_edits(cx: &mut gpui::TestAppContext) {
+    use crate::{Theme, panels, terminal::Preferences};
+    use gpui::{VisualTestContext, size};
+    use std::fs;
+    let tmp = tempfile::tempdir().unwrap();
+    let note = tmp.path().join("note.md");
+    let picture = tmp.path().join("image.png");
+    let package = tmp.path().join("sample.tar");
+    let source = "# Hello\n\n[link](https://example.invalid/) ![blocked](file:///not-loaded)\n";
+    fs::write(&note, source).unwrap();
+    fs::write(&picture, png()).unwrap();
+    fs::write(&package, tar()).unwrap();
+    cx.update(|cx| {
+        panels::init(cx);
+        cx.set_global(Theme("paper-white".into()));
+        cx.set_global(Preferences::default());
+    });
+    let (workspace, cx) = cx.add_window_view(|window, cx| {
+        Workspace::new(Err("No backend".into()), None, Ok(None), window, cx)
+    });
+    cx.simulate_resize(size(px(1100.), px(700.)));
+    cx.run_until_parked();
+    let click = |cx: &mut VisualTestContext, selector| {
+        let bounds = cx
+            .debug_bounds(selector)
+            .unwrap_or_else(|| panic!("missing {selector}"));
+        cx.simulate_click(bounds.center(), Default::default());
+        cx.run_until_parked();
+    };
+    cx.simulate_keystrokes("ctrl-o");
+    assert!(cx.did_prompt_for_paths());
+    cx.simulate_path_prompt_response(|_| {
+        Some(vec![package.clone(), picture.clone(), note.clone()])
+    });
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("markdown-body").is_some());
+    click(cx, "source-mode");
+    assert!(cx.debug_bounds("markdown-body").is_none());
+    cx.simulate_input("edit");
+    cx.run_until_parked();
+    click(cx, "preview-mode");
+    assert!(cx.debug_bounds("markdown-body").is_some());
+    cx.read_entity(&workspace, |w, _| {
+        assert!(w.active_editor().is_none());
+        assert!(w.documents.pending().is_some());
+    });
+    assert_eq!(fs::read_to_string(&note).unwrap(), source);
+    click(cx, "split-mode");
+    cx.read_entity(&workspace, |w, cx| {
+        assert!(w.active_editor().unwrap().read(cx).value().contains("edit"))
+    });
+    cx.simulate_keystrokes("ctrl-s");
+    cx.run_until_parked();
+    assert!(fs::read_to_string(&note).unwrap().contains("edit"));
+    cx.simulate_keystrokes("ctrl-w");
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("raster-pixels").is_some());
+    click(cx, "raster-in");
+    click(cx, "raster-rotate");
+    cx.read_entity(&workspace, |w, _| {
+        assert!(w.active_editor().is_none());
+        let Preview::Raster(raster) = &w.documents.tabs[1].preview else {
+            panic!()
+        };
+        assert_eq!(raster.image.size(0).width.0, 2);
+    });
+    cx.simulate_keystrokes("ctrl-s ctrl-w");
+    cx.run_until_parked();
+    assert_eq!(fs::read(&picture).unwrap(), png());
+    assert!(cx.debug_bounds("archive-entry-0").is_some());
+    assert!(cx.debug_bounds("archive-entry-1").is_some());
+    click(cx, "archive-search");
+    cx.simulate_input("never");
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("archive-entry-0").is_none());
+    assert!(cx.debug_bounds("archive-entry-1").is_some());
+    cx.simulate_keystrokes("ctrl-w");
+    cx.run_until_parked();
+    cx.read_entity(&workspace, |w, _| assert_eq!(w.page_ids().count(), 0));
+    assert_eq!(fs::read(&package).unwrap(), tar());
+    assert_eq!(fs::read_dir(tmp.path()).unwrap().count(), 3);
+}
+
+#[cfg(all(feature = "ui-tests", target_os = "linux"))]
+#[test]
+#[ignore = "requires a Vulkan adapter and disposable local previews"]
+fn capture_previews() {
+    use crate::{Theme, panels};
+    use gpui::{HeadlessAppContext, size};
+    use std::fs;
+    let fixture = tempfile::tempdir().unwrap();
+    let cwd = fixture.path();
+    fs::write(cwd.join("image.png"), png()).unwrap();
+    fs::write(cwd.join("package.tar"), tar()).unwrap();
+    fs::write(cwd.join("note.md"), "# Deployment notes\n\n**Ready** for testing.\n\n- [x] SSH\n- [ ] Transfer\n\n> Staging only\n\n[Inert link](https://example.invalid)\n").unwrap();
+    let out = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../test-results")
+        .join(format!(
+            "gpui-previews-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+    fs::create_dir_all(&out).unwrap();
+    eprintln!("Preview frames: {}", out.display());
+    let platform = gpui_platform::current_platform(true);
+    let mut cx = HeadlessAppContext::with_platform(
+        platform.text_system(),
+        Arc::new(()),
+        gpui_platform::current_headless_renderer,
+    );
+    cx.update(|cx| {
+        panels::init(cx);
+        cx.set_global(Theme("paper-white".into()));
+        panels::input_colors("paper-white", cx);
+    });
+    for name in ["image.png", "package.tar", "note.md"] {
+        let root = cwd.to_owned();
+        let window = cx
+            .open_window(size(px(800.), px(600.)), move |window, cx| {
+                cx.new(|cx| {
+                    let mut w =
+                        Workspace::new(Err("No backend".into()), None, Ok(None), window, cx);
+                    w.queue_documents(&root, [name.into()], window, cx);
+                    w
+                })
+            })
+            .unwrap();
+        cx.simulate_window_scale_factor_change(window.into(), 1.);
+        cx.run_until_parked();
+        window
+            .update(&mut cx, |w, _, _| assert_eq!(w.page_ids().count(), 1))
+            .unwrap();
+        cx.update_window(window.into(), |_, window, cx| window.draw(cx).clear(cx))
+            .unwrap();
+        let frame = cx.capture_screenshot(window.into()).unwrap();
+        assert_eq!(frame.dimensions(), (800, 600));
+        frame.save(out.join(format!("{name}.png"))).unwrap();
+        if name == "image.png" {
+            let pixel = frame.get_pixel(400, 350);
+            assert!(
+                pixel[0] > 200 && pixel[1] < 30 && pixel[2] < 110,
+                "image color channels or size: {pixel:?}"
+            );
+        } else {
+            let ink = |x0, x1| {
+                (160..380)
+                    .flat_map(|y| (x0..x1).map(move |x| (x, y)))
+                    .filter(|&(x, y)| frame.get_pixel(x, y)[0] < 130)
+                    .count()
+            };
+            assert!(ink(0, 380) > 40, "missing source or archive content");
+            if name == "note.md" {
+                assert!(ink(410, 795) > 40, "missing rendered Markdown");
+            }
+        }
+    }
+}

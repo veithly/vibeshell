@@ -1,7 +1,7 @@
 //! Documents opened from Files keep the exact originating SSH session and
 //! its serialized queue. A disconnect never falls through to a local path or
 //! silently rebinds the document to another connection to the same profile.
-use super::{Document, Documents, Workspace, io};
+use super::{Document, Documents, Workspace, io, preview};
 use crate::panels::{Page, Panels};
 use gpui::{App, Context, Entity, Window};
 use std::{
@@ -130,10 +130,20 @@ impl Workspace {
         };
         self.documents.opening = true;
         cx.spawn_in(window, async move |weak, cx| {
-            let result = response(rx, cx).await.and_then(|data| match data {
-                Response::Data(bytes) => crate::panels::paths::text(bytes),
-                _ => Err("Unexpected SFTP read response.".into()),
-            });
+            // Only decode the bytes returned by this session. The remote path
+            // supplies a display name/extension; it is never opened locally.
+            let result = match response(rx, cx).await {
+                Ok(Response::Data(bytes))
+                    if bytes.len() <= crate::panels::paths::MAX_EDIT_BYTES =>
+                {
+                    let path = PathBuf::from(&remote.path);
+                    cx.background_spawn(async move { preview::from_bytes(&path, bytes) })
+                        .await
+                }
+                Ok(Response::Data(_)) => Err("Remote previews are limited to 1 MiB.".into()),
+                Ok(_) => Err("Unexpected SFTP read response.".into()),
+                Err(error) => Err(error),
+            };
             let _ = weak.update_in(cx, |this, window, cx| {
                 this.documents.opening = false;
                 if !remote.live(this, cx) {
@@ -141,11 +151,16 @@ impl Workspace {
                         Some("Original SSH session unavailable. Reopen the file in Files.".into());
                 } else {
                     match result {
-                        Ok(text) => {
-                            let used: usize =
-                                this.documents.tabs.iter().map(|d| d.original.len()).sum();
+                        Ok(loaded) => {
+                            let used: usize = this
+                                .documents
+                                .tabs
+                                .iter()
+                                .map(|d| d.original.len() + d.preview.memory())
+                                .sum();
                             if this.documents.tabs.len() >= io::MAX_TABS
-                                || used + text.len() > io::BATCH_LIMIT
+                                || used + loaded.text.len() + loaded.preview.memory()
+                                    > io::BATCH_LIMIT
                             {
                                 this.notice = Some(
                                     "Close some files before opening another document.".into(),
@@ -156,7 +171,7 @@ impl Workspace {
                                         && this.dialog.is_none();
                                 let id = this.insert_document(
                                     PathBuf::from(&remote.path),
-                                    text,
+                                    loaded,
                                     Some(remote),
                                     window,
                                     cx,

@@ -1,4 +1,5 @@
 //! Local document I/O. Never use an SSH target or execute file contents.
+use super::preview::{self, Loaded};
 use std::{
     fs::{self, File},
     io::{Read, Write},
@@ -25,16 +26,23 @@ fn canonical(path: &Path) -> Result<PathBuf, String> {
     Ok(path)
 }
 
-fn read(path: &Path) -> Result<String, String> {
+fn read_bytes(path: &Path, limit: usize) -> Result<Vec<u8>, String> {
     let file = File::open(path).map_err(|e| e.to_string())?;
     let metadata = file.metadata().map_err(|e| e.to_string())?;
-    if !metadata.is_file() || metadata.len() > TEXT_LIMIT as u64 {
-        return Err(LARGE.into());
+    if !metadata.is_file() || metadata.len() > limit as u64 {
+        return Err("Document is not a regular file within the size limit.".into());
     }
     let mut bytes = Vec::new();
-    file.take(TEXT_LIMIT as u64 + 1)
+    file.take(limit as u64 + 1)
         .read_to_end(&mut bytes)
         .map_err(|e| e.to_string())?;
+    if bytes.len() > limit {
+        return Err("File grew beyond the size limit.".into());
+    }
+    Ok(bytes)
+}
+
+pub(super) fn utf8(bytes: Vec<u8>) -> Result<String, String> {
     if bytes.len() > TEXT_LIMIT {
         return Err(LARGE.into());
     }
@@ -45,7 +53,7 @@ fn read(path: &Path) -> Result<String, String> {
 }
 
 pub(super) struct Batch {
-    pub(super) files: Vec<(PathBuf, Option<String>)>,
+    pub(super) files: Vec<(PathBuf, Option<Loaded>)>,
     pub(super) error: Option<String>,
 }
 
@@ -65,13 +73,15 @@ pub(super) fn load(paths: Vec<PathBuf>, mut open: Vec<PathBuf>, used: usize) -> 
             if open.len() >= MAX_TABS || bytes >= BATCH_LIMIT {
                 return Err("Close some documents first (128 tabs, 32 MiB total).".into());
             }
-            let text = read(&path)?;
-            if bytes + text.len() > BATCH_LIMIT {
+            let loaded = preview::from_bytes(&path, read_bytes(&path, preview::INPUT_LIMIT)?)?;
+            let size = loaded.text.len() + loaded.preview.memory();
+            if bytes + size > BATCH_LIMIT {
                 return Err("Close some documents first (32 MiB total).".into());
             }
-            bytes += text.len();
+
+            bytes += size;
             open.push(path.clone());
-            files.push((path, Some(text)));
+            files.push((path, Some(loaded)));
             Ok(())
         });
         if let Err(message) = result {
@@ -98,7 +108,7 @@ pub(super) fn save(path: &Path, expected: &str, edited: &str) -> Result<(), Stri
         return Err(INVALID.into());
     }
     let verify = || {
-        if canonical(path)? != path || read(path)? != expected {
+        if canonical(path)? != path || utf8(read_bytes(path, TEXT_LIMIT)?)? != expected {
             return Err(CONFLICT.to_owned());
         }
         let permissions = fs::metadata(path).map_err(|e| e.to_string())?.permissions();
