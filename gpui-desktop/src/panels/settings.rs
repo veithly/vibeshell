@@ -703,6 +703,7 @@ impl Panels {
             .size_full()
             .flex()
             .flex_col()
+            .track_focus(&self.settings_focus)
             .child(nav)
             .child(
                 div()

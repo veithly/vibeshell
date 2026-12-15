@@ -47,6 +47,7 @@ pub struct Panels {
     wrap: bool,
     update_wrap: bool,
     settings: settings::SettingsState,
+    settings_focus: gpui::FocusHandle,
 }
 
 impl EventEmitter<PanelEvent> for Panels {}
@@ -77,6 +78,11 @@ fn button(
         .child(label)
         .on_click(cx.listener(move |this, _, window, cx| {
             cx.stop_propagation();
+            if this.page == Page::Settings {
+                // The clicked control may replace a focused field or slider.
+                // Keep Escape and workspace shortcuts routed to the window.
+                this.settings_focus.focus(window, cx);
+            }
             on_click(this, window, cx);
             cx.notify();
         }))
@@ -154,6 +160,7 @@ impl Panels {
             wrap: prefs.wrap,
             update_wrap: false,
             settings: Default::default(),
+            settings_focus: cx.focus_handle(),
         }
     }
 
