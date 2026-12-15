@@ -411,6 +411,13 @@ impl Backend {
         Terminal::start(launch, cols, rows)
     }
 
+    pub(crate) fn check_document_profile(&self, profile: &Profile) -> anyhow::Result<()> {
+        self.db
+            .with_server_route(&profile.id, Deferred, |server, jump, _| {
+                profile.check(&server, jump.as_ref())
+            })
+    }
+
     async fn connect(
         &self,
         profile: &Profile,
@@ -443,7 +450,13 @@ impl Backend {
                 .connect_resolved(server, credential, jump, Some(pty.clone()), post_login)
                 .await
             {
-                Ok(session) => return Ok(session),
+                Ok(session) => {
+                    session
+                        .document_route_revision
+                        .set(profile.revision)
+                        .map_err(|_| anyhow!("SSH route revision already bound"))?;
+                    return Ok(session);
+                }
                 Err(error) => {
                     let Some(HostKeyError {
                         host,

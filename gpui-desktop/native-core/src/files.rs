@@ -8,6 +8,7 @@ use crate::sftp::helpers::{join_remote_child, validate_remote_entry_name};
 use anyhow::{anyhow, ensure, Result};
 use russh_sftp::client::SftpSession;
 mod document;
+mod observation;
 mod transfer;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::{
@@ -27,6 +28,7 @@ pub enum SftpCommand {
     Read(String),
     Write { path: String, data: Vec<u8> },
     SaveDocument(document::SaveRequest),
+    ObserveDocument(observation::Request),
     Mkdir(String),
     Rename { from: String, to: String },
     RemoveFile(String),
@@ -53,6 +55,7 @@ pub enum SftpResponse {
     Data(Vec<u8>),
     Done,
     InPlaceReview,
+    SaveUnconfirmed(String),
 }
 
 type Response = Result<SftpResponse, String>;
@@ -82,6 +85,7 @@ impl Backend {
         let endpoint = panel.endpoint.clone();
         let local = panel.local.clone();
         let shells = self.local.clone();
+        let backend = self.clone();
         let sessions = self.sessions.clone();
         let id = id.to_owned();
         runtime()?.spawn(async move {
@@ -125,6 +129,23 @@ impl Backend {
                     if let Some(identity) = session.document_endpoint.as_ref() {
                         endpoint.get_or_init(|| identity.clone());
                     }
+                    let command = match command {
+                        SftpCommand::ObserveDocument(request) => {
+                            // Serialize with the save, but never reopen the cached
+                            // browser channel or run a new tsh to reconcile.
+                            let result = request.execute(&backend, &session).await?;
+                            ensure!(
+                                sessions
+                                    .get(&id)
+                                    .await
+                                    .is_some_and(|s| Arc::ptr_eq(&s, &session))
+                                    && session.get_state().await == SessionState::Connected,
+                                "Original SSH session is no longer active"
+                            );
+                            return Ok(result);
+                        }
+                        command => command,
+                    };
                     let sftp = match &channel {
                         Some(active) => active,
                         None => channel.insert(session.open_sftp_session().await?),
@@ -250,6 +271,9 @@ async fn execute(
             return Ok(SftpResponse::Data(data));
         }
         SftpCommand::SaveDocument(review) => return review.execute(session, sftp).await,
+        SftpCommand::ObserveDocument(_) => {
+            anyhow::bail!("Use the originating SSH queue to check the file")
+        }
         // Never let the local inline editor's Write variant become an
         // unreviewed remote replacement. New files use exclusive Upload.
         SftpCommand::Write { .. } => anyhow::bail!("Use a reviewed save for remote files"),

@@ -32,6 +32,7 @@ impl Workspace {
         if self.owner.is_some() {
             return;
         }
+        self.cancel_remote_checks();
         self.cancel_gesture(cx);
         self.ssh = ssh;
         self.dialog = Some(Dialog::Launcher);

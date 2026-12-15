@@ -527,6 +527,281 @@ fn channel_close_after_publication_keeps_edits_unconfirmed_without_retry(cx: &mu
     // POSIX rename and close, with no reconnect or second publication.
     assert_eq!(fixture.sftp_counts(), (before + 1, 1, 1));
     assert_eq!(fixture.auth.load(Ordering::SeqCst), 1);
+    // No second rename/login, even though checking opens a fresh subsystem.
+    cx.simulate_keystrokes("ctrl-s");
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("confirm-remote-save").is_none());
+    assert_eq!(fixture.sftp_counts(), (before + 1, 1, 1));
+    click(cx, "check-remote-document");
+    wait(cx, |cx| {
+        cx.read_entity(&workspace, |w, _| w.documents.pending().is_none())
+    });
+    cx.read_entity(&workspace, |w, cx| {
+        let doc = &w.documents.tabs[0];
+        assert_eq!(doc.original, edited);
+        assert_eq!(doc.editor.read(cx).value().as_ref(), edited);
+        assert!(
+            doc.observation
+                .is_some_and(|m| m.contains("matches your edits"))
+        );
+    });
+    cx.simulate_keystrokes("ctrl-s");
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("confirm-remote-save").is_none());
+    assert_eq!(fixture.sftp_counts(), (before + 2, 1, 1));
+    assert_eq!(fixture.auth.load(Ordering::SeqCst), 1);
+}
+
+#[gpui::test]
+fn reconcile_receipt_keeps_later_edit_even_when_it_matches_old_base(cx: &mut TestAppContext) {
+    let fixture = SshFixture::new();
+    let profile = tempfile::tempdir().unwrap();
+    let (workspace, cx, _) =
+        open_fixture(cx, &fixture, &profile, &profile.path().join("unknown.txt"));
+    let (channels, _, _) = fixture.sftp_counts();
+    let attempted = submit_unknown(&workspace, cx);
+    // Undo the edit using the editor while keeping the uncertain save record.
+    cx.update(|window, cx| {
+        workspace.update(cx, |w, cx| {
+            w.documents.tabs[0].editor.update(cx, |editor, cx| {
+                editor.replace_all(ORIGINAL.to_owned(), window, cx);
+            });
+        });
+    });
+    cx.run_until_parked();
+    cx.read_entity(&workspace, |w, cx| {
+        let doc = &w.documents.tabs[0];
+        assert!(!doc.dirty && w.documents.pending() == Some(2));
+        assert_eq!(doc.editor.read(cx).value().as_ref(), ORIGINAL);
+    });
+    cx.simulate_keystrokes("ctrl-s ctrl-w");
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("confirm-remote-save").is_none());
+    assert!(cx.debug_bounds("discard-document").is_some());
+    click(cx, "keep-editing-document");
+    click(cx, "check-remote-document");
+    wait(cx, |cx| {
+        cx.read_entity(&workspace, |w, _| {
+            w.documents.tabs[0].remote_attempt.is_none()
+        })
+    });
+    cx.read_entity(&workspace, |w, cx| {
+        let doc = &w.documents.tabs[0];
+        assert_eq!(doc.original, attempted);
+        assert_eq!(doc.editor.read(cx).value().as_ref(), ORIGINAL);
+        assert!(doc.dirty && doc.observation.unwrap().contains("newer edits"));
+    });
+    assert_eq!(fixture.sftp_counts(), (channels + 2, 1, 0));
+    assert_eq!(fixture.auth.load(Ordering::SeqCst), 1);
+}
+
+fn submit_unknown(workspace: &Entity<Workspace>, cx: &mut VisualTestContext) -> String {
+    cx.simulate_input("attempt ");
+    cx.run_until_parked();
+    let attempted = cx.read_entity(workspace, |w, cx| {
+        w.documents.tabs[0].editor.read(cx).value().to_string()
+    });
+    click(cx, "save-document");
+    click(cx, "confirm-remote-save");
+    wait(cx, |cx| {
+        cx.read_entity(workspace, |w, _| {
+            let doc = &w.documents.tabs[0];
+            !doc.saving && doc.remote_attempt.is_some()
+        })
+    });
+    attempted
+}
+
+#[gpui::test]
+fn old_base_observation_never_resubmits_the_save(cx: &mut TestAppContext) {
+    let fixture = SshFixture::new();
+    let profile = tempfile::tempdir().unwrap();
+    let (workspace, cx, queue) = open_fixture(
+        cx,
+        &fixture,
+        &profile,
+        &profile.path().join("observe-base.txt"),
+    );
+    let (channels, _, _) = fixture.sftp_counts();
+    let attempted = submit_unknown(&workspace, cx);
+    click(cx, "check-remote-document");
+    wait(cx, |cx| {
+        cx.read_entity(&workspace, |w, _| {
+            w.documents.tabs[0].remote_attempt.is_none()
+        })
+    });
+    cx.read_entity(&workspace, |w, cx| {
+        let doc = &w.documents.tabs[0];
+        assert_eq!(doc.original, ORIGINAL);
+        assert_eq!(doc.editor.read(cx).value().as_ref(), attempted);
+        assert!(doc.dirty && doc.observation.unwrap().contains("timing is unknown"));
+        assert!(doc.confirm_remote.is_none());
+    });
+    assert!(
+        matches!(reply(&queue, Cmd::Read("/fixture/observe-base.txt".into())).unwrap(),
+            Reply::Data(bytes) if bytes == ORIGINAL.as_bytes())
+    );
+    click(cx, "save-document");
+    assert!(cx.debug_bounds("confirm-remote-save").is_some());
+    assert_eq!(fixture.sftp_counts(), (channels + 2, 1, 0));
+    assert_eq!(fixture.auth.load(Ordering::SeqCst), 1);
+}
+
+#[gpui::test]
+fn different_contents_keep_the_save_unconfirmed(cx: &mut TestAppContext) {
+    let fixture = SshFixture::new();
+    let profile = tempfile::tempdir().unwrap();
+    let (workspace, cx, queue) = open_fixture(
+        cx,
+        &fixture,
+        &profile,
+        &profile.path().join("observe-conflict.txt"),
+    );
+    let (channels, _, _) = fixture.sftp_counts();
+    let attempted = submit_unknown(&workspace, cx);
+    click(cx, "check-remote-document");
+    wait(cx, |cx| {
+        cx.read_entity(&workspace, |w, _| {
+            w.documents.tabs[0]
+                .error
+                .as_ref()
+                .is_some_and(|e| e.contains("neither version"))
+        })
+    });
+    cx.read_entity(&workspace, |w, cx| {
+        let doc = &w.documents.tabs[0];
+        assert_eq!(doc.original, ORIGINAL);
+        assert_eq!(doc.editor.read(cx).value().as_ref(), attempted);
+        assert_eq!(
+            doc.remote_attempt.as_ref().unwrap().bytes.as_ref(),
+            attempted
+        );
+    });
+    cx.simulate_keystrokes("ctrl-s");
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("confirm-remote-save").is_none());
+    assert!(
+        matches!(reply(&queue, Cmd::Read("/fixture/observe-conflict.txt".into())).unwrap(),
+            Reply::Data(bytes) if bytes == b"independent contents")
+    );
+    assert_eq!(fixture.sftp_counts(), (channels + 2, 1, 0));
+    assert_eq!(fixture.auth.load(Ordering::SeqCst), 1);
+}
+
+#[gpui::test]
+fn changing_tabs_and_returning_invalidates_a_delayed_check(cx: &mut TestAppContext) {
+    let fixture = SshFixture::new();
+    let profile = tempfile::tempdir().unwrap();
+    let (workspace, cx, queue) = open_fixture(
+        cx,
+        &fixture,
+        &profile,
+        &profile.path().join("observe-paused.txt"),
+    );
+    let (channels, _, _) = fixture.sftp_counts();
+    let attempted = submit_unknown(&workspace, cx);
+    click(cx, "check-remote-document");
+    wait(cx, |_| fixture.sftp_counts().0 == channels + 2);
+    cx.simulate_keystrokes("ctrl-tab ctrl-tab");
+    cx.run_until_parked();
+    fixture.release_observation();
+    // This ordinary queued read proves the earlier check left the queue.
+    assert!(
+        matches!(reply(&queue, Cmd::Read("/fixture/observe-paused.txt".into())).unwrap(),
+            Reply::Data(bytes) if bytes == attempted.as_bytes())
+    );
+    cx.executor().advance_clock(Duration::from_millis(50));
+    cx.run_until_parked();
+    cx.read_entity(&workspace, |w, cx| {
+        assert_eq!(w.active, Some(2));
+        let doc = &w.documents.tabs[0];
+        assert_eq!(doc.original, ORIGINAL);
+        assert_eq!(doc.editor.read(cx).value().as_ref(), attempted);
+        assert!(
+            doc.remote_attempt
+                .as_ref()
+                .is_some_and(|a| a.checking.is_none())
+        );
+    });
+    assert_eq!(fixture.sftp_counts(), (channels + 2, 1, 0));
+    assert_eq!(fixture.auth.load(Ordering::SeqCst), 1);
+}
+
+#[gpui::test]
+fn changed_reviewed_profile_does_not_open_a_check_channel(cx: &mut TestAppContext) {
+    let fixture = SshFixture::new();
+    let profile = tempfile::tempdir().unwrap();
+    let (workspace, cx, _) =
+        open_fixture(cx, &fixture, &profile, &profile.path().join("unknown.txt"));
+    submit_unknown(&workspace, cx);
+    let traffic = fixture.sftp_counts();
+    let mut updated = fixture
+        .backend
+        .database()
+        .server_get(&fixture.profile.id)
+        .unwrap()
+        .unwrap();
+    updated.port = fixture.destination;
+    fixture.backend.database().server_update(&updated).unwrap();
+    click(cx, "check-remote-document");
+    wait(cx, |cx| {
+        cx.read_entity(&workspace, |w, _| {
+            let doc = &w.documents.tabs[0];
+            doc.remote_attempt
+                .as_ref()
+                .is_some_and(|a| a.checking.is_none())
+                && doc
+                    .error
+                    .as_ref()
+                    .is_some_and(|m| m.contains("Profile or jump host changed"))
+        })
+    });
+    assert_eq!(fixture.sftp_counts(), traffic);
+    assert_eq!(fixture.auth.load(Ordering::SeqCst), 1);
+}
+
+#[gpui::test]
+fn another_live_session_for_the_same_profile_cannot_reconcile(cx: &mut TestAppContext) {
+    let fixture = SshFixture::new();
+    let profile = tempfile::tempdir().unwrap();
+    let (workspace, cx, _) =
+        open_fixture(cx, &fixture, &profile, &profile.path().join("unknown.txt"));
+    let attempted = submit_unknown(&workspace, cx);
+    cx.update(|window, cx| {
+        workspace.update(cx, |w, cx| {
+            let removed = w.remove_tab(1, cx);
+            assert!(removed.is_some());
+            w.launch(
+                fixture.profile.name.clone(),
+                Target::Saved(fixture.profile.id.clone()),
+                window,
+                cx,
+            );
+        });
+    });
+    wait(cx, |cx| {
+        cx.read_entity(&workspace, |w, cx| {
+            w.current().is_some_and(|s| s.read(cx).connected.is_some())
+        })
+    });
+    assert_eq!(fixture.auth.load(Ordering::SeqCst), 2);
+    let traffic = fixture.sftp_counts();
+    click(cx, "document-tab-2");
+    click(cx, "check-remote-document");
+    cx.read_entity(&workspace, |w, cx| {
+        let doc = &w.documents.tabs[0];
+        assert_eq!(doc.original, ORIGINAL);
+        assert_eq!(doc.editor.read(cx).value().as_ref(), attempted);
+        assert!(
+            doc.remote_attempt.is_some()
+                && doc
+                    .error
+                    .as_ref()
+                    .is_some_and(|e| e.contains("original verified SSH route"))
+        );
+    });
+    assert_eq!(fixture.sftp_counts(), traffic);
+    assert_eq!(fixture.auth.load(Ordering::SeqCst), 2);
 }
 
 #[gpui::test]

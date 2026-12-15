@@ -41,6 +41,7 @@ struct SftpTraffic {
     channels: AtomicUsize,
     renames: AtomicUsize,
     closes_after_publish: AtomicUsize,
+    resume_observation: tokio::sync::Notify,
 }
 
 #[derive(Clone)]
@@ -713,6 +714,10 @@ impl SshFixture {
             _runtime: rt,
             _root: root,
         }
+    }
+
+    pub fn release_observation(&self) {
+        self.traffic.resume_observation.notify_one();
     }
 
     /// Number of SFTP channels, POSIX renames, and channel closes after a publish.

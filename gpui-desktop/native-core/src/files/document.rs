@@ -19,12 +19,12 @@ const CHUNK: usize = 32 * 1024;
 const CHANGED: &str = "Remote file changed. Your edits are intact; nothing was overwritten.";
 const UNCONFIRMED: &str = "SFTP save not confirmed. Check the remote file before retrying.";
 
-fn regular(attrs: &Attrs) -> bool {
+pub(super) fn regular(attrs: &Attrs) -> bool {
     // Do not infer regular files just from one mode bit (symlinks share it).
     attrs.permissions.is_some_and(|p| p & 0o170000 == 0o100000)
 }
 
-fn same_meta(left: &Attrs, right: &Attrs) -> bool {
+pub(super) fn same_meta(left: &Attrs, right: &Attrs) -> bool {
     left.permissions == right.permissions
         && left.uid == right.uid
         && left.gid == right.gid
@@ -130,36 +130,36 @@ impl SaveRequest {
         sftp: &SftpSession,
     ) -> Result<SftpResponse> {
         current(self.deadline)?;
+        ensure!(self.expected != self.data, "No changes to save");
+        let mut may_have_published = false;
         // The future owns the staging channel. On timeout it is dropped, not
         // detached. An already sent publication may have lost its reply.
-        tokio::time::timeout_at(
+        let result = tokio::time::timeout_at(
             self.deadline.into(),
-            save(
-                session,
-                sftp,
-                &self.path,
-                &self.expected,
-                &self.data,
-                self.in_place,
-                self.deadline,
-            ),
+            save(session, sftp, &self, &mut may_have_published),
         )
         .await
-        .context(
-            "SFTP save timeout. Check the original and any .vibeshell-*.part file before retrying.",
-        )?
+        .context("SFTP save timeout. Check for any leftover .vibeshell-*.part file.")
+        .and_then(|result| result);
+        match result {
+            Err(error) if may_have_published => Ok(SftpResponse::SaveUnconfirmed(format!(
+                "{UNCONFIRMED} {error:#}"
+            ))),
+            result => result,
+        }
     }
 }
 
 async fn save(
     session: &Session,
     sftp: &SftpSession,
-    path: &str,
-    expected: &[u8],
-    edited: &[u8],
-    in_place: bool,
-    deadline: std::time::Instant,
+    request: &SaveRequest,
+    may_have_published: &mut bool,
 ) -> Result<SftpResponse> {
+    let path = request.path.as_str();
+    let expected = request.expected.as_slice();
+    let edited = request.data.as_slice();
+    let deadline = request.deadline;
     ensure!(session.container.is_none(), "Container SFTP is unavailable");
     ensure!(
         path.starts_with('/')
@@ -176,8 +176,8 @@ async fn save(
             "Expected UTF-8 text up to 1 MiB"
         );
     }
-    if in_place {
-        return overwrite_reviewed(session, sftp, path, expected, edited, deadline).await;
+    if request.in_place {
+        return overwrite_reviewed(session, sftp, request, may_have_published).await;
     }
     // A Teleport node has only the live tsh-backed SFTP stream. Never start
     // another tsh or substitute an SSH route to obtain extension support.
@@ -276,16 +276,17 @@ async fn save(
         bail!("{error:#}. Staged edit was not published.");
     }
     current(deadline)?;
+    *may_have_published = true;
     match raw.extended(RENAME, payload(&staged, path)).await {
         Ok(Packet::Status(status)) if status.status_code == StatusCode::Ok => (),
-        _ => bail!("{UNCONFIRMED} Check staging file: {staged}"),
+        _ => bail!("Check staging file: {staged}"),
     }
-    let final_attrs = verify(&raw, path, edited).await.context(UNCONFIRMED)?;
+    let final_attrs = verify(&raw, path, edited).await?;
     ensure!(
         final_attrs.permissions == original.permissions
             && final_attrs.uid == original.uid
             && final_attrs.gid == original.gid,
-        UNCONFIRMED
+        "Published metadata did not match the original"
     );
     Ok(SftpResponse::Done)
 }
@@ -293,11 +294,13 @@ async fn save(
 async fn overwrite_reviewed(
     session: &Session,
     sftp: &SftpSession,
-    path: &str,
-    expected: &[u8],
-    edited: &[u8],
-    deadline: std::time::Instant,
+    request: &SaveRequest,
+    may_have_published: &mut bool,
 ) -> Result<SftpResponse> {
+    let path = request.path.as_str();
+    let expected = request.expected.as_slice();
+    let edited = request.data.as_slice();
+    let deadline = request.deadline;
     let initial = sftp.symlink_metadata(path).await?;
     ensure!(
         regular(&initial),
@@ -329,6 +332,7 @@ async fn overwrite_reviewed(
         let mut resize = Attrs::empty();
         resize.size = Some(0);
         current(deadline)?;
+        *may_have_published = true;
         file.set_metadata(resize).await?;
         ensure!(
             file.metadata().await?.size == Some(0),
@@ -357,7 +361,6 @@ async fn overwrite_reviewed(
         Ok(SftpResponse::Done)
     }
     .await
-    .context(UNCONFIRMED)
 }
 
 #[cfg(test)]

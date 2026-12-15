@@ -709,6 +709,7 @@ impl Workspace {
                                 && s.dialog.is_none()
                                 && !s.dock.active()
                             {
+                                s.cancel_remote_checks();
                                 s.cancel_pending_insertion(cx);
                                 s.active = Some(id);
                                 s.changed(cx);
@@ -922,6 +923,7 @@ impl Workspace {
                 session.update(cx, |s, cx| s.stop_agent_for_handoff(cx));
                 session.update(cx, |s, cx| s.suspend_plugins_for_handoff(cx));
                 s.tabs.push(Self::make_tab(id, session, cx));
+                s.cancel_remote_checks();
                 s.active = Some(id);
                 s.dock.focus_on_return = true;
                 s.changed(cx);

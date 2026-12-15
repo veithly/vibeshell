@@ -77,7 +77,9 @@ impl Workspace {
         .detach();
         cx.observe_window_activation(window, |this, window, cx| {
             if !window.is_window_active() {
+                this.cancel_remote_checks();
                 this.cancel_gesture(cx);
+                cx.notify();
             } else {
                 this.focus_returned(window, cx);
             }
@@ -85,6 +87,7 @@ impl Workspace {
         .detach();
         cx.observe_window_visibility(window, |this, visibility, _, cx| {
             if !visibility.is_visible() {
+                this.cancel_remote_checks();
                 this.suspend_hidden_plugins(true, cx);
                 this.revoke_obscured_agent_links(true, cx);
                 if this.dialog == Some(Dialog::Settings) {
@@ -262,6 +265,7 @@ impl Workspace {
         }
         self.tabs = tabs;
         self.groups = groups;
+        self.cancel_remote_checks();
         self.active = saved.active.or_else(|| self.tabs.first().map(|t| t.id));
         self.restore = None;
         if self.tabs.is_empty() && skipped > 0 {
@@ -310,6 +314,7 @@ impl Workspace {
                 let id = self.allocate_page();
                 self.tabs.push(Self::make_tab(id, session, cx));
                 self.groups.push(single(id));
+                self.cancel_remote_checks();
                 self.active = Some(id);
                 self.reveal_active();
                 self.dismiss(window, cx);
@@ -342,6 +347,7 @@ impl Workspace {
         ) {
             Ok(session) => {
                 *tab = Self::make_tab(id, session, cx);
+                self.cancel_remote_checks();
                 self.activate(id, window, cx);
             }
             Err(message) => {
@@ -356,6 +362,7 @@ impl Workspace {
             return;
         }
         if self.active != Some(id) {
+            self.cancel_remote_checks();
             self.cancel_pending_insertion(cx);
         }
         self.active = Some(id);
@@ -400,6 +407,7 @@ impl Workspace {
     ) -> Option<Entity<Session>> {
         let index = self.tabs.iter().position(|t| t.id == id)?;
         let tab = self.tabs.remove(index);
+        self.cancel_remote_checks();
         let sibling = self.remove_from_group(id);
         if self.active == Some(id) {
             self.active = sibling
@@ -444,6 +452,7 @@ impl Workspace {
                         .into(),
                 );
             } else {
+                self.cancel_remote_checks();
                 self.dialog = Some(Dialog::Close(id));
                 self.focus.focus(window, cx);
             }
@@ -506,6 +515,7 @@ impl Workspace {
             if self.dialog == Some(Dialog::Settings) {
                 self.panels.update(cx, |p, _| p.hide_preference_review());
             }
+            self.cancel_remote_checks();
             self.dialog = Some(Dialog::Quit);
             self.focus.focus(window, cx);
         }
@@ -531,6 +541,7 @@ impl Workspace {
             && let Err(error) = snapshot::save(&self.snapshot(cx))
         {
             self.notice = Some(error);
+            self.cancel_remote_checks();
             self.dialog = Some(Dialog::SaveFailed);
             cx.notify();
             return;
@@ -594,6 +605,7 @@ impl Workspace {
             self.panels
                 .update(cx, |panel, _| panel.set_plugins(&self.backend, None));
         }
+        self.cancel_remote_checks();
         self.dialog = Some(if page == Page::Connect {
             // Each launcher action starts a fresh form. Edit explicitly
             // populates the new target after this transition.

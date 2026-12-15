@@ -94,6 +94,7 @@ impl Workspace {
         {
             return;
         }
+        self.cancel_remote_checks();
         self.cancel_gesture(cx);
         self.hide_drafts();
         self.dialog = Some(Dialog::Drafts);

@@ -94,6 +94,7 @@ impl Draft {
         if doc.preview.is_binary()
             || doc.dirty
             || doc.saving
+            || doc.remote_attempt.is_some()
             || doc.original != self.original
             || doc.editor.read(cx).value().as_ref() != self.original
         {

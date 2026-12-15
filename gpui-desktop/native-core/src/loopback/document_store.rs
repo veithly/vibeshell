@@ -19,6 +19,7 @@ pub(super) struct SharedFiles {
     modes: HashMap<String, u32>,
     traffic: Arc<SftpTraffic>,
     channel: (server::Handle, ChannelId),
+    wait_on_next_observation: bool,
 }
 
 impl SharedFiles {
@@ -32,6 +33,7 @@ impl SharedFiles {
             modes: HashMap::new(),
             traffic,
             channel,
+            wait_on_next_observation: true,
         }
     }
 
@@ -96,7 +98,13 @@ impl Handler for SharedFiles {
     pass!(close(path: String) -> Status);
     pass!(remove(path: String) -> Status);
     pass!(rename(from: String, to: String) -> Status);
-    pass!(realpath(path: String) -> Name);
+    async fn realpath(&mut self, id: u32, path: String) -> Result<Name, StatusCode> {
+        if path == "/fixture/observe-paused.txt" && self.wait_on_next_observation {
+            self.wait_on_next_observation = false;
+            self.traffic.resume_observation.notified().await;
+        }
+        self.inner.lock().await.realpath(id, path).await
+    }
     pass!(opendir(path: String) -> Handle);
     pass!(readdir(path: String) -> Name);
     pass!(mkdir(path: String, attrs: FileAttributes) -> Status);
@@ -198,7 +206,23 @@ impl Handler for SharedFiles {
         let mut inner = self.inner.lock().await;
         assert!(inner.files.contains_key(&to));
         let data = inner.files.remove(&from).ok_or(StatusCode::NoSuchFile)?;
-        let failure = to == "/fixture/unknown.txt";
+        if to == "/fixture/observe-base.txt" {
+            // Unsuccessful reply but no replacement of the destination.
+            inner.files.insert(from, data);
+            return Err(StatusCode::Failure);
+        }
+        let data = if to == "/fixture/observe-conflict.txt" {
+            // An independent editor's current contents, not ours.
+            b"independent contents".to_vec()
+        } else {
+            data
+        };
+        let failure = matches!(
+            to.as_str(),
+            "/fixture/unknown.txt"
+                | "/fixture/observe-paused.txt"
+                | "/fixture/observe-conflict.txt"
+        );
         let disconnect = to == "/fixture/disconnect.txt";
         inner.files.insert(to, data);
         drop(inner);

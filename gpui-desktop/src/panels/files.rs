@@ -307,8 +307,15 @@ impl Panels {
                 }
                 return;
             }
-            if !matches!(response, Response::Done) {
-                return this.fail("Unexpected save response.", cx);
+            match response {
+                Response::Done => {}
+                Response::SaveUnconfirmed(message) => {
+                    return this.fail(
+                        format!("{message} Inspect the file before reviewing a new save."),
+                        cx,
+                    );
+                }
+                _ => return this.fail("Unexpected save response.", cx),
             }
             if let Some(doc) = &mut this.files.document {
                 // A user may continue editing while the write is in flight.

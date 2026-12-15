@@ -16,6 +16,7 @@ enum Review {
 use std::{
     ffi::OsString,
     path::{Path, PathBuf},
+    sync::Arc,
 };
 
 use crate::{
@@ -33,6 +34,7 @@ pub(super) struct Documents {
     opening: bool,
     shelf: recovery::Shelf,
     launch_paths: Vec<PathBuf>,
+    next_check: u64,
 }
 
 struct Document {
@@ -40,6 +42,10 @@ struct Document {
     path: PathBuf,
     remote: Option<Remote>,
     confirm_remote: Option<Review>,
+    // Held while awaiting a reviewed save, then only if publication is
+    // uncertain. The earlier base remains in original, not the editor.
+    remote_attempt: Option<RemoteAttempt>,
+    observation: Option<&'static str>,
     editor: Entity<EditorState>,
     original: String,
     preview: preview::Preview,
@@ -50,13 +56,59 @@ struct Document {
     error: Option<String>,
 }
 
+struct RemoteAttempt {
+    bytes: Arc<str>,
+    checking: Option<u64>,
+}
+
+impl Document {
+    fn needs_attention(&self) -> bool {
+        self.dirty || self.saving || self.remote_attempt.is_some()
+    }
+
+    fn retained(&self) -> usize {
+        self.original.len()
+            + self.preview.memory()
+            + self.remote_attempt.as_ref().map_or(0, |a| a.bytes.len())
+    }
+
+    fn observe_save(&mut self, observed: &[u8], cx: &App) {
+        let Some(attempt) = &self.remote_attempt else {
+            return;
+        };
+        self.confirm_remote = None;
+        self.discard = false;
+        if observed == attempt.bytes.as_bytes() {
+            self.original = attempt.bytes.to_string();
+            self.dirty = self.editor.read(cx).value().as_ref() != self.original;
+            self.remote_attempt = None;
+            self.observation = Some(if self.dirty {
+                "Remote file matches the attempted save. Your newer edits are unsaved."
+            } else {
+                "Remote file now matches your edits."
+            });
+        } else if observed == self.original.as_bytes() {
+            self.dirty = self.editor.read(cx).value().as_ref() != self.original;
+            self.remote_attempt = None;
+            self.observation = Some(
+                "Remote file currently matches the earlier version. The prior save timing is unknown. Review a new save before any write.",
+            );
+        } else {
+            self.error = Some(
+                "Remote contents match neither version. No changes applied. Keep a draft or reopen the file to compare."
+                    .into(),
+            );
+        }
+    }
+}
+
 impl Documents {
     pub(super) fn ids(&self) -> impl Iterator<Item = PageId> + '_ {
         self.tabs.iter().map(|tab| tab.id)
     }
 
     pub(super) fn pending(&self) -> Option<PageId> {
-        self.tabs.iter().find(|d| d.saving || d.dirty).map(|d| d.id)
+        self.tabs.iter().find(|d| d.needs_attention()).map(|d| d.id)
     }
 
     pub(super) fn set_wrap(&self, wrap: bool, window: &mut Window, cx: &mut App) {
@@ -175,9 +227,7 @@ impl Workspace {
                                 .filter(|t| t.remote.is_none())
                                 .map(|t| t.path.clone())
                                 .collect(),
-                            tabs.iter()
-                                .map(|t| t.original.len() + t.preview.memory())
-                                .sum(),
+                            tabs.iter().map(Document::retained).sum(),
                         )
                     }) else {
                         return;
@@ -275,6 +325,8 @@ impl Workspace {
             path,
             remote,
             confirm_remote: None,
+            remote_attempt: None,
+            observation: None,
             original,
             filter: preview.search(window, cx),
             preview,
@@ -292,6 +344,10 @@ impl Workspace {
     }
 
     fn save_reviewed(&mut self, confirmed: Option<Review>, cx: &mut Context<Self>) {
+        if self.dialog.is_some() {
+            return;
+        }
+        let held: usize = self.documents.tabs.iter().map(Document::retained).sum();
         let Some(tab) = self
             .documents
             .tabs
@@ -300,7 +356,19 @@ impl Workspace {
         else {
             return;
         };
-        if tab.preview.is_binary() || tab.saving || !tab.dirty {
+        if tab.preview.is_binary() || tab.saving {
+            return;
+        }
+        if tab.remote_attempt.is_some() {
+            self.notice = Some("Check the remote file before reviewing another save.".into());
+            cx.notify();
+            return;
+        }
+        let edited = tab.editor.read(cx).value();
+        if edited.as_ref() == tab.original {
+            tab.dirty = false;
+            tab.confirm_remote = None;
+            cx.notify();
             return;
         }
         tab.discard = false;
@@ -311,12 +379,27 @@ impl Workspace {
         }
         tab.confirm_remote = None;
         let remote = tab.remote.clone();
+        if remote.is_some()
+            && (edited.len() > crate::panels::paths::MAX_EDIT_BYTES
+                || held + edited.len() > io::BATCH_LIMIT)
+        {
+            tab.error = Some(
+                "Cannot hold this save for verification (1 MiB per attempt, 32 MiB total).".into(),
+            );
+            cx.notify();
+            return;
+        }
+        let edited: Arc<str> = Arc::from(edited.as_ref());
+        tab.remote_attempt = remote.as_ref().map(|_| RemoteAttempt {
+            bytes: edited.clone(),
+            checking: None,
+        });
         tab.saving = true;
+        tab.observation = None;
         tab.error = None;
         let id = tab.id;
         let path = tab.path.clone();
         let expected = tab.original.clone();
-        let edited = tab.editor.read(cx).value().to_string();
         cx.spawn(async move |this, cx| {
             let (result, edited) = if let Some(remote) = remote {
                 (
@@ -343,9 +426,13 @@ impl Workspace {
             let _ = this.update(cx, |this, cx| {
                 if let Some(doc) = this.documents.tabs.iter_mut().find(|d| d.id == id) {
                     doc.saving = false;
+                    if !matches!(&result, Ok(SaveOutcome::Unconfirmed(_))) {
+                        doc.remote_attempt = None;
+                    }
                     match result {
                         Ok(SaveOutcome::ReviewInPlace) => {
-                            if doc.dirty && doc.editor.read(cx).value().as_ref() == edited {
+                            if doc.dirty && doc.editor.read(cx).value().as_ref() == edited.as_ref()
+                            {
                                 doc.confirm_remote = Some(Review::InPlace);
                             } else {
                                 doc.error = Some(
@@ -355,10 +442,12 @@ impl Workspace {
                         }
                         Ok(SaveOutcome::Committed) => {
                             // Later typing remains unsaved, even if the user changed tabs.
-                            doc.original = edited;
+                            doc.original = edited.to_string();
                             doc.dirty = doc.editor.read(cx).value().as_ref() != doc.original;
                         }
-                        Err(message) => doc.error = Some(message),
+                        Ok(SaveOutcome::Unconfirmed(message)) | Err(message) => {
+                            doc.error = Some(message)
+                        }
                     }
                     cx.notify();
                 }
@@ -384,7 +473,10 @@ impl Workspace {
             cx.notify();
             return;
         }
-        if tab.dirty && !(discard && tab.discard && self.active == Some(id)) {
+        if tab.needs_attention() && !(discard && tab.discard && self.active == Some(id)) {
+            if let Some(attempt) = &mut tab.remote_attempt {
+                attempt.checking = None;
+            }
             tab.confirm_remote = None;
             tab.discard = true;
             self.activate(id, window, cx);
@@ -450,7 +542,7 @@ impl Workspace {
             .hover(move |d| d.bg(p.bg_hl))
             .child(icon::icon(icon::DOCUMENT, 15., p.fg_dark))
             .child(div().w(px(112.)).truncate().child(title))
-            .when(doc.dirty, |d| {
+            .when(doc.dirty || doc.remote_attempt.is_some(), |d| {
                 d.child(div().size(px(7.)).rounded_full().bg(p.accent))
             })
             .on_click(cx.listener(move |s, _, w, cx| s.activate(id, w, cx)))
@@ -482,10 +574,10 @@ impl Workspace {
         );
         if doc.saving {
             header = header.child("Saving…");
-        } else if doc.dirty {
+        } else if doc.needs_attention() {
             if doc.discard {
                 header = header
-                    .when(draft::root(cx).is_some(), |h| {
+                    .when(doc.dirty && draft::root(cx).is_some(), |h| {
                         h.child(
                             button("Keep draft & close", p, false)
                                 .debug_selector(|| "keep-draft".into())
@@ -496,26 +588,57 @@ impl Workspace {
                                 })),
                         )
                     })
-                    .child("Discard changes?")
+                    .child(if doc.remote_attempt.is_some() {
+                        "Save not confirmed."
+                    } else {
+                        "Discard changes?"
+                    })
                     .child(
-                        button("Discard", p, false)
-                            .text_color(p.red)
-                            .debug_selector(|| "discard-document".into())
-                            .on_click(
-                                cx.listener(move |s, _, w, cx| s.close_document(id, true, w, cx)),
-                            ),
+                        button(
+                            if doc.remote_attempt.is_some() {
+                                "Close without checking"
+                            } else {
+                                "Discard"
+                            },
+                            p,
+                            false,
+                        )
+                        .text_color(p.red)
+                        .debug_selector(|| "discard-document".into())
+                        .on_click(
+                            cx.listener(move |s, _, w, cx| s.close_document(id, true, w, cx)),
+                        ),
                     )
-                    .child(button("Keep editing", p, false).on_click(cx.listener(
-                        move |s, _, w, cx| {
-                            if let Some(d) = s.documents.tabs.iter_mut().find(|d| d.id == id) {
-                                d.discard = false;
-                                s.refocus(w, cx);
-                                cx.notify();
-                            }
-                        },
-                    )));
+                    .child(
+                        button("Keep editing", p, false)
+                            .debug_selector(|| "keep-editing-document".into())
+                            .on_click(cx.listener(move |s, _, w, cx| {
+                                if let Some(d) = s.documents.tabs.iter_mut().find(|d| d.id == id) {
+                                    d.discard = false;
+                                    s.refocus(w, cx);
+                                    cx.notify();
+                                }
+                            })),
+                    );
             }
-            if let Some(review) = doc.confirm_remote {
+            if let Some(attempt) = &doc.remote_attempt {
+                if !doc.discard {
+                    header = if attempt.checking.is_some() {
+                        header.child("Checking remote file…")
+                    } else {
+                        header.child(
+                            button("Check remote file", p, true)
+                                .debug_selector(|| "check-remote-document".into())
+                                .on_click(cx.listener(move |s, _, w, cx| {
+                                    if s.active == Some(id) {
+                                        s.check_remote_document(cx);
+                                        s.refocus(w, cx);
+                                    }
+                                })),
+                        )
+                    };
+                }
+            } else if let Some(review) = doc.confirm_remote {
                 let direct = review == Review::InPlace;
                 header = header
                     .child(
@@ -588,6 +711,9 @@ impl Workspace {
                         Review::Atomic => (p.fg_dark, "Stage and replace this remote file. Owner and mode are checked. ACLs, hard links and extended attributes may change. Avoid concurrent saves."),
                     };
                     d.child(div().px_3().pb_2().text_color(color).child(label))
+                })
+                .when_some(doc.observation, |d, message| {
+                    d.child(div().px_3().pb_2().text_color(p.fg_dark).child(message))
                 })
                 .when_some(doc.error.clone(), |d, error| {
                     d.child(div().px_3().pb_2().text_color(p.red).child(error))

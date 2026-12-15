@@ -46,6 +46,8 @@ pub struct DocumentEndpoint {
 
 pub struct Session {
     pub(crate) document_endpoint: Option<DocumentEndpoint>,
+    // GPUI pins the exact reviewed direct/jump route once authenticated.
+    pub(crate) document_route_revision: std::sync::OnceLock<[u8; 32]>,
     pub container: Option<super::container::ContainerContext>,
     teleport_target: Mutex<Option<crate::teleport::TeleportTarget>>,
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
@@ -89,6 +91,7 @@ impl Session {
     ) -> Self {
         Self {
             document_endpoint: None,
+            document_route_revision: std::sync::OnceLock::new(),
             container: None,
             teleport_target: Mutex::new(None),
             #[cfg(not(any(target_os = "android", target_os = "ios")))]
