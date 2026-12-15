@@ -120,21 +120,23 @@ fn local_pane_gestures(cx: &mut TestAppContext) {
 
     // Terminal's own click handling stops propagation. The enclosing pane
     // still must become the current target for Files and reviewed plugins.
-    let (left_id, right_id) = cx.read_entity(&workspace, |view, _| {
-        match view.groups[0].root() {
-            Node::Split { first, second, .. } => match (&**first, &**second) {
-                (Node::Pane(left), Node::Pane(right)) => (*left, *right),
-                _ => panic!("expected two panes"),
-            },
-            _ => panic!("expected a split"),
-        }
+    let (left_id, right_id) = cx.read_entity(&workspace, |view, _| match view.groups[0].root() {
+        Node::Split { first, second, .. } => match (&**first, &**second) {
+            (Node::Pane(left), Node::Pane(right)) => (*left, *right),
+            _ => panic!("expected two panes"),
+        },
+        _ => panic!("expected a split"),
     });
     cx.simulate_click(point(px(920.), px(300.)), Default::default());
-    cx.read_entity(&workspace, |view, _| assert_eq!(view.active, Some(right_id)));
+    cx.read_entity(&workspace, |view, _| {
+        assert_eq!(view.active, Some(right_id))
+    });
     cx.simulate_click(point(px(300.), px(300.)), Default::default());
     cx.read_entity(&workspace, |view, _| assert_eq!(view.active, Some(left_id)));
     cx.simulate_click(point(px(920.), px(300.)), Default::default());
-    cx.read_entity(&workspace, |view, _| assert_eq!(view.active, Some(right_id)));
+    cx.read_entity(&workspace, |view, _| {
+        assert_eq!(view.active, Some(right_id))
+    });
     cx.simulate_mouse_down(tab, left, Default::default());
     cx.simulate_mouse_move(top, left, Default::default());
     assert_eq!(split, cx.read_entity(&terminal, |t, _| t.dimensions()));
