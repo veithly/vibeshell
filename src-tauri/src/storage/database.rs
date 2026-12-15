@@ -304,6 +304,10 @@ impl Database {
     /// A host-key acceptance additionally reserves the writer slot until the
     /// reviewed key is persisted, so another window cannot change the route
     /// between the final identity check and trust. No network I/O in inspect.
+    #[allow(
+        dead_code,
+        reason = "Only GPUI calls this shared helper to review SSH routes"
+    )]
     pub(crate) fn with_server_route<T>(
         &self,
         id: &str,

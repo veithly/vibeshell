@@ -47,6 +47,10 @@ pub struct DocumentEndpoint {
 pub struct Session {
     pub(crate) document_endpoint: Option<DocumentEndpoint>,
     // GPUI pins the exact reviewed direct/jump route once authenticated.
+    #[allow(
+        dead_code,
+        reason = "Only GPUI reads this shared field to reconcile SFTP saves"
+    )]
     pub(crate) document_route_revision: std::sync::OnceLock<[u8; 32]>,
     pub container: Option<super::container::ContainerContext>,
     teleport_target: Mutex<Option<crate::teleport::TeleportTarget>>,
