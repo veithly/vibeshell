@@ -5,7 +5,9 @@ use crate::{
     snapshot::{self, SavedTab, Snapshot},
     theme::palette,
 };
-use gpui::{App, Context, Entity, KeyDownEvent, WeakEntity, Window, div, prelude::*, px};
+use gpui::{
+    App, Context, Entity, Focusable, KeyDownEvent, WeakEntity, Window, div, prelude::*, px,
+};
 use gpui_base::input::{InputEvent, InputState};
 use std::time::Duration;
 use vibeshell_native_core::{Backend, Target, session::manager::PostLogin};
@@ -22,8 +24,12 @@ impl Workspace {
         focus.focus(window, cx);
         crate::material::observe(window, cx);
         let panels = cx.new(|cx| Panels::with_settings_backend(backend.as_ref().ok(), cx));
-        cx.observe_global::<crate::terminal::Preferences>(|_, cx| cx.notify())
-            .detach();
+        cx.observe_global_in::<crate::terminal::Preferences>(window, |this, window, cx| {
+            this.documents
+                .set_wrap(cx.global::<crate::terminal::Preferences>().wrap, window, cx);
+            cx.notify();
+        })
+        .detach();
         cx.observe_window_appearance(window, |_, window, cx| {
             crate::apply_appearance(window.appearance(), cx);
         })
@@ -101,6 +107,8 @@ impl Workspace {
             dialog: restore.as_ref().map(|_| Dialog::Restore),
             notice,
             tabs: vec![],
+            documents: Default::default(),
+            tab_scroll: Default::default(),
             active: None,
             groups: vec![],
             next_id: 1,
@@ -141,7 +149,9 @@ impl Workspace {
         Snapshot {
             theme: cx.global::<Theme>().0.clone(),
             tabs,
-            active: self.active,
+            active: self
+                .active
+                .filter(|id| self.tabs.iter().any(|t| t.id == *id)),
             groups,
         }
     }
@@ -250,14 +260,11 @@ impl Workspace {
             cx,
         ) {
             Ok(session) => {
-                let mut id = self.next_id;
-                while self.tabs.iter().any(|t| t.id == id) || self.detached.contains_key(&id) {
-                    id += 1;
-                }
-                self.next_id = id + 1;
+                let id = self.allocate_page();
                 self.tabs.push(Self::make_tab(id, session, cx));
                 self.groups.push(single(id));
                 self.active = Some(id);
+                self.reveal_active();
                 self.dismiss(window, cx);
                 self.changed(cx);
             }
@@ -296,13 +303,23 @@ impl Workspace {
     }
 
     pub(crate) fn activate(&mut self, id: PageId, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.page_ids().any(|page| page == id) {
+            return;
+        }
         self.active = Some(id);
+        self.reveal_active();
         self.refocus(window, cx);
-        self.changed(cx);
+        if self.active_editor().is_some() {
+            cx.notify();
+        } else {
+            self.changed(cx);
+        }
     }
 
     pub(crate) fn refocus(&self, window: &mut Window, cx: &mut App) {
-        if let Some(session) = self.current() {
+        if let Some(editor) = self.active_editor() {
+            editor.focus_handle(cx).focus(window, cx);
+        } else if let Some(session) = self.current() {
             session.update(cx, |state, cx| state.focus_terminal(window, cx));
         } else {
             self.focus.focus(window, cx);
@@ -325,8 +342,9 @@ impl Workspace {
         let tab = self.tabs.remove(index);
         let sibling = self.remove_from_group(id);
         if self.active == Some(id) {
-            self.active =
-                sibling.or_else(|| self.tabs.get(index).or(self.tabs.last()).map(|t| t.id));
+            self.active = sibling
+                .or_else(|| self.tabs.get(index).or(self.tabs.last()).map(|t| t.id))
+                .or_else(|| self.documents.ids().next());
         }
         self.changed(cx);
         Some(tab.session)
@@ -376,6 +394,11 @@ impl Workspace {
         if !self.detached.is_empty() || self.opening.is_some() {
             self.notice =
                 Some("Return all detached windows to this workspace before quitting.".into());
+        } else if let Some(id) = self.documents.pending() {
+            if self.dialog.is_none() {
+                self.activate(id, window, cx);
+            }
+            self.notice = Some("Save or discard your local file edits before quitting.".into());
         } else if self.panels.read(cx).is_dirty()
             || self.tabs.iter().any(|t| t.session.read(cx).dirty(cx))
         {
@@ -453,24 +476,47 @@ impl Workspace {
             }
         } else if self.dialog.is_some() {
             return;
-        } else if m.platform || (m.control && m.shift) {
+        } else if event.prefer_character_input || m.alt || m.function {
+            return;
+        } else if m.control && key == "tab" && !m.platform {
+            let pages = self.page_ids().collect::<Vec<_>>();
+            if pages.len() < 2 {
+                return;
+            }
+            let active = pages
+                .iter()
+                .position(|id| Some(*id) == self.active)
+                .unwrap_or_default();
+            let next = (active + if m.shift { pages.len() - 1 } else { 1 }) % pages.len();
+            self.activate(pages[next], window, cx);
+        } else if m.platform || m.control {
+            // Preserve terminal ^N (readline next), ^W (delete word), and ^S
+            // (flow control). Use Shift alongside Ctrl for the app actions.
+            let app = m.platform || m.shift;
             match key {
-                "t" if self.owner.is_none() => self.show_launcher(false, window, cx),
-                "w" if self.active.is_some() => self.ask_close(self.active.unwrap(), window, cx),
+                "t" if app && self.owner.is_none() => self.show_launcher(false, window, cx),
+                "n" if self.owner.is_none() && (app || self.current().is_none()) => {
+                    self.panel(Page::Connect, window, cx)
+                }
+                "w" if self.active_editor().is_some() => {
+                    if !event.is_held {
+                        self.close_document(self.active.unwrap(), false, window, cx);
+                    }
+                }
+                "w" if app && self.active.is_some() => {
+                    self.ask_close(self.active.unwrap(), window, cx)
+                }
+                "s" if !m.shift && self.active_editor().is_some() => self.save_document(cx),
                 "," => self.panel(Page::Settings, window, cx),
                 "p" if m.shift => self.panel(Page::Plugins, window, cx),
-                "o" if self.owner.is_none() => self.show_launcher(true, window, cx),
+                "o" if self.owner.is_none() && m.shift => self.show_launcher(true, window, cx),
+                "o" if self.owner.is_none() => {
+                    if !event.is_held {
+                        self.pick_documents(window, cx);
+                    }
+                }
                 _ => return,
             }
-        } else if m.control && key == "tab" && self.tabs.len() > 1 {
-            let count = self.tabs.len();
-            let active = self
-                .tabs
-                .iter()
-                .position(|t| Some(t.id) == self.active)
-                .unwrap_or_default();
-            let next = (active + if m.shift { count - 1 } else { 1 }) % count;
-            self.activate(self.tabs[next].id, window, cx);
         } else {
             return;
         }

@@ -2,6 +2,7 @@
 
 mod chrome;
 mod docking;
+mod documents;
 mod icon;
 mod launcher;
 mod layout;
@@ -65,6 +66,8 @@ struct Workspace {
     dialog: Option<Dialog>,
     notice: Option<String>,
     tabs: Vec<Tab>,
+    documents: documents::Documents,
+    tab_scroll: gpui::ScrollHandle,
     active: Option<PageId>,
     groups: Vec<Layout>,
     next_id: PageId,

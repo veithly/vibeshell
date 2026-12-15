@@ -289,9 +289,10 @@ impl Workspace {
                     8.
                 },
             )));
-        if !self.tabs.is_empty() {
+        if !self.tabs.is_empty() || self.documents.ids().next().is_some() {
             let mut rail = div()
                 .id("tabs")
+                .track_scroll(&self.tab_scroll)
                 .flex()
                 .min_w_0()
                 .items_center()
@@ -380,13 +381,21 @@ impl Workspace {
                 }
                 rail = rail.child(tab);
             }
+            for id in self.documents.ids() {
+                rail = rail.child(self.document_tab(id, p, cx));
+            }
             bar = bar.child(rail);
         }
         if !detached {
-            bar = bar.child(
-                tool("New session", icon::ADD, p)
-                    .on_click(cx.listener(|s, _, w, cx| s.show_launcher(false, w, cx))),
-            );
+            bar = bar
+                .child(
+                    tool("New session", icon::ADD, p)
+                        .on_click(cx.listener(|s, _, w, cx| s.show_launcher(false, w, cx))),
+                )
+                .child(
+                    tool("Open local files", icon::DOCUMENT, p)
+                        .on_click(cx.listener(|s, _, w, cx| s.pick_documents(w, cx))),
+                );
         }
         bar = bar.child(chrome::gutter(cx).flex_1().min_w(px(48.)));
         if detached {
@@ -394,7 +403,7 @@ impl Workspace {
                 tool("Return to main window", icon::BACK, p)
                     .on_click(cx.listener(|s, _, w, cx| s.request_close(w, cx))),
             );
-        } else if let Some(id) = self.active {
+        } else if let Some(id) = self.active.filter(|_| self.current().is_some()) {
             bar = bar.child(
                 tool("Open in a separate window", icon::OUT, p)
                     .on_click(cx.listener(move |s, _, w, cx| s.detach(id, w, cx))),
@@ -438,7 +447,9 @@ impl Workspace {
             .flex()
             .items_center()
             .justify_center();
-        if let Some(group) = self.active_group() {
+        if let Some(document) = self.document_view(p, cx) {
+            area.child(document)
+        } else if let Some(group) = self.active_group() {
             let tree = self.groups[group].root();
             area.child(self.render_node(tree, vec![], group, p, cx))
         } else if self.owner.is_some() {

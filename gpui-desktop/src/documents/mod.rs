@@ -1,0 +1,377 @@
+//! Standalone, main-window document tabs. They share the tab rail and
+//! keyboard navigation with sessions, not their transports or snapshot.
+mod io;
+
+use crate::{
+    Workspace, button, icon, launcher::tool, layout::PageId, terminal::Preferences, theme::Palette,
+};
+use gpui::{
+    App, Context, Div, Entity, MouseButton, PathPromptOptions, Role, Stateful, Window, div,
+    prelude::*, px,
+};
+use gpui_base::input::{Editor, EditorState, InputEvent};
+
+#[derive(Default)]
+pub(super) struct Documents {
+    tabs: Vec<Document>,
+    opening: bool,
+}
+
+struct Document {
+    id: PageId,
+    path: std::path::PathBuf,
+    editor: Entity<EditorState>,
+    original: String,
+    dirty: bool,
+    saving: bool,
+    discard: bool,
+    error: Option<String>,
+}
+
+impl Documents {
+    pub(super) fn ids(&self) -> impl Iterator<Item = PageId> + '_ {
+        self.tabs.iter().map(|tab| tab.id)
+    }
+
+    pub(super) fn pending(&self) -> Option<PageId> {
+        self.tabs.iter().find(|d| d.saving || d.dirty).map(|d| d.id)
+    }
+
+    pub(super) fn set_wrap(&self, wrap: bool, window: &mut Window, cx: &mut App) {
+        for tab in &self.tabs {
+            tab.editor
+                .update(cx, |editor, cx| editor.set_soft_wrap(wrap, window, cx));
+        }
+    }
+}
+
+impl Workspace {
+    pub(super) fn page_ids(&self) -> impl Iterator<Item = PageId> + '_ {
+        self.tabs
+            .iter()
+            .map(|tab| tab.id)
+            .chain(self.documents.ids())
+    }
+
+    pub(super) fn allocate_page(&mut self) -> PageId {
+        let mut id = self.next_id;
+        while self.page_ids().any(|existing| existing == id) || self.detached.contains_key(&id) {
+            id = id.wrapping_add(1);
+        }
+        self.next_id = id.wrapping_add(1);
+        id
+    }
+
+    pub(super) fn active_editor(&self) -> Option<&Entity<EditorState>> {
+        self.documents
+            .tabs
+            .iter()
+            .find(|t| Some(t.id) == self.active)
+            .map(|d| &d.editor)
+    }
+
+    pub(super) fn reveal_active(&self) {
+        if let Some(index) = self.page_ids().position(|id| Some(id) == self.active) {
+            self.tab_scroll.scroll_to_item(index);
+        }
+    }
+
+    pub(super) fn pick_documents(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.owner.is_some() || self.dialog.is_some() || self.documents.opening {
+            return;
+        }
+        self.cancel_gesture(cx);
+        self.documents.opening = true;
+        let picker = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: true,
+            prompt: Some("Open text files".into()),
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let result = match picker.await {
+                Ok(Ok(Some(paths))) => {
+                    let Ok((open, used)) = this.read_with(cx, |s, _| {
+                        let tabs = &s.documents.tabs;
+                        (
+                            tabs.iter().map(|t| t.path.clone()).collect(),
+                            tabs.iter().map(|t| t.original.len()).sum(),
+                        )
+                    }) else {
+                        return;
+                    };
+                    Ok(Some(
+                        cx.background_spawn(async move { io::load(paths, open, used) })
+                            .await,
+                    ))
+                }
+                Ok(Ok(None)) => Ok(None),
+                _ => Err("The system file picker is unavailable."),
+            };
+            let _ = this.update_in(cx, |this, window, cx| {
+                this.documents.opening = false;
+                match result {
+                    Ok(Some(batch)) => this.open_documents(batch, window, cx),
+                    Ok(None) => (),
+                    Err(error) => this.notice = Some(error.into()),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn open_documents(&mut self, batch: io::Batch, window: &mut Window, cx: &mut Context<Self>) {
+        let wrap = cx.global::<Preferences>().wrap;
+        let mut selected = None;
+        for (path, text) in batch.files {
+            if let Some(tab) = self.documents.tabs.iter().find(|t| t.path == path) {
+                selected = Some(tab.id);
+                continue;
+            }
+            // A duplicate may have closed during asynchronous loading.
+            let Some(original) = text else { continue };
+            let id = self.allocate_page();
+            let editor = cx.new(|cx| {
+                EditorState::new(window, cx)
+                    .default_value(original.clone())
+                    .line_number(true)
+                    .soft_wrap(wrap)
+                    .folding(false)
+                    .autocorrect(false)
+            });
+            cx.subscribe(&editor, move |this, editor, event: &InputEvent, cx| {
+                if matches!(event, InputEvent::Change)
+                    && let Some(doc) = this.documents.tabs.iter_mut().find(|d| d.id == id)
+                {
+                    doc.dirty = editor.read(cx).value().as_ref() != doc.original;
+                    doc.discard = false;
+                    cx.notify();
+                }
+            })
+            .detach();
+            self.documents.tabs.push(Document {
+                id,
+                path,
+                original,
+                editor,
+                dirty: false,
+                saving: false,
+                discard: false,
+                error: None,
+            });
+            selected = Some(id);
+        }
+        // Do not move focus out of a dialog that opened during a long read.
+        if self.dialog.is_none()
+            && let Some(id) = selected
+        {
+            self.activate(id, window, cx);
+        }
+        self.notice = batch.error;
+        cx.notify();
+    }
+
+    pub(super) fn save_document(&mut self, cx: &mut Context<Self>) {
+        let Some(tab) = self
+            .documents
+            .tabs
+            .iter_mut()
+            .find(|d| Some(d.id) == self.active)
+        else {
+            return;
+        };
+        if tab.saving || !tab.dirty {
+            return;
+        }
+        tab.discard = false;
+        tab.saving = true;
+        tab.error = None;
+        let id = tab.id;
+        let path = tab.path.clone();
+        let expected = tab.original.clone();
+        let edited = tab.editor.read(cx).value().to_string();
+        cx.spawn(async move |this, cx| {
+            let (result, edited) = cx
+                .background_spawn(async move { (io::save(&path, &expected, &edited), edited) })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                if let Some(doc) = this.documents.tabs.iter_mut().find(|d| d.id == id) {
+                    doc.saving = false;
+                    match result {
+                        Ok(()) => {
+                            // Later typing remains unsaved, even if the user changed tabs.
+                            doc.original = edited;
+                            doc.dirty = doc.editor.read(cx).value().as_ref() != doc.original;
+                        }
+                        Err(message) => doc.error = Some(message),
+                    }
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    pub(super) fn close_document(
+        &mut self,
+        id: PageId,
+        discard: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(index) = self.documents.tabs.iter().position(|d| d.id == id) else {
+            return;
+        };
+        let tab = &mut self.documents.tabs[index];
+        if tab.saving {
+            self.notice = Some("Wait for the document to finish saving.".into());
+            cx.notify();
+            return;
+        }
+        if tab.dirty && !(discard && tab.discard && self.active == Some(id)) {
+            tab.discard = true;
+            self.activate(id, window, cx);
+            return;
+        }
+        self.documents.tabs.remove(index);
+        if self.active == Some(id) {
+            self.active = self
+                .documents
+                .tabs
+                .get(index)
+                .or(self.documents.tabs.last())
+                .map(|d| d.id)
+                .or_else(|| self.tabs.last().map(|t| t.id));
+            self.reveal_active();
+            self.refocus(window, cx);
+        }
+        cx.notify();
+    }
+
+    pub(super) fn document_tab(&self, id: PageId, p: Palette, cx: &Context<Self>) -> Stateful<Div> {
+        let doc = self
+            .documents
+            .tabs
+            .iter()
+            .find(|d| d.id == id)
+            .expect("tab from document list");
+        let title = doc
+            .path
+            .file_name()
+            .unwrap_or_default()
+            .to_string_lossy()
+            .into_owned();
+        div()
+            .id(("document-tab", id))
+            .debug_selector(move || format!("document-tab-{id}"))
+            .role(Role::Tab)
+            .aria_label(title.clone())
+            .h(px(36.))
+            .rounded(px(12.))
+            .border_1()
+            .border_color(gpui::transparent_black())
+            .flex()
+            .flex_none()
+            .items_center()
+            .gap(px(6.))
+            .px(px(8.))
+            .cursor_pointer()
+            .when(self.active == Some(id), |d| {
+                d.bg(p.bg).border_color(p.bg_hl).shadow_sm()
+            })
+            .hover(move |d| d.bg(p.bg_hl))
+            .child(icon::icon(icon::DOCUMENT, 15., p.fg_dark))
+            .child(div().w(px(112.)).truncate().child(title))
+            .when(doc.dirty, |d| {
+                d.child(div().size(px(7.)).rounded_full().bg(p.accent))
+            })
+            .on_click(cx.listener(move |s, _, w, cx| s.activate(id, w, cx)))
+            .child(
+                tool("Close file", icon::CLOSE, p)
+                    .size(px(20.))
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_click(cx.listener(move |s, _, w, cx| {
+                        cx.stop_propagation();
+                        s.close_document(id, false, w, cx);
+                    })),
+            )
+    }
+
+    pub(super) fn document_view(&self, p: Palette, cx: &Context<Self>) -> Option<Div> {
+        let doc = self
+            .documents
+            .tabs
+            .iter()
+            .find(|d| Some(d.id) == self.active)?;
+        let id = doc.id;
+        let mut header = div().flex().items_center().gap_2().p_2().flex_none().child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .truncate()
+                .child(doc.path.display().to_string()),
+        );
+        if doc.saving {
+            header = header.child("Saving…");
+        } else if doc.dirty {
+            if doc.discard {
+                header = header
+                    .child("Discard changes?")
+                    .child(
+                        button("Discard", p, false)
+                            .text_color(p.red)
+                            .debug_selector(|| "discard-document".into())
+                            .on_click(
+                                cx.listener(move |s, _, w, cx| s.close_document(id, true, w, cx)),
+                            ),
+                    )
+                    .child(button("Keep editing", p, false).on_click(cx.listener(
+                        move |s, _, w, cx| {
+                            if let Some(d) = s.documents.tabs.iter_mut().find(|d| d.id == id) {
+                                d.discard = false;
+                                s.refocus(w, cx);
+                                cx.notify();
+                            }
+                        },
+                    )));
+            }
+            header = header.child(
+                button("Save", p, true)
+                    .debug_selector(|| "save-document".into())
+                    .on_click(cx.listener(|s, _, _, cx| s.save_document(cx))),
+            );
+        } else {
+            header = header.child(div().text_color(p.fg_dark).child("UTF-8"));
+        }
+        Some(
+            div()
+                .size_full()
+                .flex()
+                .flex_col()
+                .bg(crate::material::current(cx).panel(p))
+                .child(header)
+                .when_some(doc.error.clone(), |d, error| {
+                    d.child(div().px_3().pb_2().text_color(p.red).child(error))
+                })
+                .child(
+                    div()
+                        .flex_1()
+                        .min_h_0()
+                        .min_w_0()
+                        .p_2()
+                        .overflow_hidden()
+                        .font_family(if cfg!(target_os = "windows") {
+                            "Consolas"
+                        } else if cfg!(target_os = "macos") {
+                            "Menlo"
+                        } else {
+                            "monospace"
+                        })
+                        .line_height(px(19.))
+                        .child(Editor::new(&doc.editor)),
+                ),
+        )
+    }
+}

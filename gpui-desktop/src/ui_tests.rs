@@ -195,3 +195,138 @@ fn local_pane_gestures(cx: &mut TestAppContext) {
         assert_eq!(view.current().unwrap().entity_id(), before);
     });
 }
+
+#[cfg(debug_assertions)]
+#[gpui::test]
+fn documents_from_toolbar_and_shortcut(cx: &mut TestAppContext) {
+    use std::fs;
+    let dir = tempfile::tempdir().unwrap();
+    let alpha = dir.path().join("alpha.txt");
+    let beta = dir.path().join("测试.md");
+    let invalid = dir.path().join("binary.dat");
+    fs::write(&alpha, "alpha\r\n").unwrap();
+    fs::write(&beta, "beta\n").unwrap();
+    fs::write(&invalid, [0xff]).unwrap();
+    let (workspace, cx) = workspace(cx);
+    let click = |cx: &mut VisualTestContext, selector| {
+        let target = cx
+            .debug_bounds(selector)
+            .unwrap_or_else(|| panic!("missing {selector}"));
+        cx.simulate_click(target.center(), Default::default());
+        cx.run_until_parked();
+    };
+    click(cx, "toolbar-Open local files");
+    assert!(cx.did_prompt_for_paths());
+    cx.simulate_path_prompt_response(|options| {
+        assert!(options.files && options.multiple && !options.directories);
+        Some(vec![
+            alpha.clone(),
+            invalid.clone(),
+            beta.clone(),
+            beta.clone(),
+        ])
+    });
+    cx.run_until_parked();
+    cx.read_entity(&workspace, |w, cx| {
+        assert!(w.tabs.is_empty() && w.groups.is_empty());
+        assert_eq!(w.page_ids().collect::<Vec<_>>(), vec![1, 2]);
+        assert_eq!(w.active, Some(2));
+        assert_eq!(
+            w.active_editor().unwrap().read(cx).value().as_ref(),
+            "beta\n"
+        );
+        assert!(w.notice.as_deref().is_some_and(|s| s.contains("1 skipped")));
+    });
+
+    // Ctrl+Shift+Tab must navigate backwards, not reach the editor or a PTY.
+    cx.simulate_keystrokes("ctrl-shift-tab");
+    cx.run_until_parked();
+    cx.read_entity(&workspace, |w, _| assert_eq!(w.active, Some(1)));
+    cx.simulate_input("new");
+    cx.run_until_parked();
+    assert!(!cx.simulate_close(), "dirty tab must block window close");
+    cx.simulate_keystrokes("ctrl-s");
+    cx.run_until_parked();
+    let saved = fs::read_to_string(&alpha).unwrap();
+    assert!(
+        saved.contains("new") && saved.contains("alpha") && saved.contains("\r\n"),
+        "{saved:?}"
+    );
+    assert_eq!(fs::read(&beta).unwrap(), b"beta\n");
+    cx.read_entity(&workspace, |w, _| assert_eq!(w.documents.pending(), None));
+    cx.simulate_keystrokes("ctrl-tab");
+    cx.run_until_parked();
+    cx.simulate_input("dirty");
+    cx.run_until_parked();
+    fs::write(&beta, "external").unwrap();
+    cx.simulate_keystrokes("ctrl-o");
+    assert!(cx.did_prompt_for_paths());
+    cx.simulate_path_prompt_response(|_| Some(vec![beta.clone()]));
+    cx.run_until_parked();
+    cx.read_entity(&workspace, |w, cx| {
+        assert_eq!(w.page_ids().count(), 2);
+        assert!(
+            w.active_editor()
+                .unwrap()
+                .read(cx)
+                .value()
+                .contains("dirty")
+        );
+    });
+    click(cx, "save-document");
+    assert_eq!(fs::read(&beta).unwrap(), b"external");
+    cx.read_entity(&workspace, |w, _| {
+        assert_eq!(w.documents.pending(), Some(2))
+    });
+    cx.simulate_keystrokes("ctrl-w");
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("discard-document").is_some());
+    cx.simulate_input("x");
+    cx.run_until_parked();
+    assert!(
+        cx.debug_bounds("discard-document").is_none(),
+        "more typing cancels stale confirmation"
+    );
+    cx.simulate_keystrokes("ctrl-w");
+    cx.run_until_parked();
+    click(cx, "discard-document");
+    cx.read_entity(&workspace, |w, _| {
+        assert_eq!(w.active, Some(1));
+        assert_eq!(w.documents.pending(), None);
+    });
+    cx.simulate_keystrokes("ctrl-w");
+    cx.run_until_parked();
+    cx.read_entity(&workspace, |w, _| assert_eq!(w.page_ids().count(), 0));
+    assert_eq!(fs::read(&beta).unwrap(), b"external");
+}
+
+#[gpui::test]
+fn documents_picker_cancellation_and_shortcuts(cx: &mut TestAppContext) {
+    let (workspace, cx) = workspace(cx);
+    cx.simulate_keystrokes("ctrl-o");
+    assert!(cx.did_prompt_for_paths());
+    cx.simulate_path_prompt_response(|_| None);
+    cx.run_until_parked();
+    cx.read_entity(&workspace, |w, _| {
+        assert!(w.active.is_none() && w.notice.is_none())
+    });
+    cx.simulate_keystrokes("ctrl-shift-o");
+    cx.run_until_parked();
+    cx.read_entity(&workspace, |w, _| {
+        assert!(w.ssh && w.dialog == Some(Dialog::Launcher))
+    });
+    cx.simulate_keystrokes("escape");
+    cx.run_until_parked();
+    cx.simulate_keystrokes("ctrl-,");
+    cx.run_until_parked();
+    cx.read_entity(&workspace, |w, _| {
+        assert_eq!(w.dialog, Some(Dialog::Settings))
+    });
+    cx.simulate_keystrokes("escape");
+    cx.run_until_parked();
+    cx.simulate_keystrokes("ctrl-n");
+    cx.run_until_parked();
+    cx.read_entity(&workspace, |w, _| {
+        assert_eq!(w.dialog, Some(Dialog::AddProfile))
+    });
+}
