@@ -196,7 +196,9 @@ class LegacyRecordingAcceptance(unittest.TestCase):
     START = 1_735_689_600  # 2025-01-01 00:00:00 UTC.
 
     def setUp(self):
-        self.fixture = DisposableExport(Path(self.enterContext(TemporaryDirectory())))
+        temporary = TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.fixture = DisposableExport(Path(temporary.name))
 
     def slot(self, offset: int) -> Slot:
         return Slot.from_index(self.SESSION, self.START + offset)
