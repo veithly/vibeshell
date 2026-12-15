@@ -682,13 +682,59 @@ impl SessionManager {
             server_name
         );
 
-        let mut server = self
+        let server = self
             .database
             .server_get_by_name(server_name)?
             .ok_or_else(|| {
                 error!("[SessionManager] Server not found: {}", server_name);
                 anyhow!("Server not found: {}", server_name)
             })?;
+        let jump = if let Some(jump_id) = server
+            .jump_host_id
+            .as_ref()
+            .filter(|_| !server.is_teleport())
+        {
+            let jump_server = self.database.server_get(jump_id)?.ok_or_else(|| {
+                error!("[SessionManager] Jump host server not found: {}", jump_id);
+                anyhow!("Jump host server not found: {}", jump_id)
+            })?;
+            if jump_server.is_teleport() {
+                anyhow::bail!("A Teleport profile cannot be used as a raw SSH jump host");
+            }
+
+            // Get saved credentials for jump host
+            let jump_cred = self
+                .database
+                .credential_get(&jump_server.name)?
+                .ok_or_else(|| {
+                    error!(
+                        "[SessionManager] No saved credentials for jump host '{}'",
+                        jump_server.name
+                    );
+                    anyhow!(
+                        "No saved credentials for jump host '{}'. Please save credentials first.",
+                        jump_server.name
+                    )
+                })?;
+
+            Some((jump_server, jump_cred))
+        } else {
+            None
+        };
+        self.connect_resolved(server, credential, jump, pty_config, post_login)
+            .await
+    }
+
+    /// Connect only the resolved records. In particular, do not re-resolve a
+    /// reviewed profile by a mutable name after its credentials are loaded.
+    pub(crate) async fn connect_resolved(
+        &self,
+        mut server: Server,
+        credential: SshCredential,
+        jump: Option<(Server, crate::storage::database::Credential)>,
+        pty_config: Option<PtyConfig>,
+        post_login: PostLogin,
+    ) -> Result<Arc<Session>> {
         // Apply before branching into Teleport or SSH (including ProxyJump).
         if post_login == PostLogin::Skip {
             server.post_login_command = None;
@@ -721,40 +767,18 @@ impl SessionManager {
         info!("[SessionManager] Session created with ID: {}", session.id);
 
         // === Jump Host Support ===
-        // If server has a jump_host_id, we connect through the jump host first
-        if let Some(ref jump_id) = server.jump_host_id {
-            info!(
-                "[SessionManager] Server has jump host configured: {}",
-                jump_id
-            );
-
-            let jump_server = self.database.server_get(jump_id)?.ok_or_else(|| {
-                error!("[SessionManager] Jump host server not found: {}", jump_id);
-                anyhow!("Jump host server not found: {}", jump_id)
-            })?;
+        anyhow::ensure!(
+            server.jump_host_id.as_deref() == jump.as_ref().map(|(s, _)| s.id.as_str()),
+            "Missing or mismatched SSH jump host"
+        );
+        if let Some((jump_server, jump_cred)) = jump {
             if jump_server.is_teleport() {
                 anyhow::bail!("A Teleport profile cannot be used as a raw SSH jump host");
             }
-
             info!(
                 "[SessionManager] Jump host: {}@{}:{}",
                 jump_server.username, jump_server.host, jump_server.port
             );
-
-            // Get saved credentials for jump host
-            let jump_cred = self
-                .database
-                .credential_get(&jump_server.name)?
-                .ok_or_else(|| {
-                    error!(
-                        "[SessionManager] No saved credentials for jump host '{}'",
-                        jump_server.name
-                    );
-                    anyhow!(
-                        "No saved credentials for jump host '{}'. Please save credentials first.",
-                        jump_server.name
-                    )
-                })?;
 
             // Create a separate SSH client for the jump host (with a dummy output channel)
             let (jump_output_tx, _jump_output_rx) = tokio::sync::mpsc::channel::<Vec<u8>>(16);

@@ -203,16 +203,20 @@ impl Workspace {
             .tabs
             .iter()
             .map(|t| {
-                let (title, target) = if let Some(id) = &t.profile_id {
+                let (title, target, reviewed) = if let Some(id) = &t.profile_id {
                     let profile = profiles
                         .iter()
                         .find(|p| p.id == *id)
                         .ok_or("A saved server no longer exists. Start a new workspace instead.")?;
-                    (profile.name.clone(), Target::Saved(id.clone()))
+                    (
+                        profile.name.clone(),
+                        Target::Saved(id.clone()),
+                        Some(profile),
+                    )
                 } else {
-                    ("Local Shell".to_owned(), Target::Local)
+                    ("Local Shell".to_owned(), Target::Local, None)
                 };
-                Ok::<_, String>((t.id, title, target))
+                Ok::<_, String>((t.id, title, target, reviewed))
             })
             .collect::<Result<Vec<_>, _>>()?;
         let mut tabs = vec![];
@@ -223,11 +227,19 @@ impl Workspace {
             .map(Layout::new)
             .collect::<Result<Vec<_>, _>>()
             .map_err(|_| "Invalid layout")?;
-        for (id, title, target) in targets {
+        for (id, title, target, reviewed) in targets {
             if !groups.iter().any(|g| g.root().contains(id)) {
                 groups.push(single(id));
             }
-            let session = Session::open(title, target, &self.backend, PostLogin::Skip, window, cx)?;
+            let session = Session::open(
+                title,
+                target,
+                &self.backend,
+                PostLogin::Skip,
+                reviewed,
+                window,
+                cx,
+            )?;
             tabs.push(Self::make_tab(id, session, cx));
         }
         self.tabs = tabs;
@@ -251,11 +263,16 @@ impl Workspace {
             cx.notify();
             return;
         }
+        let reviewed = match &target {
+            Target::Saved(id) => self.profiles.iter().find(|p| &p.id == id),
+            Target::Local => None,
+        };
         match Session::open(
             title,
             target,
             &self.backend,
             PostLogin::RunConfigured,
+            reviewed,
             window,
             cx,
         ) {
@@ -283,11 +300,13 @@ impl Workspace {
         if !session.ended || session.dirty(cx) {
             return;
         }
+        let reviewed = session.reviewed_profile().cloned();
         match Session::open(
             session.title.clone(),
             session.target.clone(),
             &self.backend,
-            PostLogin::RunConfigured,
+            session.post_login,
+            reviewed.as_ref(),
             window,
             cx,
         ) {

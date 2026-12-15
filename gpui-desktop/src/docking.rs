@@ -551,6 +551,7 @@ impl Workspace {
             if self.current().is_some_and(|s| s.read(cx).ended) {
                 bar = bar.child(
                     crate::button("Reconnect", p, false)
+                        .debug_selector(|| "reconnect-session".into())
                         .on_click(cx.listener(move |s, _, w, cx| s.reconnect(id, w, cx))),
                 );
             }

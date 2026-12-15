@@ -111,6 +111,7 @@ fn capture_workspace() {
                             host: "127.0.0.1".into(),
                             username: "fixture".into(),
                             port: 2022 + i as u16,
+                            revision: Default::default(),
                         })
                         .collect();
                     cx.notify();

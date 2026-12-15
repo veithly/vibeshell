@@ -287,6 +287,34 @@ impl Database {
         }
     }
 
+    /// Inspect a target and its optional jump in a single database snapshot.
+    /// A host-key acceptance additionally reserves the writer slot until the
+    /// reviewed key is persisted, so another window cannot change the route
+    /// between the final identity check and trust. No network I/O in inspect.
+    pub(crate) fn with_server_route<T>(
+        &self,
+        id: &str,
+        behavior: rusqlite::TransactionBehavior,
+        inspect: impl FnOnce(Server, Option<Server>, &Connection) -> Result<T>,
+    ) -> Result<T> {
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction_with_behavior(behavior)?;
+        let load = |id: &str| -> Result<Server> {
+            tx.query_row("SELECT * FROM servers WHERE id = ?1", [id], |row| {
+                self.row_to_server(row)
+            })
+            .optional()?
+            .ok_or_else(|| {
+                anyhow::anyhow!("Profile or jump host removed. Reopen the SSH launcher.")
+            })
+        };
+        let server = load(id)?;
+        let jump = server.jump_host_id.as_deref().map(load).transpose()?;
+        let value = inspect(server, jump, &tx)?;
+        tx.commit()?;
+        Ok(value)
+    }
+
     /// Get a server by its name
     pub fn server_get_by_name(&self, name: &str) -> Result<Option<Server>> {
         let conn = self.conn.lock().unwrap();
@@ -1166,6 +1194,14 @@ impl Database {
             [],
         )?;
 
+        self.credential_get_on(&conn, server_name)
+    }
+
+    pub(crate) fn credential_get_on(
+        &self,
+        conn: &Connection,
+        server_name: &str,
+    ) -> Result<Option<Credential>> {
         let result = conn.query_row(
             "SELECT id, server_name, auth_type, credential, passphrase, key_path, created_at FROM server_credentials WHERE server_name = ?1",
             [server_name],

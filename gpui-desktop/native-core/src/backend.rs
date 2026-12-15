@@ -3,12 +3,15 @@
 //! existing SessionManager. No server socket or auto-approval is enabled here.
 
 use crate::local_shell::{LocalShellManager, LocalShellSession, LocalShellState};
+use crate::session::manager::SshCredential;
 use crate::session::{manager::PostLogin, Session, SessionState};
 use crate::ssh::{client::HostKeyError, FingerprintStore, HostKeyRejection, PtyConfig};
 use crate::{
     network, platform, services, storage::Server, AddServerSpec, Database, SessionManager,
 };
 use anyhow::{anyhow, ensure};
+use rusqlite::TransactionBehavior::{Deferred, Immediate};
+use sha2::{Digest, Sha256};
 use std::{
     path::{Component, Path, PathBuf},
     sync::{mpsc, Arc, Mutex, OnceLock},
@@ -32,24 +35,52 @@ pub(crate) fn runtime() -> Result<&'static tokio::runtime::Runtime, String> {
         .map_err(Clone::clone)
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct Profile {
     pub id: String,
     pub name: String,
     pub host: String,
     pub username: String,
     pub port: u16,
+    /// Opaque marker for the whole reviewed route, including both revisions.
+    /// Do not retain post-login commands or credentials in a launcher card.
+    pub revision: [u8; 32],
 }
 
-impl From<Server> for Profile {
-    fn from(value: Server) -> Self {
-        Self {
-            id: value.id,
-            name: value.name,
-            host: value.host,
-            username: value.username,
-            port: value.port,
+impl std::fmt::Debug for Profile {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Profile")
+            .field("id", &self.id)
+            .finish_non_exhaustive()
+    }
+}
+
+impl Profile {
+    fn from_route(server: &Server, jump: Option<&Server>) -> anyhow::Result<Self> {
+        Ok(Self {
+            id: server.id.clone(),
+            name: server.name.clone(),
+            host: server.host.clone(),
+            username: server.username.clone(),
+            port: server.port,
+            revision: Sha256::digest(serde_json::to_vec(&(server, jump))?).into(),
+        })
+    }
+
+    fn check(&self, server: &Server, jump: Option<&Server>) -> anyhow::Result<()> {
+        ensure!(
+            *self == Self::from_route(server, jump)?,
+            "Profile or jump host changed. Review it in the SSH launcher before connecting."
+        );
+        services::server::validate_transport(server).map_err(anyhow::Error::msg)?;
+        if let Some(jump) = jump {
+            ensure!(
+                jump.id != server.id && jump.jump_host_id.is_none() && !jump.is_teleport(),
+                "Choose a direct SSH jump host."
+            );
+            services::server::validate_transport(jump).map_err(anyhow::Error::msg)?;
         }
+        Ok(())
     }
 }
 
@@ -206,14 +237,31 @@ impl Backend {
     }
 
     pub fn profiles(&self) -> Result<Vec<Profile>, String> {
-        self.db
-            .server_list(None, None)
-            .map(|profiles| profiles.into_iter().map(Profile::from).collect())
-            .map_err(|e| e.to_string())
+        let servers = self.db.server_list(None, None).map_err(|e| e.to_string())?;
+        let by_id: std::collections::HashMap<_, _> =
+            servers.iter().map(|s| (s.id.as_str(), s)).collect();
+        servers
+            .iter()
+            .map(|s| {
+                let jump = s
+                    .jump_host_id
+                    .as_deref()
+                    .and_then(|id| by_id.get(id).copied());
+                Profile::from_route(s, jump).map_err(|e| e.to_string())
+            })
+            .collect()
     }
 
     pub fn add_profile(&self, spec: AddServerSpec) -> Result<Profile, String> {
-        services::server::add_server_spec(&self.db, spec).map(Profile::from)
+        let added = services::server::add_server_spec(&self.db, spec)?;
+        let jump = added
+            .jump_host_id
+            .as_deref()
+            .map(|id| self.db.server_get(id))
+            .transpose()
+            .map_err(|e| e.to_string())?
+            .flatten();
+        Profile::from_route(&added, jump.as_ref()).map_err(|e| e.to_string())
     }
 
     pub fn launch(&self, target: Target, cols: u16, rows: u16) -> Result<Terminal, String> {
@@ -227,45 +275,69 @@ impl Backend {
         rows: u16,
         post_login: PostLogin,
     ) -> Result<Terminal, String> {
+        self.launch_reviewed(target, None, cols, rows, post_login)
+    }
+
+    pub fn launch_reviewed(
+        &self,
+        target: Target,
+        reviewed: Option<&Profile>,
+        cols: u16,
+        rows: u16,
+        post_login: PostLogin,
+    ) -> Result<Terminal, String> {
         let launch = match target {
             Target::Local => Launch::Local(self.local.clone()),
-            Target::Saved(id) => Launch::Saved(self.clone(), id, post_login),
+            Target::Saved(id) => {
+                // Resolve before spawning. A reconnect may only use the same
+                // route that was frozen for the old terminal, never a new one.
+                let profile = self
+                    .db
+                    .with_server_route(&id, Deferred, |server, jump, _| {
+                        let profile = match reviewed {
+                            Some(profile) => profile.clone(),
+                            None => Profile::from_route(&server, jump.as_ref())?,
+                        };
+                        profile.check(&server, jump.as_ref())?;
+                        Ok(profile)
+                    })
+                    .map_err(|e| e.to_string())?;
+                Launch::Saved(self.clone(), profile, post_login)
+            }
         };
         Terminal::start(launch, cols, rows)
     }
 
     async fn connect(
         &self,
-        profile_id: &str,
+        profile: &Profile,
         pty: PtyConfig,
         post_login: PostLogin,
         ui: &Ui,
     ) -> anyhow::Result<Arc<Session>> {
-        let profile = self
-            .db
-            .server_get(profile_id)?
-            .ok_or_else(|| anyhow!("Profile not found"))?;
-        // A jump host and the target can each present a first-contact key.
-        // Each approval authorizes exactly one identity; a changed key is a
-        // hard error. Never probe a jump target by dialing it directly.
-        let attempts = if profile.jump_host_id.is_some() { 2 } else { 1 };
-        for attempt in 0..=attempts {
-            let fresh = self
-                .db
-                .server_get(profile_id)?
-                .ok_or_else(|| anyhow!("Profile removed"))?;
-            ensure!(
-                fresh.name == profile.name
-                    && fresh.host == profile.host
-                    && fresh.port == profile.port
-                    && fresh.username == profile.username
-                    && fresh.jump_host_id == profile.jump_host_id
-                    && fresh.updated_at == profile.updated_at,
-                "Profile changed while connecting. Please reconnect."
-            );
+        let mut remaining = None;
+        loop {
+            // Never mix a secret from one profile with a renamed/reused
+            // endpoint. The read transaction ends before file or network I/O.
+            let (server, credential, jump) =
+                self.db.with_server_route(&profile.id, Deferred, |server, jump, conn| {
+                    profile.check(&server, jump.as_ref())?;
+                    let load = |s: &Server| {
+                        self.db.credential_get_on(conn, &s.name)?
+                            .ok_or_else(|| anyhow!("No saved credentials for '{}'. Save credentials before connecting.", s.name))
+                    };
+                    let credential = (!server.is_teleport()).then(|| load(&server)).transpose()?;
+                    let jump = jump.map(|s| load(&s).map(|c| (s, c))).transpose()?;
+                    Ok((server, credential, jump))
+                })?;
+            let attempts = remaining.get_or_insert(if jump.is_some() { 2 } else { 1 });
+            let credential = match credential {
+                Some(stored) => SshCredential::from_stored(stored)?,
+                None => SshCredential::Password(String::new()), // tsh owns Teleport auth
+            };
             match self
                 .sessions
-                .create_saved_with_policy(&profile.name, Some(pty.clone()), post_login)
+                .connect_resolved(server, credential, jump, Some(pty.clone()), post_login)
                 .await
             {
                 Ok(session) => return Ok(session),
@@ -283,9 +355,10 @@ impl Backend {
                         return Err(error);
                     };
                     ensure!(
-                        attempt < attempts,
+                        *attempts > 0,
                         "Host key could not be verified after approval"
                     );
+                    *attempts -= 1;
                     let (tx, rx) = oneshot::channel();
                     *ui.trust
                         .lock()
@@ -298,13 +371,21 @@ impl Backend {
                     })
                     .await?;
                     ensure!(rx.await.unwrap_or(false), "Host key was not approved");
-                    self.trust
-                        .trust_first_use(host, *port, fingerprint, algorithm)?;
+                    self.db
+                        .with_server_route(&profile.id, Immediate, |server, jump, _| {
+                            profile.check(&server, jump.as_ref())?;
+                            let requested = |s: &Server| s.host == *host && s.port == *port;
+                            ensure!(
+                                requested(&server) || jump.as_ref().is_some_and(requested),
+                                "Host key no longer belongs to this route."
+                            );
+                            self.trust
+                                .trust_first_use(host, *port, fingerprint, algorithm)
+                        })?;
                     // Retry through the normal verifier using the persisted key.
                 }
             }
         }
-        Err(anyhow!("Host key was not verified"))
     }
 }
 
@@ -337,6 +418,7 @@ impl Ui {
 
 pub struct Terminal {
     pub events: mpsc::Receiver<BackendEvent>,
+    profile: Option<Profile>,
     input: queue::Sender<Input>,
     trust: Decision,
     cancel: Mutex<Option<oneshot::Sender<()>>>,
@@ -344,7 +426,7 @@ pub struct Terminal {
 
 enum Launch {
     Local(Arc<LocalShellManager>),
-    Saved(Backend, String, PostLogin),
+    Saved(Backend, Profile, PostLogin),
 }
 enum Live {
     Local(Arc<LocalShellManager>, Arc<LocalShellSession>),
@@ -363,6 +445,10 @@ impl Terminal {
 
     fn start(launch: Launch, cols: u16, rows: u16) -> Result<Self, String> {
         check_size(cols, rows)?;
+        let profile = match &launch {
+            Launch::Saved(_, p, _) => Some(p.clone()),
+            Launch::Local(_) => None,
+        };
         let (tx, events) = mpsc::sync_channel(512);
         let (input, rx) = queue::channel(256);
         let (cancel, mut closed) = oneshot::channel();
@@ -396,11 +482,16 @@ impl Terminal {
             let _ = ui.emit(BackendEvent::Closed).await;
         });
         Ok(Self {
+            profile,
             events,
             input,
             trust,
             cancel: Mutex::new(Some(cancel)),
         })
+    }
+
+    pub fn reviewed_profile(&self) -> Option<&Profile> {
+        self.profile.as_ref()
     }
 
     pub fn send(&self, data: impl Into<Vec<u8>>) -> Result<(), String> {
@@ -462,7 +553,7 @@ impl Launch {
                 session.attach();
                 Ok(Live::Local(manager, session))
             }
-            Self::Saved(backend, id, post_login) => {
+            Self::Saved(backend, profile, post_login) => {
                 let pty = PtyConfig {
                     cols: cols.into(),
                     rows: rows.into(),
@@ -470,7 +561,7 @@ impl Launch {
                 };
                 let session = network::with_database(
                     backend.db.clone(),
-                    backend.connect(&id, pty, post_login, ui),
+                    backend.connect(&profile, pty, post_login, ui),
                 )
                 .await?;
                 session.attach().await;

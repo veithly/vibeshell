@@ -446,3 +446,73 @@ fn documents_cold_start_waits_for_modal_and_never_launches_a_shell(cx: &mut Test
         );
     });
 }
+
+#[gpui::test]
+fn reconnect_rejects_an_edited_profile_and_keeps_the_old_tab(cx: &mut TestAppContext) {
+    use std::{
+        sync::atomic::Ordering,
+        time::{Duration, Instant},
+    };
+    use vibeshell_native_core::{AddServerSpec, SshFixture, Target};
+    let fixture = SshFixture::new();
+    let (workspace, cx) = workspace(cx);
+    cx.update(|window, cx| {
+        workspace.update(cx, |view, cx| {
+            view.backend = Ok(fixture.backend.clone());
+            // Do not persist test workspace state.
+            view.restore = Some(crate::snapshot::Snapshot {
+                theme: "paper-white".into(),
+                tabs: vec![],
+                groups: vec![],
+                active: None,
+            });
+            view.launch(
+                fixture.profile.name.clone(),
+                Target::Saved(fixture.profile.id.clone()),
+                window,
+                cx,
+            );
+        });
+    });
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let wait = |cx: &mut VisualTestContext, name: &'static str| {
+        while cx.debug_bounds(name).is_none() {
+            assert!(Instant::now() < deadline, "missing {name}");
+            std::thread::sleep(Duration::from_millis(5));
+            cx.executor().advance_clock(Duration::from_millis(50));
+            cx.run_until_parked();
+        }
+    };
+    wait(cx, "trust-and-connect");
+    let old = cx.read_entity(&workspace, |view, _| view.current().unwrap().clone());
+    let edit = fixture.backend.edit_profile(&fixture.profile.id).unwrap();
+    fixture
+        .backend
+        .update_profile(
+            edit,
+            AddServerSpec {
+                name: "Other server".into(),
+                host: fixture.profile.host.clone(),
+                username: fixture.profile.username.clone(),
+                port: fixture.profile.port,
+                auth_type: "password".into(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    let click = |cx: &mut VisualTestContext, name: &'static str| {
+        let bounds = cx.debug_bounds(name).unwrap();
+        cx.simulate_click(bounds.center(), Default::default());
+        cx.run_until_parked();
+    };
+    click(cx, "trust-and-connect");
+    wait(cx, "reconnect-session");
+    click(cx, "reconnect-session");
+    cx.read_entity(&workspace, |w, cx| {
+        assert_eq!(w.current(), Some(&old));
+        assert!(old.read(cx).ended);
+        assert!(w.notice.as_deref().is_some_and(|s| s.contains("changed")));
+    });
+    assert_eq!(fixture.auth.load(Ordering::SeqCst), 0);
+    assert!(fixture.backend.trusted_hosts().unwrap().is_empty());
+}

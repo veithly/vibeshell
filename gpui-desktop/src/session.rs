@@ -28,6 +28,7 @@ pub struct Session {
     skipped_chunks: u64,
     focus: FocusHandle,
     transport: Transport,
+    pub(crate) post_login: PostLogin,
     _poll: Task<()>,
 }
 
@@ -37,13 +38,16 @@ impl Session {
         target: Target,
         backend: &Result<Backend, String>,
         post_login: PostLogin,
+        reviewed: Option<&vibeshell_native_core::Profile>,
         window: &mut Window,
         cx: &mut App,
     ) -> Result<Entity<Self>, String> {
         let terminal = cx.new(Terminal::new);
         let (cols, rows) = terminal.read(cx).dimensions();
         let transport = match backend {
-            Ok(backend) => backend.launch_with_policy(target.clone(), cols, rows, post_login)?,
+            Ok(backend) => {
+                backend.launch_reviewed(target.clone(), reviewed, cols, rows, post_login)?
+            }
             Err(_) if target == Target::Local => Transport::local(cols, rows)?,
             Err(err) => return Err(err.clone()),
         };
@@ -103,6 +107,7 @@ impl Session {
                 target,
                 terminal,
                 transport,
+                post_login,
                 panels,
                 connected: None,
                 ended: false,
@@ -117,6 +122,10 @@ impl Session {
             session.configure(cx);
             session
         }))
+    }
+
+    pub(crate) fn reviewed_profile(&self) -> Option<&vibeshell_native_core::Profile> {
+        self.transport.reviewed_profile()
     }
 
     fn configure(&self, cx: &mut Context<Self>) {

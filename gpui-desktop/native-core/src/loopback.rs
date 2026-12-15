@@ -32,6 +32,9 @@ const WAIT: Duration = Duration::from_secs(12);
 #[cfg(test)]
 mod transfers;
 
+#[cfg(test)]
+mod reviewed_routes;
+
 #[derive(Clone)]
 struct Fixture {
     status_reads: Arc<AtomicUsize>,
