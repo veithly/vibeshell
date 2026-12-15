@@ -118,23 +118,23 @@ impl Backend {
         let db = self.database();
         let name = checked_text(&input.name, "profile name", 100, true)?;
         let host = checked_text(&input.host, "host", 253, true)?;
-        if {
-            let plain = host
-                .strip_prefix('[')
-                .and_then(|h| h.strip_suffix(']'))
-                .unwrap_or(&host);
-            plain.parse::<IpAddr>().is_err()
-                && !plain
+        let host = if let Some(inner) = host.strip_prefix('[').and_then(|h| h.strip_suffix(']')) {
+            // Brackets are for IPv6 literals only. In particular, "[]" must
+            // never turn into an empty host that a client may treat as local.
+            if inner.parse::<std::net::Ipv6Addr>().is_err() {
+                return Err("Enter a valid bracketed IPv6 address.".into());
+            }
+            inner.to_owned()
+        } else {
+            if host.parse::<IpAddr>().is_err()
+                && !host
                     .bytes()
                     .all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b))
-        } {
-            return Err("Enter a hostname or IP address, not a URL.".into());
-        }
-        let host = host
-            .strip_prefix('[')
-            .and_then(|h| h.strip_suffix(']'))
-            .unwrap_or(&host)
-            .to_owned();
+            {
+                return Err("Enter a hostname or IP address, not a URL.".into());
+            }
+            host
+        };
         let username = checked_text(&input.username, "username", 128, true)?;
         let database = checked_text(&input.database, "default database", 128, false)?;
         let engine = input.engine.as_str();
@@ -254,6 +254,18 @@ mod tests {
             database: " db ".into(),
             credential,
         }
+    }
+
+    #[test]
+    fn invalid_brackets_cannot_become_an_empty_or_implicit_database_target() {
+        let dir = tempfile::tempdir().unwrap();
+        let backend = Backend::open_at(dir.path()).unwrap();
+        for host in ["[]", "[ ]", "[example.invalid]", "[::1", "::1]"] {
+            let mut invalid = input(DatabaseCredential::Keep);
+            invalid.host = host.into();
+            assert!(backend.save_database_profile(None, invalid).is_err());
+        }
+        assert!(backend.database_profiles().unwrap().is_empty());
     }
 
     #[test]
