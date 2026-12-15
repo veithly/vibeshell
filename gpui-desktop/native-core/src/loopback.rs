@@ -2,6 +2,7 @@
 //! The fixture does not execute commands, read user keys or require sshd.
 //! Even the encryption key files live under a disposable profile root.
 
+#[cfg(test)]
 use super::{
     ssh::FingerprintStore, AddServerSpec, Backend, BackendEvent, SftpCommand, SftpResponse, Target,
     Terminal,
@@ -20,9 +21,12 @@ use std::{
         atomic::{AtomicUsize, Ordering},
         Arc,
     },
-    time::Duration,
 };
 
+#[cfg(test)]
+use std::time::Duration;
+
+#[cfg(test)]
 const WAIT: Duration = Duration::from_secs(12);
 
 #[derive(Clone)]
@@ -297,12 +301,14 @@ impl russh_sftp::server::Handler for MemoryFiles {
     }
 }
 
+#[cfg(test)]
 fn next(terminal: &Terminal) -> BackendEvent {
     terminal
         .events
         .recv_timeout(WAIT)
         .expect("native terminal event")
 }
+#[cfg(test)]
 fn expect_output(terminal: &Terminal, expected: &[u8]) {
     let mut seen = Vec::new();
     while seen.len() < expected.len() {
@@ -347,6 +353,48 @@ fn serve(
             .unwrap();
     });
     (port, auth, fingerprint)
+}
+
+// Only compiled by explicit test builds. A disposable SSH identity with an
+// in-memory server, no process execution and a single allowed loopback target.
+#[cfg(feature = "loopback-fixture")]
+pub struct SshFixture {
+    pub backend: crate::Backend,
+    pub profile: crate::Profile,
+    pub destination: u16,
+    pub auth: Arc<AtomicUsize>,
+    _runtime: tokio::runtime::Runtime,
+    _root: tempfile::TempDir,
+}
+
+#[cfg(feature = "loopback-fixture")]
+impl SshFixture {
+    pub fn new() -> Self {
+        let root = tempfile::tempdir().unwrap();
+        let backend = crate::Backend::open_at(root.path()).unwrap();
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let (destination, _, _) = serve(&rt, None, None);
+        let (port, auth, _) = serve(&rt, None, Some(destination));
+        let profile = backend
+            .add_profile(crate::AddServerSpec {
+                name: "Loopback fixture".into(),
+                host: "127.0.0.1".into(),
+                port,
+                username: "fixture".into(),
+                auth_type: "password".into(),
+                credential: Some(" test fixture ".into()),
+                ..Default::default()
+            })
+            .unwrap();
+        Self {
+            backend,
+            profile,
+            destination,
+            auth,
+            _runtime: rt,
+            _root: root,
+        }
+    }
 }
 
 #[test]

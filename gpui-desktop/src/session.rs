@@ -354,6 +354,7 @@ impl Render for Session {
                             )
                             .child(
                                 button("Trust and connect", p, true)
+                                    .debug_selector(|| "trust-and-connect".into())
                                     .on_click(cx.listener(|s, _, w, cx| s.trust(true, w, cx))),
                             ),
                     ),

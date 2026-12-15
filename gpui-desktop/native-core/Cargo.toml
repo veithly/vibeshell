@@ -5,6 +5,9 @@ edition = "2021"
 license = "GPL-3.0-only"
 publish = false
 
+[features]
+loopback-fixture = []
+
 [dependencies]
 tempfile = "3.24.0"
 serde = { version = "1", features = ["derive"] }

@@ -24,7 +24,7 @@ serde_json = "1"
 tempfile = "3.24"
 
 [features]
-ui-tests = ["gpui/test-support", "gpui_platform/test-support"]
+ui-tests = ["gpui/test-support", "gpui_platform/test-support", "vibeshell-native-core/loopback-fixture"]
 
 [target.'cfg(windows)'.dependencies]
 # Already locked through GPUI. Avoid legacy acrylic during Win10 titlebar drags.

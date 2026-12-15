@@ -61,8 +61,10 @@ mod files;
 mod local_files;
 pub use files::{Sftp, SftpCommand, SftpEntry, SftpResponse};
 
-#[cfg(test)]
+#[cfg(any(test, feature = "loopback-fixture"))]
 mod loopback;
+#[cfg(feature = "loopback-fixture")]
+pub use loopback::SshFixture;
 
 mod plugin_panel;
 pub use plugin_panel::{PluginChange, PluginReview};
