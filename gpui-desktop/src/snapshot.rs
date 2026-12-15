@@ -17,6 +17,10 @@ static SAVE_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 pub struct SavedTab {
     pub id: u64,
     pub profile_id: Option<String>,
+    /// No endpoint, login command, or key data belongs in the layout. Older
+    /// snapshots have only the profile ID and must use the launcher to review.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub route_revision: Option<[u8; 32]>,
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -26,6 +30,40 @@ pub struct Snapshot {
     pub tabs: Vec<SavedTab>,
     pub active: Option<u64>,
     pub groups: Vec<Node>,
+}
+
+impl Snapshot {
+    /// Never turn a missing or unreviewed server into a local shell. Collapse
+    /// only its leaf; keep the surviving split proportions and active pane.
+    pub(crate) fn reviewed(&self, profiles: &[vibeshell_native_core::Profile]) -> (Self, usize) {
+        let mut saved = self.clone();
+        let mut skipped = Vec::new();
+        saved.tabs.retain(|t| {
+            let Some(id) = &t.profile_id else {
+                return true;
+            };
+            if profiles
+                .iter()
+                .any(|p| &p.id == id && Some(p.revision) == t.route_revision)
+            {
+                true
+            } else {
+                skipped.push(t.id);
+                false
+            }
+        });
+        for &id in &skipped {
+            saved.groups = saved
+                .groups
+                .into_iter()
+                .filter_map(|node| node.remove(id).0)
+                .collect();
+            if saved.active == Some(id) {
+                saved.active = None;
+            }
+        }
+        (saved, skipped.len())
+    }
 }
 
 #[derive(Deserialize, Serialize)]
@@ -56,6 +94,9 @@ fn validate(s: &Snapshot) -> Result<(), String> {
     }
     let mut tabs = BTreeSet::new();
     for tab in &s.tabs {
+        if tab.profile_id.is_none() && tab.route_revision.is_some() {
+            return Err("An SSH route cannot be restored as a local shell".into());
+        }
         if !tabs.insert(tab.id) {
             return Err("The workspace contains duplicate tab IDs".into());
         }
@@ -189,10 +230,67 @@ mod tests {
             tabs: vec![SavedTab {
                 id: 8,
                 profile_id: Some("saved-profile-1".into()),
+                route_revision: Some([1; 32]),
             }],
             active: Some(8),
             groups: vec![Node::Pane(8)],
         }
+    }
+
+    #[test]
+    fn restore_skips_changed_unknown_and_missing_routes_without_losing_other_panes() {
+        let p = vibeshell_native_core::Profile {
+            id: "saved-profile-1".into(),
+            name: "test".into(),
+            host: "127.0.0.1".into(),
+            username: "test".into(),
+            port: 22,
+            revision: [1; 32],
+        };
+        let mut saved = fixture();
+        let historical: SavedTab =
+            serde_json::from_str(r#"{"id":2,"profile_id":"saved-profile-1"}"#).unwrap();
+        assert!(historical.route_revision.is_none());
+        saved.tabs.push(historical);
+        saved.tabs.push(SavedTab {
+            id: 3,
+            profile_id: Some("missing".into()),
+            route_revision: Some([1; 32]),
+        });
+        saved.tabs.push(SavedTab {
+            id: 4,
+            profile_id: None,
+            route_revision: None,
+        });
+        saved.tabs.push(SavedTab {
+            id: 5,
+            profile_id: Some(p.id.clone()),
+            route_revision: Some([2; 32]),
+        });
+        let split = |a, b| Node::Split {
+            axis: crate::layout::Axis::Vertical,
+            first_share: 3200,
+            first: Box::new(a),
+            second: Box::new(b),
+        };
+        saved.groups = vec![
+            split(split(Node::Pane(8), Node::Pane(2)), Node::Pane(4)),
+            Node::Pane(3),
+            Node::Pane(5),
+        ];
+        saved.active = Some(5);
+        validate(&saved).unwrap();
+        let (restored, skipped) = saved.reviewed(&[p]);
+        assert_eq!(skipped, 3);
+        assert_eq!(restored.active, None);
+        assert_eq!(restored.groups, vec![split(Node::Pane(8), Node::Pane(4))]);
+        assert_eq!(restored.tabs.len(), 2);
+        assert_eq!(restored.tabs[0].id, 8);
+        assert_eq!(restored.tabs[1].id, 4);
+        validate(&restored).unwrap();
+        let mut invalid = restored;
+        invalid.tabs[0].profile_id = None;
+        assert!(validate(&invalid).is_err());
     }
 
     #[test]

@@ -380,7 +380,7 @@ impl Workspace {
             Dialog::Restore=>{
                 let saved=self.restore.as_ref().expect("restore shown only with saved tabs");
                 let ssh=saved.tabs.iter().filter(|t|t.profile_id.is_some()).count();
-                ("Restore your workspace?",format!("Open {} new local shells and reconnect {ssh} saved SSH sessions? Saved post-login commands will be skipped.",saved.tabs.len()-ssh),"Restore","Start empty")
+                ("Restore your workspace?",format!("Open {} new local shells and restore unchanged SSH routes ({ssh} saved)? Older or changed routes require review in the SSH launcher. Post-login commands will not run.",saved.tabs.len()-ssh),"Restore","Start empty")
             }
             Dialog::Close(id)=>{
                 let title=self.tabs.iter().find(|t|t.id==id).map(|t|t.session.read(cx).title.as_str()).unwrap_or("Terminal");
@@ -415,28 +415,30 @@ impl Workspace {
                                 this.dismiss(window, cx);
                             },
                         )))
-                        .child(button(confirm, p, true).on_click(cx.listener(
-                            move |this, _, window, cx| {
-                                if this.dialog != Some(dialog) {
-                                    return;
-                                }
-                                match dialog {
-                                    Dialog::Restore => {
-                                        if let Err(error) = this.restore_tabs(window, cx) {
-                                            this.notice = Some(error);
-                                            cx.notify();
+                        .child(
+                            button(confirm, p, true)
+                                .debug_selector(move || format!("dialog-confirm-{confirm}"))
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    if this.dialog != Some(dialog) {
+                                        return;
+                                    }
+                                    match dialog {
+                                        Dialog::Restore => {
+                                            if let Err(error) = this.restore_tabs(window, cx) {
+                                                this.notice = Some(error);
+                                                cx.notify();
+                                            }
                                         }
+                                        Dialog::Close(id) => {
+                                            this.confirm_close(id, window, cx);
+                                        }
+                                        Dialog::Quit | Dialog::SaveFailed => {
+                                            this.confirm_quit(window, cx)
+                                        }
+                                        _ => {}
                                     }
-                                    Dialog::Close(id) => {
-                                        this.confirm_close(id, window, cx);
-                                    }
-                                    Dialog::Quit | Dialog::SaveFailed => {
-                                        this.confirm_quit(window, cx)
-                                    }
-                                    _ => {}
-                                }
-                            },
-                        ))),
+                                })),
+                        ),
                 ),
         )
     }

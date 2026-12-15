@@ -157,9 +157,11 @@ impl Workspace {
     }
 
     pub(crate) fn saved_tab(tab: &Tab, cx: &App) -> SavedTab {
+        let session = tab.session.read(cx);
         SavedTab {
             id: tab.id,
-            profile_id: match &tab.session.read(cx).target {
+            route_revision: session.reviewed_profile().map(|p| p.revision),
+            profile_id: match &session.target {
                 Target::Local => None,
                 Target::Saved(id) => Some(id.clone()),
             },
@@ -198,6 +200,8 @@ impl Workspace {
         } else {
             vec![]
         };
+        // Restore never treats unknown routes as current launcher approvals.
+        let (saved, skipped) = saved.reviewed(&profiles);
         // Resolve every profile before opening even the first channel.
         let targets = saved
             .tabs
@@ -246,8 +250,19 @@ impl Workspace {
         self.groups = groups;
         self.active = saved.active.or_else(|| self.tabs.first().map(|t| t.id));
         self.restore = None;
-        self.dismiss(window, cx);
-        self.changed(cx);
+        if self.tabs.is_empty() && skipped > 0 {
+            // A legacy-only layout can still be inspected without making a
+            // connection or persisting a replacement layout on first open.
+            self.show_launcher(true, window, cx);
+        } else {
+            self.dismiss(window, cx);
+            self.changed(cx);
+        }
+        if skipped > 0 {
+            self.notice = Some(format!(
+                "Skipped {skipped} changed, missing or older SSH tabs. Review profiles in the SSH launcher."
+            ));
+        }
         Ok(())
     }
 

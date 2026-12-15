@@ -516,3 +516,62 @@ fn reconnect_rejects_an_edited_profile_and_keeps_the_old_tab(cx: &mut TestAppCon
     assert_eq!(fixture.auth.load(Ordering::SeqCst), 0);
     assert!(fixture.backend.trusted_hosts().unwrap().is_empty());
 }
+
+#[gpui::test]
+fn restore_unknown_and_changed_routes_requires_fresh_launcher_review(cx: &mut TestAppContext) {
+    use crate::{
+        layout::Node,
+        snapshot::{SavedTab, Snapshot},
+    };
+    use std::sync::atomic::Ordering;
+    use vibeshell_native_core::SshFixture;
+    let fixture = SshFixture::new();
+    let saved = Snapshot {
+        theme: "paper-white".into(),
+        tabs: vec![
+            SavedTab {
+                id: 1,
+                profile_id: Some(fixture.profile.id.clone()),
+                route_revision: None,
+            },
+            SavedTab {
+                id: 2,
+                profile_id: Some(fixture.profile.id.clone()),
+                route_revision: Some([0; 32]),
+            },
+        ],
+        active: Some(1),
+        groups: vec![Node::Pane(1), Node::Pane(2)],
+    };
+    cx.update(|cx| {
+        panels::init(cx);
+        cx.set_global(Theme("paper-white".into()));
+    });
+    let (workspace, cx) = cx.add_window_view(|window, cx| {
+        Workspace::new(
+            Ok(fixture.backend.clone()),
+            None,
+            Ok(Some(saved)),
+            window,
+            cx,
+        )
+    });
+    cx.simulate_resize(size(px(1000.), px(700.)));
+    cx.run_until_parked();
+    let bounds = cx.debug_bounds("dialog-confirm-Restore").unwrap();
+    cx.simulate_click(bounds.center(), Default::default());
+    cx.run_until_parked();
+    cx.read_entity(&workspace, |view, _| {
+        assert!(view.dialog == Some(Dialog::Launcher));
+        assert!(view.ssh);
+        assert_eq!(view.profiles, [fixture.profile.clone()]);
+        assert!(view.tabs.is_empty());
+        assert!(
+            view.notice
+                .as_deref()
+                .is_some_and(|s| s.contains("Skipped 2"))
+        );
+    });
+    assert_eq!(fixture.auth.load(Ordering::SeqCst), 0);
+    assert!(fixture.backend.trusted_hosts().unwrap().is_empty());
+}
