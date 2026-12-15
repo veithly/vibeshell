@@ -10,6 +10,13 @@ feature-parity build yet.
 Start from a clean checkout and install the prerequisites in
 [the acceptance guide](../docs/gpui-qa/README.md).
 
+Use Rust 1.100 or later; the locked GPUI dependencies require APIs
+stabilized in 1.100. On macOS, use full Xcode with the Metal Toolchain and
+confirm `xcrun --find metal` before compiling. If the machine defaults to
+standalone Command Line Tools, set `DEVELOPER_DIR` for this build only. Standalone
+Command Line Tools can pass Rust/SSH checks but cannot build these Metal shaders.
+
+
 ```sh
 cargo build --locked --manifest-path gpui-desktop/Cargo.toml
 # Test with an isolated profile, not the installed Tauri profile.

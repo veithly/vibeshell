@@ -442,7 +442,7 @@ impl Workspace {
             area.flex_col()
                 .gap_3()
                 .text_color(p.fg_dark)
-                .child("Drag a window here to return its tab, or open a new session.")
+                .child("To return a detached tab, use Return to main window in its toolbar.")
                 .child(
                     crate::button("Open a connection", p, true)
                         .on_click(cx.listener(|s, _, w, cx| s.show_launcher(false, w, cx))),
