@@ -1,6 +1,8 @@
 //! Read a user-selected, closed VibeShell desktop database. Do not call
 //! Database::new_at here: even opening that store normally runs migrations and
 //! accesses the original device key. There is deliberately no "discover" path.
+mod cli_preview;
+
 use crate::{AddServerSpec, Backend};
 use anyhow::{anyhow, ensure, Result};
 use rusqlite::{config::DbConfig, Connection, OpenFlags};

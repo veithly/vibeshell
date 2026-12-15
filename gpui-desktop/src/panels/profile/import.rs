@@ -6,7 +6,14 @@ use vibeshell_native_core::profile_import::{Endpoint, ImportList, Login, Profile
 
 const PAGE: usize = 8;
 
+#[derive(Clone, Copy)]
+pub(super) enum Source {
+    Desktop,
+    Cli,
+}
+
 pub(super) struct Queue {
+    source: Source,
     list: ImportList,
     page: usize,
     review: Option<usize>,
@@ -22,12 +29,15 @@ fn address(target: &Endpoint) -> String {
 }
 
 impl Panels {
-    pub(super) fn pick_import(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(form) = self
-            .profile
-            .as_mut()
-            .filter(|form| !form.saving && !form.picking_import && form.queue.is_none())
-        else {
+    pub(super) fn pick_import(
+        &mut self,
+        source: Source,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(form) = self.profile.as_mut().filter(|form| {
+            form.edit.is_none() && !form.saving && !form.picking_import && form.queue.is_none()
+        }) else {
             return;
         };
         form.picking_import = true;
@@ -37,23 +47,37 @@ impl Panels {
             files: true,
             directories: false,
             multiple: false,
-            prompt: Some("Read VibeShell profiles".into()),
+            prompt: Some(
+                match source {
+                    Source::Desktop => "Read VibeShell profiles",
+                    Source::Cli => "Read CLI dry-run JSON",
+                }
+                .into(),
+            ),
         });
         cx.spawn_in(window, async move |weak, cx| {
             let result = match picker.await {
                 Ok(Ok(Some(paths))) if paths.len() == 1 => {
-                    cx.background_spawn(async move { ImportList::read(&paths[0]).map(Some) })
-                        .await
+                    cx.background_spawn(async move {
+                        match source {
+                            Source::Desktop => ImportList::read(&paths[0]),
+                            Source::Cli => ImportList::read_cli_preview(&paths[0]),
+                        }
+                        .map(Some)
+                    })
+                    .await
                 }
                 Ok(Ok(None)) => Ok(None),
                 _ => Err("The system file picker is unavailable.".into()),
             };
             let _ = weak.update_in(cx, |this, window, cx| {
-                let Some(form) = this
-                    .profile
-                    .as_mut()
-                    .filter(|form| form.name.entity_id() == owner && form.picking_import)
-                else {
+                let Some(form) = this.profile.as_mut().filter(|form| {
+                    form.name.entity_id() == owner
+                        && form.picking_import
+                        && form.edit.is_none()
+                        && !form.saving
+                        && form.queue.is_none()
+                }) else {
                     return;
                 };
                 form.picking_import = false;
@@ -61,6 +85,7 @@ impl Panels {
                     Ok(Some(list)) => {
                         *form = ProfileForm::new(window, cx);
                         form.queue = Some(Queue {
+                            source,
                             list,
                             page: 0,
                             review: None,
@@ -180,13 +205,27 @@ impl Queue {
             return self.review_view(&self.list.drafts[i], form, p, cx, pane);
         }
         let count = self.list.drafts.len();
-        let mut pane = pane.child(
-            row().flex_none()
-            .child(format!("Tauri · {} saved · {} remaining · {} skipped",self.saved,count,self.list.skipped))
-            .child(button(cx,p,"Done",|this,_,cx|this.close(cx)))
-        ).child(div().flex_none().text_color(p.fg_dark).child("Review one server at a time. No passwords, keys, trust, commands or agent forwarding are copied. Save jump hosts first."));
+        let (label, advice, skipped) = match self.source {
+            Source::Desktop => (
+                "Tauri",
+                "Save jump hosts first.",
+                "Skipped malformed profiles or unsupported jump routes. The original database is unchanged.",
+            ),
+            Source::Cli => (
+                "CLI JSON",
+                "Check the route. CLI previews can omit proxy details. Do not save if a jump is required.",
+                "Skipped unsupported endpoints, including all jump routes. No automatic direct fallback.",
+            ),
+        };
+        let mut pane = pane
+            .child(row().flex_none().child(format!(
+                "{label} · {} saved · {count} remaining · {} skipped", self.saved, self.list.skipped
+            )).child(button(cx, p, "Done", |this, _, cx| this.close(cx))))
+            .child(div().flex_none().text_color(p.fg_dark).child(format!(
+                "Review one server at a time. No passwords, keys, trust, commands or agent forwarding are copied. {advice}"
+            )));
         if self.list.skipped > 0 {
-            pane = pane.child(div().flex_none().text_color(p.red).child("Skipped malformed profiles or unsupported jump routes. The original database is unchanged."));
+            pane = pane.child(div().flex_none().text_color(p.red).child(skipped));
         }
         if count == 0 {
             return pane.child(if self.saved == 0 {
@@ -276,6 +315,11 @@ impl Queue {
                     .child("Verify the destination before saving."),
             )
             .child(div().flex_none().child(address(&draft.target)));
+        if matches!(self.source, Source::Cli) && draft.login != Login::Teleport {
+            pane = pane.child(div().flex_none().text_color(p.red).child(
+                "Direct SSH only. If this endpoint needs a proxy or jump, go back and configure it manually."
+            ));
+        }
         if let Some(jump) = &draft.jump {
             pane = pane.child(div().flex_none().child(format!(
                 "Jump: {} · {}",
@@ -411,5 +455,79 @@ mod tests {
             assert_eq!(view.profiles.len(), 1);
             assert_eq!(view.profiles[0].name, "prod");
         });
+    }
+
+    #[gpui::test]
+    fn cli_preview_ignores_abandoned_picker_and_requires_fresh_save(cx: &mut TestAppContext) {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("chosen-preview.json");
+        let bytes = serde_json::to_vec(&serde_json::json!({
+            "sources": [{"kind":"openssh","label":"OpenSSH","available":true,"path":null,"detail":"fixture"}],
+            "servers": [{
+                "source":"openssh","sourceName":"old","name":"Test","host":"host.invalid",
+                "username":"qa","port":2222,"authType":"password","keyPath":null,
+                "jumpHost":null,"postLoginCommand":"never-copy","agentForwarding":true,
+                "tags":["ignored"],"connectionKind":"ssh","teleportProxy":null
+            }],
+            "warnings":[]
+        })).unwrap();
+        std::fs::write(&path, &bytes).unwrap();
+        let dest = Backend::open_at(&root.path().join("dest")).unwrap();
+        cx.update(|cx| {
+            panels::init(cx);
+            cx.set_global(crate::Theme("paper-white".into()));
+        });
+        let (workspace, cx) =
+            cx.add_window_view(|w, cx| Workspace::new(Ok(dest.clone()), None, Ok(None), w, cx));
+        cx.simulate_resize(size(px(1024.), px(768.)));
+        cx.update(|window, cx| {
+            workspace.update(cx, |this, cx| this.panel(Page::Connect, window, cx))
+        });
+        cx.run_until_parked();
+        let panel = cx.read_entity(&workspace, |view, _| view.panels.clone());
+        click(cx, "Import CLI JSON…");
+        assert!(cx.did_prompt_for_paths());
+        // A closed form's picker must never fill a new dialog.
+        click(cx, "Close");
+        cx.update(|window, cx| {
+            workspace.update(cx, |this, cx| this.panel(Page::Connect, window, cx))
+        });
+        cx.run_until_parked();
+        cx.simulate_path_prompt_response(|_| Some(vec![path.clone()]));
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("review-profile-0").is_none());
+        click(cx, "Import CLI JSON…");
+        cx.simulate_path_prompt_response(|options| {
+            assert!(options.files && !options.directories && !options.multiple);
+            Some(vec![path.clone()])
+        });
+        cx.run_until_parked();
+        assert!(dest.profiles().unwrap().is_empty());
+        click(cx, "review-profile-0");
+        cx.read_entity(&panel, |this, cx| {
+            let form = this.profile.as_ref().unwrap();
+            assert!(form.edit.is_none() && form.key_path.is_none() && !form.agent_forwarding);
+            assert!(
+                form.password.read(cx).value().is_empty()
+                    && form.post_login.read(cx).value().is_empty()
+            );
+        });
+        click(cx, "Save imported server");
+        assert!(dest.profiles().unwrap().is_empty());
+        click(cx, "profile-Password");
+        cx.simulate_input("fresh-fixture");
+        cx.run_until_parked();
+        click(cx, "Save imported server");
+        assert_eq!(dest.profiles().unwrap().len(), 1);
+        let saved = dest.database().server_get_by_name("Test").unwrap().unwrap();
+        assert!(!saved.agent_forwarding && saved.post_login_command.is_none());
+        assert_eq!(saved.tags, ["import:openssh"]);
+        assert!(dest.trusted_hosts().unwrap().is_empty());
+        click(cx, "Done");
+        cx.read_entity(&workspace, |view, _| {
+            assert_eq!(view.dialog, Some(Dialog::Launcher));
+            assert!(view.tabs.is_empty() && view.profiles.len() == 1);
+        });
+        assert_eq!(std::fs::read(&path).unwrap(), bytes);
     }
 }

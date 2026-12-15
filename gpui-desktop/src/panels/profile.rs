@@ -404,13 +404,16 @@ impl Panels {
                         row()
                             .flex_none()
                             .child(button(cx, p, "Import from Tauri…", |this, window, cx| {
-                                this.pick_import(window, cx)
+                                this.pick_import(import::Source::Desktop, window, cx)
+                            }))
+                            .child(button(cx, p, "Import CLI JSON…", |this, window, cx| {
+                                this.pick_import(import::Source::Cli, window, cx)
                             }))
                             .child(div().text_size(px(12.)).text_color(p.fg_dark).child(
                                 if form.picking_import {
                                     "Reading profiles…"
                                 } else {
-                                    "Select a closed vibeshell.db · replaces this draft"
+                                    "Closed vibeshell.db or CLI dry-run preview · replaces this draft"
                                 },
                             )),
                     )

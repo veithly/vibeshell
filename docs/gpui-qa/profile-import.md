@@ -40,6 +40,34 @@ Sources with WAL/SHM/journal sidecars, malformed schemas or excess row counts
 are refused. A skipped count flags malformed or unsupported entries. Never
 use a database sent by an untrusted party.
 
+## Import a legacy CLI preview instead
+
+Use **Add server → Import CLI JSON…** with a local UTF-8 JSON file from
+the legacy CLI's **dry run**, not the normal import report or the output of
+`servers list`. For example, the source format is produced by
+`vibeshell import openssh --path /path/to/trusted-config --dry-run --json`.
+Treat such previews as private: the old CLI output can include local paths,
+names and post-login commands. GPUI only reads the file you select. It does
+not invoke the CLI, follow references, look up keys, contact Teleport, or
+read a database to discover servers.
+
+- Review each endpoint, then enter a fresh password or explicitly choose a
+  private key. Teleport retains a validated proxy and uses your separate
+  `tsh` login only on a later connection. Nothing connects on save.
+- This reader accepts current OpenSSH, PuTTY, Tabby and Teleport preview
+  records with a name, host, port, username and authentication type. It
+  generates a source tag and new local ID. It does not copy source aliases,
+  commands, agent forwarding, key paths, group tags, trust or credentials.
+- **Verify the route.** Third-party exports can lose proxy settings. The
+  legacy OpenSSH parser keeps only part of a jump chain. Every record with
+  a non-null jump is therefore skipped, never imported as direct. If a
+  route matters, configure it explicitly or use the closed desktop database
+  path above to review a supported jump.
+- Files over 2 MiB, symlinks, more than 1,000 entries, unknown fields,
+  missing route fields, duplicate names and warnings are rejected. Supported
+  records are shown separately from a count of skipped endpoints. No
+  warnings, secrets or raw file contents appear in error messages.
+
 ## Isolated checks
 
 ```sh
