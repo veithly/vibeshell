@@ -1489,13 +1489,56 @@ impl Database {
         Ok(())
     }
 
+    /// Compare the entire editor snapshot, not just a second-resolution timestamp.
+    /// Also reject deletes and updates after sync or another window changed it.
+    fn check_snippet(tx: &rusqlite::Transaction<'_>, reviewed: &CommandSnippet) -> Result<()> {
+        let matches = tx.query_row(
+            "SELECT name, command, category, description, tags, created_at, updated_at FROM command_snippets WHERE id=?1",
+            [&reviewed.id],
+            |r| {
+                let tags: String = r.get(4)?;
+                Ok(r.get::<_,String>(0)? == reviewed.name &&
+                    r.get::<_,String>(1)? == reviewed.command &&
+                    r.get::<_,String>(2)? == reviewed.category &&
+                    r.get::<_,String>(3)? == reviewed.description &&
+                    serde_json::from_str::<Vec<String>>(&tags).ok().as_ref() == Some(&reviewed.tags) &&
+                    r.get::<_,i64>(5)? == reviewed.created_at &&
+                    r.get::<_,i64>(6)? == reviewed.updated_at)
+            }
+        ).optional()?;
+        if matches != Some(true) {
+            anyhow::bail!("Snippet changed or removed. Refresh and review it again.");
+        }
+        Ok(())
+    }
+
+    pub fn snippet_is_current(&self, reviewed: &CommandSnippet) -> Result<()> {
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction()?;
+        Self::check_snippet(&tx, reviewed)?;
+        tx.commit()?;
+        Ok(())
+    }
+
     /// Update a command snippet
     pub fn snippet_update(&self, snippet: &CommandSnippet) -> Result<()> {
+        self.snippet_update_reviewed(snippet, None)
+    }
+
+    pub fn snippet_update_reviewed(
+        &self,
+        snippet: &CommandSnippet,
+        reviewed: Option<&CommandSnippet>,
+    ) -> Result<()> {
         let mut conn = self.conn.lock().unwrap();
         let now = Utc::now().timestamp();
         let tags_json = serde_json::to_string(&snippet.tags)?;
 
         let tx = conn.transaction()?;
+        if let Some(previous) = reviewed {
+            anyhow::ensure!(previous.id == snippet.id, "Snippet target changed");
+            Self::check_snippet(&tx, previous)?;
+        }
         let changed = tx.execute(
             r#"UPDATE command_snippets SET
                name = ?2, command = ?3, category = ?4, description = ?5, tags = ?6, updated_at = ?7
@@ -1519,8 +1562,20 @@ impl Database {
 
     /// Delete a command snippet
     pub fn snippet_delete(&self, id: &str) -> Result<()> {
+        self.snippet_delete_reviewed(id, None)
+    }
+
+    pub fn snippet_delete_reviewed(
+        &self,
+        id: &str,
+        reviewed: Option<&CommandSnippet>,
+    ) -> Result<()> {
         let mut conn = self.conn.lock().unwrap();
         let tx = conn.transaction()?;
+        if let Some(previous) = reviewed {
+            anyhow::ensure!(previous.id == id, "Snippet target changed");
+            Self::check_snippet(&tx, previous)?;
+        }
         tx.execute("DELETE FROM command_snippets WHERE id = ?1", [id])?;
         sync::record_local_delete(&tx, SyncEntityKind::CommandSnippet, id)?;
         tx.commit()?;

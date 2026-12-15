@@ -133,6 +133,11 @@ impl Terminal {
         cx.notify();
     }
 
+    #[cfg(all(test, feature = "ui-tests"))]
+    pub(crate) fn visible_text_for_test(&self) -> String {
+        self.engine.screen().contents()
+    }
+
     pub fn dimensions(&self) -> (u16, u16) {
         self.engine.dimensions()
     }

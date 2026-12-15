@@ -292,6 +292,7 @@ impl Workspace {
             cx,
         ) {
             Ok(session) => {
+                self.cancel_pending_insertion(cx);
                 let id = self.allocate_page();
                 self.tabs.push(Self::make_tab(id, session, cx));
                 self.groups.push(single(id));
@@ -339,6 +340,9 @@ impl Workspace {
     pub(crate) fn activate(&mut self, id: PageId, window: &mut Window, cx: &mut Context<Self>) {
         if !self.page_ids().any(|page| page == id) {
             return;
+        }
+        if self.active != Some(id) {
+            self.cancel_pending_insertion(cx);
         }
         self.active = Some(id);
         self.reveal_active();
@@ -514,7 +518,30 @@ impl Workspace {
         window.remove_window();
     }
 
+    fn cancel_pending_insertion(&self, cx: &mut Context<Self>) {
+        if let Some(session) = self.current() {
+            let panel = session.read(cx).panels.clone();
+            panel.update(cx, |p, cx| p.cancel_snippet_review(cx));
+        }
+    }
+
     pub(crate) fn panel(&mut self, page: Page, window: &mut Window, cx: &mut Context<Self>) {
+        if page == Page::Snippets {
+            let (panel, target) = if let Some(current) = self.current() {
+                let session = current.read(cx);
+                (
+                    session.panels.clone(),
+                    session
+                        .connected
+                        .clone()
+                        .map(|id| (id, session.title.clone())),
+                )
+            } else {
+                (self.panels.clone(), None)
+            };
+            let owner = cx.weak_entity();
+            panel.update(cx, |p, _| p.set_snippets(&self.backend, owner, target));
+        }
         if !matches!(page, Page::Connect | Page::Settings)
             && let Some(current) = self.current()
         {

@@ -23,6 +23,7 @@ pub const TUNNELS: &str = "M3 7h18l-4-4M21 17H3l4 4";
 pub const FILES: &str = "M3 19V5h7l2 3h8v4M3 19h16l3-7H7z";
 pub const OUT: &str = "M14 4h6v6M20 4L10 14M10 5H4v15h15v-6";
 pub const BACK: &str = "M3 12h17M3 12l7-7M3 12l7 7";
+pub const SNIPPETS: &str = "M3 4h18v16H3zM7 9l3 3-3 3M13 15h4";
 pub const SEARCH: &str = "M17 10a7 7 0 1 1-14 0a7 7 0 1 1 14 0M15 15l6 6";
 pub const GRID: &str = "M3 3h7v7H3zM14 3h7v7h-7zM3 14h7v7H3zM14 14h7v7h-7z";
 pub const LIST: &str = "M3 5h1M3 12h1M3 19h1M8 5h13M8 12h13M8 19h13";

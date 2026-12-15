@@ -251,11 +251,53 @@ impl Session {
     // The owner and its PTY move intact, but review state belongs to the
     // presenting window. Never carry its approval buttons across a handoff.
     pub(crate) fn stop_agent_for_handoff(&mut self, cx: &mut Context<Self>) {
+        if self.panel == Some(Page::Snippets) {
+            self.panels
+                .update(cx, |panels, cx| panels.snippet_disconnected(cx));
+            self.panel = None;
+            cx.notify();
+        }
         if self.panel == Some(Page::Agent) {
             self.panels.update(cx, |panels, _| panels.stop_agent());
             self.panel = None;
             cx.notify();
         }
+    }
+
+    /// Sends only the reviewed printable line. Never append Enter, paste
+    /// control bytes, reconnect, or queue input during host verification.
+    pub(crate) fn insert_snippet(
+        &mut self,
+        id: &str,
+        text: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Result<(), String> {
+        if self.ended
+            || self.challenge.is_some()
+            || self.panel != Some(Page::Snippets)
+            || self.connected.as_deref() != Some(id)
+        {
+            return Err("Session changed. Reopen snippets on a connected terminal.".into());
+        }
+        if text.trim().is_empty()
+            || text.len() > 4096
+            || text.chars().any(|c| {
+                c.is_control() || matches!(c, '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+            })
+        {
+            return Err("Insert requires a single printable line up to 4096 bytes.".into());
+        }
+        self.transport.send(text.as_bytes().to_vec())?;
+        self.panel = None;
+        self.focus_terminal(window, cx);
+        cx.notify();
+        Ok(())
+    }
+
+    #[cfg(all(test, feature = "ui-tests"))]
+    pub(crate) fn disconnect_for_test(&self) {
+        self.transport.close().unwrap();
     }
 
     pub fn dirty(&self, cx: &App) -> bool {
@@ -298,6 +340,7 @@ impl Session {
                 Ok(BackendEvent::Closed) | Err(TryRecvError::Disconnected) => {
                     self.panels.update(cx, |p, cx| {
                         p.stop_agent();
+                        p.snippet_disconnected(cx);
                         p.plugin_disconnected(cx);
                         p.recording_disconnected(cx);
                         p.tunnel_disconnected(cx);

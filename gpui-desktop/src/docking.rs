@@ -612,6 +612,10 @@ impl Workspace {
                 }),
         )
         .child(
+            tool("Snippets", icon::SNIPPETS, p)
+                .on_click(cx.listener(|s, _, w, cx| s.panel(Page::Snippets, w, cx))),
+        )
+        .child(
             tool("Plugins", icon::PLUGINS, p)
                 .debug_selector(|| "plugin-toolbar".into())
                 .on_click(cx.listener(|s, _, w, cx| s.panel(Page::Plugins, w, cx))),

@@ -7,6 +7,7 @@ mod plugins;
 mod profile;
 mod recordings;
 mod settings;
+mod snippets;
 mod tunnels;
 use crate::terminal::Preferences;
 pub(crate) use settings::input_colors;
@@ -29,6 +30,7 @@ pub fn init(cx: &mut App) {
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Page {
     Recordings,
+    Snippets,
     Tunnels,
     Agent,
     Plugins,
@@ -48,6 +50,7 @@ pub struct Panels {
     theme: String,
     files: Files,
     recordings: recordings::Recordings,
+    snippets: snippets::Snippets,
     tunnels: tunnels::Tunnels,
     agent: agent::Agent,
     plugins: plugins::Plugins,
@@ -165,6 +168,7 @@ impl Panels {
             theme: "paper-white".into(),
             files: Files::default(),
             recordings: Default::default(),
+            snippets: Default::default(),
             tunnels: Default::default(),
             agent: agent::Agent::default(),
             plugins: plugins::Plugins::default(),
@@ -198,6 +202,9 @@ impl Panels {
         if page != Page::Tunnels {
             self.tunnels.hide();
         }
+        if page != Page::Snippets {
+            self.snippets.hide();
+        }
         self.page = page;
         self.theme = theme.to_string();
         settings::input_colors(theme, cx);
@@ -226,6 +233,7 @@ impl Panels {
         self.plugins.cancel_review();
         self.recordings.hide();
         self.tunnels.hide();
+        self.snippets.hide();
         cx.emit(PanelEvent::Close);
     }
 }
@@ -239,6 +247,10 @@ impl Render for Panels {
         let p = palette(&self.theme);
         let (title, body) = match self.page {
             Page::Recordings => ("Recordings", self.recordings_view(p, cx).into_any_element()),
+            Page::Snippets => (
+                "Command snippets",
+                self.snippet_view(window, p, cx).into_any_element(),
+            ),
             Page::Tunnels => ("SSH Tunnels", self.tunnel_view(p, cx).into_any_element()),
             Page::Agent => (
                 "Agent · SSH output",
