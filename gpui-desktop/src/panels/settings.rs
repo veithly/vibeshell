@@ -734,7 +734,7 @@ mod tests {
 
     #[gpui::test]
     fn settings_review_and_forget_only_the_displayed_key(cx: &mut TestAppContext) {
-        use vibeshell_native_core::{Backend, platform, ssh::FingerprintStore};
+        use vibeshell_native_core::{Backend, ssh::FingerprintStore};
         let dir = std::env::temp_dir().join(format!(
             "vibeshell-keys-{}-{}",
             std::process::id(),
@@ -746,7 +746,7 @@ mod tests {
         std::fs::create_dir(&dir).unwrap();
         {
             let backend = Backend::open_at(&dir).unwrap();
-            let store = FingerprintStore::new_at(platform::fingerprint_path(&dir)).unwrap();
+            let store = FingerprintStore::new_at(dir.join("ssh_fingerprints.json")).unwrap();
             let original = store
                 .save("fixture.invalid", 22, "test-key-a", "ssh-ed25519", None)
                 .unwrap();
@@ -776,7 +776,7 @@ mod tests {
             click(cx, "forget-host-0");
             click(cx, "forget-host-confirm");
             assert!(backend.trusted_hosts().unwrap().is_empty());
-            panel.update(cx, |panel, _| panel.settings.hosts.backend = None);
+            panel.update(cx, |panel, _| panel.settings.hosts = Default::default());
         }
         std::fs::remove_dir_all(dir).unwrap();
     }
