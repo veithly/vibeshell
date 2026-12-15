@@ -1,0 +1,90 @@
+//! The Files panel and document loader must agree before treating any bytes
+//! as editable text. An all-ASCII PDF, for example, passes UTF-8 validation.
+use std::path::Path;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum FileKind {
+    Text,
+    Raster,
+    Zip,
+    Tar,
+    TarGz,
+    Wave,
+    Unsupported,
+}
+
+impl FileKind {
+    pub(crate) const NO_VIEWER: &str = "This file format has no native viewer yet.";
+
+    pub(crate) fn for_path(path: &Path) -> Self {
+        Self::named(&path.file_name().unwrap_or_default().to_string_lossy())
+    }
+
+    /// A backslash can be part of the SFTP leaf even on a Windows client.
+    pub(crate) fn for_remote(path: &str) -> Self {
+        Self::named(path.rsplit('/').next().unwrap_or(path))
+    }
+
+    pub(crate) fn named(name: &str) -> Self {
+        let name = name.to_ascii_lowercase();
+        match name.rsplit_once('.').map_or("", |(_, ext)| ext) {
+            "png" | "jpg" | "jpeg" | "gif" | "webp" | "bmp" => Self::Raster,
+            "zip" => Self::Zip,
+            "tar" => Self::Tar,
+            "tgz" => Self::TarGz,
+            "gz" if name.ends_with(".tar.gz") => Self::TarGz,
+            "wav" | "wave" => Self::Wave,
+            // Binary media and containers recognized by the old workspace,
+            // including formats without a GPUI decoder. Never edit as source.
+            "pdf" | "mp3" | "mp4" | "mov" | "mkv" | "ogg" | "webm" | "m4a" | "flac" | "avi"
+            | "aac" | "3gp" | "m4v" | "oga" | "ogv" | "opus" | "avif" | "ico" | "tbz2" | "txz"
+            | "gz" | "bz2" | "xz" | "7z" | "rar" => Self::Unsupported,
+            // SVG stays editable source. Unknown extensions must still pass
+            // the usual size, NUL and UTF-8 checks.
+            _ => Self::Text,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn binary_routes_are_case_insensitive_and_leaf_only() {
+        assert_eq!(FileKind::for_remote("/fixture/a.PDF\\"), FileKind::Text);
+        assert_eq!(
+            FileKind::for_remote("/fixture/a\\b.PDF"),
+            FileKind::Unsupported
+        );
+        for (kind, names) in [
+            (
+                FileKind::Raster,
+                &["a.PnG", "a.jpg", "a.JPEG", "a.gif", "a.WeBp", "a.bmp"][..],
+            ),
+            (FileKind::Zip, &["a.ZIP"]),
+            (FileKind::Tar, &["a.Tar"]),
+            (FileKind::TarGz, &["a.tGz", "a.TAR.gZ"]),
+            (FileKind::Wave, &["a.WAV", "a.wave"]),
+            (
+                FileKind::Unsupported,
+                &[
+                    ".PDF", "a.Mp4", "a.AVIF", "a.Opus", "a.GZ", "a.tar.xz", "a.7Z",
+                ],
+            ),
+            (
+                FileKind::Text,
+                &["a.SvG", "README", "a.pdf.txt", "a.mp4.rs", "a.mdx", ".env"],
+            ),
+        ] {
+            for name in names {
+                assert_eq!(FileKind::named(name), kind, "{name}");
+                assert_eq!(
+                    FileKind::for_path(&Path::new("folder.pdf").join(name)),
+                    kind,
+                    "{name}"
+                );
+            }
+        }
+    }
+}

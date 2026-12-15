@@ -1,5 +1,8 @@
 //! Local document I/O. Never use an SSH target or execute file contents.
-use super::preview::{self, Loaded};
+use super::{
+    FileKind,
+    preview::{self, Loaded},
+};
 use std::{
     fs::{self, File},
     io::{Read, Write},
@@ -66,6 +69,15 @@ pub(super) fn load(paths: Vec<PathBuf>, mut open: Vec<PathBuf>, used: usize) -> 
     let mut error = None;
     for requested in paths.into_iter().take(MAX_TABS) {
         let result = canonical(&requested).and_then(|path| {
+            let requested_kind = FileKind::for_path(&requested);
+            let kind = FileKind::for_path(&path);
+            if kind == FileKind::Unsupported || requested_kind == FileKind::Unsupported {
+                return Err(FileKind::NO_VIEWER.into());
+            }
+            // A binary-named alias must not select a writable text editor.
+            if requested_kind != FileKind::Text && kind == FileKind::Text {
+                return Err("The selected preview resolves to a text file.".into());
+            }
             if open.contains(&path) {
                 files.push((path, None));
                 return Ok(());
@@ -153,6 +165,31 @@ mod tests {
         }
         assert!(canonical(dir.path()).is_err());
         assert!(canonical(Path::new("relative")).is_err());
+    }
+
+    #[test]
+    fn binary_routes_preflight_unsupported_and_preserve_svg_source() {
+        let dir = tempfile::tempdir().unwrap();
+        let video = dir.path().join("large.Mp4");
+        File::create(&video)
+            .unwrap()
+            .set_len(preview::INPUT_LIMIT as u64 + 1)
+            .unwrap();
+        let svg = dir.path().join("icon.SvG");
+        fs::write(&svg, "<svg/>").unwrap();
+        let batch = load(vec![video, svg.clone()], vec![], 0);
+        assert!(batch.error.unwrap().contains(FileKind::NO_VIEWER));
+        assert_eq!(batch.files.len(), 1);
+        let loaded = batch.files[0].1.as_ref().unwrap();
+        assert_eq!(loaded.text, "<svg/>");
+        assert!(loaded.preview.has_editor());
+
+        #[cfg(unix)]
+        {
+            let alias = dir.path().join("not-an-image.png");
+            std::os::unix::fs::symlink(&svg, &alias).unwrap();
+            assert!(load(vec![alias], vec![], 0).files.is_empty());
+        }
     }
 
     #[test]

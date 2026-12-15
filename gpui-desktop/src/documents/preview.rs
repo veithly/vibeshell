@@ -6,7 +6,8 @@ mod raster_animation;
 mod wave;
 
 use super::{
-    Context, Div, Document, Entity, PageId, Palette, Path, Window, Workspace, button, div, px,
+    Context, Div, Document, Entity, FileKind, PageId, Palette, Path, Window, Workspace, button,
+    div, px,
 };
 use archive::Archive;
 use gpui::{ImageSource, RenderImage, prelude::*, uniform_list};
@@ -53,26 +54,21 @@ pub(super) fn text(path: &Path, text: String) -> Loaded {
 }
 
 pub(super) fn from_bytes(path: &Path, bytes: Vec<u8>) -> Result<Loaded, String> {
+    decode(path, FileKind::for_path(path), bytes)
+}
+
+pub(super) fn decode(path: &Path, kind: FileKind, bytes: Vec<u8>) -> Result<Loaded, String> {
     if bytes.len() > INPUT_LIMIT {
         return Err("Preview input exceeds 16 MiB.".into());
     }
-    let name = path
-        .file_name()
-        .unwrap_or_default()
-        .to_string_lossy()
-        .to_ascii_lowercase();
-    let extension = name.rsplit_once('.').map_or("", |(_, ext)| ext);
-    let preview = match extension {
-        "png" | "jpg" | "jpeg" | "gif" | "webp" | "bmp" => Preview::Raster(Raster::decode(&bytes)?),
-        "zip" => Preview::Archive(archive::zip(&bytes)?),
-        "tar" => Preview::Archive(archive::tar(&bytes)?),
-        "tgz" => Preview::Archive(archive::tgz(&bytes)?),
-        "gz" if name.ends_with(".tar.gz") => Preview::Archive(archive::tgz(&bytes)?),
-        "wav" | "wave" => Preview::Wave(wave::Wave::decode(&bytes)?),
-        "pdf" | "mp3" | "mp4" | "mov" | "mkv" | "ogg" | "webm" | "m4a" | "flac" | "avi" | "aac" => {
-            return Err("This media format has no native viewer yet.".into());
-        }
-        _ => return Ok(text(path, super::io::utf8(bytes)?)),
+    let preview = match kind {
+        FileKind::Raster => Preview::Raster(Raster::decode(&bytes)?),
+        FileKind::Zip => Preview::Archive(archive::zip(&bytes)?),
+        FileKind::Tar => Preview::Archive(archive::tar(&bytes)?),
+        FileKind::TarGz => Preview::Archive(archive::tgz(&bytes)?),
+        FileKind::Wave => Preview::Wave(wave::Wave::decode(&bytes)?),
+        FileKind::Unsupported => return Err(FileKind::NO_VIEWER.into()),
+        FileKind::Text => return Ok(text(path, super::io::utf8(bytes)?)),
     };
     Ok(Loaded {
         text: String::new(),

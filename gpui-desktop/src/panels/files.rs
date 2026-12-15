@@ -1,7 +1,7 @@
 //! The browser and editor share the same session-bound queue. No fallback
 //! to a local file operation is ever attempted on a remote error.
 use super::{Panels, button, field, input, paths, row};
-use crate::theme::Palette;
+use crate::{documents::FileKind, theme::Palette};
 use directories::UserDirs;
 use gpui::{
     ClipboardItem, Context, Div, Entity, ExternalPaths, Focusable, PathPromptOptions, Role, Window,
@@ -74,6 +74,14 @@ impl Files {
             return None;
         }
         self.entries.get(*self.selected.first()?)
+    }
+
+    fn matches_row(&self, generation: u64, index: usize, path: &str, is_dir: bool) -> bool {
+        self.generation == generation
+            && self
+                .entries
+                .get(index)
+                .is_some_and(|e| e.path == path && e.is_dir == is_dir)
     }
 
     pub(super) fn busy(&self) -> bool {
@@ -237,12 +245,52 @@ impl Panels {
         });
     }
 
-    fn open(&mut self, cx: &mut Context<Self>) {
+    fn open_file_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let (Some(entry), Some(queue)) = (self.files.selected(), self.files.session.clone()) else {
+            return;
+        };
+        if !self.files.ready() || self.files.document.is_some() || entry.is_dir {
+            return;
+        }
+        if FileKind::named(&entry.name) == FileKind::Unsupported {
+            return self.fail(FileKind::NO_VIEWER, cx);
+        }
+        let generation = self.files.generation;
+        let session_id = self.files.id.clone();
+        let path = entry.path.clone();
+        let panel = cx.entity();
+        window.defer(cx, move |window, cx| {
+            // Refresh clears selection without necessarily changing sessions.
+            // Do not apply a deferred click to another row or a new queue.
+            let files = &panel.read(cx).files;
+            if !files.ready()
+                || files.document.is_some()
+                || files.generation != generation
+                || files.id != session_id
+                || files.selected().is_none_or(|e| e.is_dir || e.path != path)
+            {
+                return;
+            }
+            if let Some(workspace) = window.root::<crate::Workspace>().flatten() {
+                workspace.update(cx, |s, cx| {
+                    s.open_panel_document(panel, session_id, path, queue, window, cx)
+                });
+            }
+        });
+    }
+
+    fn open(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.files.ready() || self.files.document.is_some() {
+            return;
+        }
         let Some(entry) = self.files.selected() else {
             return;
         };
         if entry.is_dir {
             return self.list(entry.path.clone(), cx);
+        }
+        if FileKind::named(&entry.name) != FileKind::Text {
+            return self.open_file_tab(window, cx);
         }
         if entry.size > paths::MAX_EDIT_BYTES as u64 {
             return self.fail("Editor limit: 1 MiB. Download this file instead.", cx);
@@ -748,39 +796,16 @@ impl Panels {
                         this.folder_picker(Direction::Download, cx)
                     }))
                 })
-                .child(
-                    button(
-                        cx,
-                        p,
-                        if entry.is_dir { "Open" } else { "Edit" },
-                        |this, _, cx| this.open(cx),
-                    )
-                    .text_color(p.accent),
+                .when(
+                    entry.is_dir || FileKind::named(&entry.name) == FileKind::Text,
+                    |bar| {
+                        let label = if entry.is_dir { "Open" } else { "Edit" };
+                        bar.child(button(cx, p, label, Self::open).text_color(p.accent))
+                    },
                 )
                 .when(!entry.is_dir, |bar| {
-                    bar.child(button(cx, p, "Open in tab", |this, w, cx| {
-                        let (Some(entry), Some(queue)) =
-                            (this.files.selected(), this.files.session.clone())
-                        else {
-                            return;
-                        };
-                        if !this.files.ready() || entry.is_dir {
-                            return;
-                        }
-                        let session_id = this.files.id.clone();
-                        let path = entry.path.clone();
-                        let panel = cx.entity();
-                        w.defer(cx, move |window, cx| {
-                            if let Some(workspace) = window.root::<crate::Workspace>().flatten() {
-                                workspace.update(cx, |s, cx| {
-                                    s.open_panel_document(
-                                        panel, session_id, path, queue, window, cx,
-                                    )
-                                });
-                            }
-                        });
-                    }))
-                    .child(button(cx, p, "Download", |this, _, cx| this.download(cx)))
+                    bar.child(button(cx, p, "Open in tab", Self::open_file_tab))
+                        .child(button(cx, p, "Download", |this, _, cx| this.download(cx)))
                 })
                 .child(button(cx, p, "Rename", |this, w, cx| {
                     if let Some(entry) = this.files.selected().cloned() {
@@ -866,6 +891,9 @@ impl Panels {
                             .filter_map(|row| {
                                 let index = *visible.get(row)?;
                                 let entry = this.files.entries.get(index)?;
+                                let generation = this.files.generation;
+                                let path = entry.path.clone();
+                                let is_dir = entry.is_dir;
                                 let mode = entry
                                     .permissions
                                     .map(|mode| format!("{:04o}", mode & 0o7777))
@@ -877,7 +905,7 @@ impl Panels {
                                 };
                                 Some(
                                     div()
-                                        .id(("file", index))
+                                        .id(format!("file-{generation}-{index}-{is_dir}-{path}"))
                                         .debug_selector(move || format!("files-row-{index}"))
                                         .w_full()
                                         .h(px(29.))
@@ -908,8 +936,12 @@ impl Panels {
                                         .child(div().w(px(78.)).text_color(p.fg_dark).child(size))
                                         .child(div().w(px(48.)).text_color(p.fg_dark).child(mode))
                                         .on_click(cx.listener(
-                                            move |this, event: &gpui::ClickEvent, _, cx| {
-                                                if this.files.ready() {
+                                            move |this, event: &gpui::ClickEvent, window, cx| {
+                                                if this.files.ready()
+                                                    && this.files.matches_row(
+                                                        generation, index, &path, is_dir,
+                                                    )
+                                                {
                                                     let modifiers = event.modifiers();
                                                     let toggle =
                                                         modifiers.platform || modifiers.control;
@@ -928,7 +960,7 @@ impl Panels {
                                                     }
                                                     this.files.notice = None;
                                                     if same && event.click_count() == 2 {
-                                                        this.open(cx);
+                                                        this.open(window, cx);
                                                     }
                                                     cx.notify();
                                                 }
@@ -993,6 +1025,9 @@ impl Panels {
         body
     }
 }
+
+#[cfg(all(test, feature = "ui-tests", debug_assertions))]
+mod open_tests;
 
 #[cfg(all(test, feature = "ui-tests"))]
 mod tests {

@@ -2,9 +2,11 @@
 //! keyboard navigation with sessions, not their transports or snapshot.
 mod draft;
 mod io;
+mod kind;
 mod preview;
 mod recovery;
 mod remote;
+pub(crate) use kind::FileKind;
 use remote::{Remote, SaveOutcome};
 
 #[derive(Clone, Copy, PartialEq, Eq)]

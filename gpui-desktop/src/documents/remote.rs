@@ -1,7 +1,7 @@
 //! Documents opened from Files keep the exact originating SSH session and
 //! its serialized queue. A disconnect never falls through to a local path or
 //! silently rebinds the document to another connection to the same profile.
-use super::{Document, Documents, Workspace, io, preview};
+use super::{Document, Documents, FileKind, Workspace, io, preview};
 use crate::panels::{Page, Panels};
 use gpui::{App, AppContext, Context, Entity, Window};
 use std::{
@@ -169,6 +169,12 @@ impl Workspace {
             cx.notify();
             return;
         }
+        let kind = FileKind::for_remote(&path);
+        if kind == FileKind::Unsupported {
+            self.notice = Some(FileKind::NO_VIEWER.into());
+            cx.notify();
+            return;
+        }
         let remote = Remote {
             profile: profile.clone(),
             title: session.title.clone(),
@@ -199,7 +205,7 @@ impl Workspace {
                     if bytes.len() <= crate::panels::paths::MAX_EDIT_BYTES =>
                 {
                     let path = PathBuf::from(&remote.path);
-                    cx.background_spawn(async move { preview::from_bytes(&path, bytes) })
+                    cx.background_spawn(async move { preview::decode(&path, kind, bytes) })
                         .await
                 }
                 Ok(Response::Data(_)) => Err("Remote previews are limited to 1 MiB.".into()),
