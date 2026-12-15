@@ -8,7 +8,7 @@ use crate::{
 use gpui::{App, Context, Entity, KeyDownEvent, WeakEntity, Window, div, prelude::*, px};
 use gpui_base::input::{InputEvent, InputState};
 use std::time::Duration;
-use vibeshell_native_core::{Backend, Target};
+use vibeshell_native_core::{Backend, Target, session::manager::PostLogin};
 
 impl Workspace {
     pub(crate) fn new(
@@ -217,7 +217,7 @@ impl Workspace {
             if !groups.iter().any(|g| g.root().contains(id)) {
                 groups.push(single(id));
             }
-            let session = Session::open(title, target, &self.backend, window, cx)?;
+            let session = Session::open(title, target, &self.backend, PostLogin::Skip, window, cx)?;
             tabs.push(Self::make_tab(id, session, cx));
         }
         self.tabs = tabs;
@@ -241,7 +241,14 @@ impl Workspace {
             cx.notify();
             return;
         }
-        match Session::open(title, target, &self.backend, window, cx) {
+        match Session::open(
+            title,
+            target,
+            &self.backend,
+            PostLogin::RunConfigured,
+            window,
+            cx,
+        ) {
             Ok(session) => {
                 let mut id = self.next_id;
                 while self.tabs.iter().any(|t| t.id == id) || self.detached.contains_key(&id) {
@@ -273,6 +280,7 @@ impl Workspace {
             session.title.clone(),
             session.target.clone(),
             &self.backend,
+            PostLogin::RunConfigured,
             window,
             cx,
         ) {

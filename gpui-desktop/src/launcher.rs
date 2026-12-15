@@ -332,7 +332,7 @@ impl Workspace {
             Dialog::Restore=>{
                 let saved=self.restore.as_ref().expect("restore shown only with saved tabs");
                 let ssh=saved.tabs.iter().filter(|t|t.profile_id.is_some()).count();
-                ("Restore your workspace?",format!("Open {} new local shells and reconnect {ssh} saved SSH sessions? Previous programs will not be restarted.",saved.tabs.len()-ssh),"Restore","Start empty")
+                ("Restore your workspace?",format!("Open {} new local shells and reconnect {ssh} saved SSH sessions? Saved post-login commands will be skipped.",saved.tabs.len()-ssh),"Restore","Start empty")
             }
             Dialog::Close(id)=>{
                 let title=self.tabs.iter().find(|t|t.id==id).map(|t|t.session.read(cx).title.as_str()).unwrap_or("Terminal");

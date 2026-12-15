@@ -3,7 +3,7 @@
 //! existing SessionManager. No server socket or auto-approval is enabled here.
 
 use crate::local_shell::{LocalShellManager, LocalShellSession, LocalShellState};
-use crate::session::{Session, SessionState};
+use crate::session::{manager::PostLogin, Session, SessionState};
 use crate::ssh::{client::HostKeyError, FingerprintStore, HostKeyRejection, PtyConfig};
 use crate::{
     network, platform, services, storage::Server, AddServerSpec, Database, SessionManager,
@@ -66,6 +66,8 @@ pub enum BackendEvent {
         id: String,
     },
     Output(Vec<u8>),
+    /// The PTY is still live. Notify the user outside its byte stream.
+    OutputLagged(u64),
     HostKey {
         host: String,
         port: u16,
@@ -138,9 +140,19 @@ impl Backend {
     }
 
     pub fn launch(&self, target: Target, cols: u16, rows: u16) -> Result<Terminal, String> {
+        self.launch_with_policy(target, cols, rows, PostLogin::RunConfigured)
+    }
+
+    pub fn launch_with_policy(
+        &self,
+        target: Target,
+        cols: u16,
+        rows: u16,
+        post_login: PostLogin,
+    ) -> Result<Terminal, String> {
         let launch = match target {
             Target::Local => Launch::Local(self.local.clone()),
-            Target::Saved(id) => Launch::Saved(self.clone(), id),
+            Target::Saved(id) => Launch::Saved(self.clone(), id, post_login),
         };
         Terminal::start(launch, cols, rows)
     }
@@ -149,6 +161,7 @@ impl Backend {
         &self,
         profile_id: &str,
         pty: PtyConfig,
+        post_login: PostLogin,
         ui: &Ui,
     ) -> anyhow::Result<Arc<Session>> {
         let profile = self
@@ -175,7 +188,7 @@ impl Backend {
             );
             match self
                 .sessions
-                .create_saved(&profile.name, Some(pty.clone()))
+                .create_saved_with_policy(&profile.name, Some(pty.clone()), post_login)
                 .await
             {
                 Ok(session) => return Ok(session),
@@ -254,7 +267,7 @@ pub struct Terminal {
 
 enum Launch {
     Local(Arc<LocalShellManager>),
-    Saved(Backend, String),
+    Saved(Backend, String, PostLogin),
 }
 enum Live {
     Local(Arc<LocalShellManager>, Arc<LocalShellSession>),
@@ -372,15 +385,17 @@ impl Launch {
                 session.attach();
                 Ok(Live::Local(manager, session))
             }
-            Self::Saved(backend, id) => {
+            Self::Saved(backend, id, post_login) => {
                 let pty = PtyConfig {
                     cols: cols.into(),
                     rows: rows.into(),
                     ..PtyConfig::default()
                 };
-                let session =
-                    network::with_database(backend.db.clone(), backend.connect(&id, pty, ui))
-                        .await?;
+                let session = network::with_database(
+                    backend.db.clone(),
+                    backend.connect(&id, pty, post_login, ui),
+                )
+                .await?;
                 session.attach().await;
                 Ok(Live::Remote(backend.sessions, session))
             }
@@ -412,13 +427,23 @@ impl Live {
             ui.emit(BackendEvent::Output(data)).await?;
         }
         let mut heartbeat = tokio::time::interval(Duration::from_millis(250));
+        let mut skipped = 0u64;
         loop {
             tokio::select! {
                 bytes = output.recv() => match bytes {
-                    Ok(data) => ui.emit(BackendEvent::Output(data)).await?,
+                    Ok(data) => {
+                        // Coalesce consecutive lag notifications; a full UI queue
+                        // must not turn output loss into a session teardown.
+                        if skipped > 0 {
+                            ui.emit(BackendEvent::OutputLagged(skipped)).await?;
+                            skipped = 0;
+                        }
+                        ui.emit(BackendEvent::Output(data)).await?;
+                    }
                     Err(broadcast::error::RecvError::Closed) => return Ok(()),
-                    Err(broadcast::error::RecvError::Lagged(n)) =>
-                        anyhow::bail!("Terminal output exceeded its buffer ({n} chunks lost)"),
+                    Err(broadcast::error::RecvError::Lagged(n)) => {
+                        skipped = skipped.saturating_add(n);
+                    }
                 },
                 input = ui.input.recv() => match (self,input) {
                     (_,None) => return Ok(()),

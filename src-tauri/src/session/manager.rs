@@ -10,6 +10,14 @@ use crate::ssh::{FingerprintStore, HostKeyCheck, PtyConfig, SshClient};
 use crate::storage::{Database, Server};
 use crate::teleport::TeleportTarget;
 
+/// Restoring a layout is not consent to run a saved command. This is a
+/// per-connection choice, never a persisted edit to the server profile.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PostLogin {
+    RunConfigured,
+    Skip,
+}
+
 /// Credentials for SSH authentication
 #[derive(Debug, Clone)]
 pub enum SshCredential {
@@ -305,6 +313,16 @@ impl SessionManager {
         server_name: &str,
         pty: Option<PtyConfig>,
     ) -> Result<Arc<Session>> {
+        self.create_saved_with_policy(server_name, pty, PostLogin::RunConfigured)
+            .await
+    }
+
+    pub async fn create_saved_with_policy(
+        &self,
+        server_name: &str,
+        pty: Option<PtyConfig>,
+        post_login: PostLogin,
+    ) -> Result<Arc<Session>> {
         let credential = if self.is_teleport_server(server_name)? {
             SshCredential::Password(String::new())
         } else {
@@ -312,7 +330,7 @@ impl SessionManager {
                 .ok_or_else(|| anyhow!("No saved credentials for server '{server_name}'. Save credentials in VibeShell before connecting"))?;
             SshCredential::from_stored(stored)?
         };
-        self.create_with_credentials(server_name, credential, pty)
+        self.connect_with_policy(server_name, credential, pty, post_login)
             .await
     }
 
@@ -643,18 +661,38 @@ impl SessionManager {
         credential: SshCredential,
         pty_config: Option<PtyConfig>,
     ) -> Result<Arc<Session>> {
+        self.connect_with_policy(
+            server_name,
+            credential,
+            pty_config,
+            PostLogin::RunConfigured,
+        )
+        .await
+    }
+
+    async fn connect_with_policy(
+        &self,
+        server_name: &str,
+        credential: SshCredential,
+        pty_config: Option<PtyConfig>,
+        post_login: PostLogin,
+    ) -> Result<Arc<Session>> {
         info!(
             "[SessionManager] Creating session for server '{}'",
             server_name
         );
 
-        let server = self
+        let mut server = self
             .database
             .server_get_by_name(server_name)?
             .ok_or_else(|| {
                 error!("[SessionManager] Server not found: {}", server_name);
                 anyhow!("Server not found: {}", server_name)
             })?;
+        // Apply before branching into Teleport or SSH (including ProxyJump).
+        if post_login == PostLogin::Skip {
+            server.post_login_command = None;
+        }
 
         info!(
             "[SessionManager] Found server: {}@{}:{}",

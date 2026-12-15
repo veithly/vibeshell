@@ -206,6 +206,7 @@ fn local_pty_roundtrip(cx: &mut TestAppContext) {
                     break;
                 }
             }
+            BackendEvent::OutputLagged(n) => panic!("unexpected local PTY output loss: {n}"),
             BackendEvent::Closed => panic!("local PTY closed before echo"),
             BackendEvent::Error(error) => panic!("local PTY error: {error}"),
             BackendEvent::HostKey { .. } => panic!("unexpected remote connection"),

@@ -667,3 +667,123 @@ fn jump_and_target_have_independent_identity_auth_and_teardown() {
     );
     assert_eq!(target_auth.load(Ordering::SeqCst), 1);
 }
+
+#[test]
+fn workspace_restore_skips_login_command_but_explicit_launch_still_sends_it() {
+    use crate::session::manager::PostLogin;
+    use std::sync::mpsc::RecvTimeoutError;
+
+    let root = tempfile::tempdir().unwrap();
+    let backend = Backend::open_at(root.path()).unwrap();
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let (port, auth, _) = serve(&rt, None, None);
+    // This fixture only echoes bytes. No commands are run on a real machine.
+    let profile = backend
+        .add_profile(AddServerSpec {
+            name: "restore".into(),
+            host: "127.0.0.1".into(),
+            port,
+            username: "fixture".into(),
+            auth_type: "password".into(),
+            credential: Some(" test fixture ".into()),
+            post_login_command: Some("login-marker".into()),
+            ..Default::default()
+        })
+        .unwrap();
+    let target = Target::Saved(profile.id.clone());
+    // Exercise the first-contact retry, which must retain the restore policy.
+    let restored = backend
+        .launch_with_policy(target.clone(), 80, 24, PostLogin::Skip)
+        .unwrap();
+    assert!(matches!(next(&restored), BackendEvent::HostKey { .. }));
+    restored.trust(true).unwrap();
+    assert!(matches!(next(&restored), BackendEvent::Connected { .. }));
+    expect_output(&restored, b"pty:80x24");
+    // Normal SSH schedules its post-login write after 800 ms.
+    assert!(matches!(
+        restored.events.recv_timeout(Duration::from_millis(1500)),
+        Err(RecvTimeoutError::Timeout)
+    ));
+    restored.send(b"interactive".to_vec()).unwrap();
+    expect_output(&restored, b"interactive");
+    restored.close().unwrap();
+    assert!(matches!(next(&restored), BackendEvent::Closed));
+    assert_eq!(
+        backend
+            .database()
+            .server_get(&profile.id)
+            .unwrap()
+            .unwrap()
+            .post_login_command
+            .as_deref(),
+        Some("login-marker")
+    );
+    let explicit = backend.launch(target, 80, 24).unwrap();
+    assert!(matches!(next(&explicit), BackendEvent::Connected { .. }));
+    expect_output(&explicit, b"pty:80x24");
+    expect_output(&explicit, b"login-marker\n");
+    explicit.close().unwrap();
+    assert!(matches!(next(&explicit), BackendEvent::Closed));
+    assert_eq!(auth.load(Ordering::SeqCst), 2);
+}
+
+#[test]
+fn output_lag_reports_skipped_chunks_without_killing_the_session() {
+    let root = tempfile::tempdir().unwrap();
+    let backend = Backend::open_at(root.path()).unwrap();
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let (port, auth, _) = serve(&rt, None, None);
+    let profile = backend
+        .add_profile(AddServerSpec {
+            name: "backpressure".into(),
+            host: "127.0.0.1".into(),
+            port,
+            username: "fixture".into(),
+            auth_type: "password".into(),
+            credential: Some(" test fixture ".into()),
+            ..Default::default()
+        })
+        .unwrap();
+    let terminal = backend.launch(Target::Saved(profile.id), 80, 24).unwrap();
+    assert!(matches!(next(&terminal), BackendEvent::HostKey { .. }));
+    terminal.trust(true).unwrap();
+    let BackendEvent::Connected { id } = next(&terminal) else {
+        panic!("expected a connected terminal")
+    };
+    expect_output(&terminal, b"pty:80x24");
+    let session = rt.block_on(backend.sessions.get(&id)).unwrap();
+
+    // Stop reading UI events and overrun both the output broadcast ring
+    // and the bounded UI queue. Inject at the session publish boundary so
+    // SSH packet coalescing cannot change the test's chunk count.
+    const COUNT: u64 = 2048;
+    rt.block_on(async {
+        for _ in 0..COUNT {
+            session.publish_output(vec![b'x']).await;
+        }
+        session.publish_output(b"tail".to_vec()).await;
+    });
+    let mut skipped = 0;
+    let mut seen = 0;
+    loop {
+        match next(&terminal) {
+            BackendEvent::OutputLagged(n) => skipped += n,
+            BackendEvent::Output(bytes) if bytes == b"tail" => break,
+            BackendEvent::Output(bytes) if bytes == b"x" => seen += 1,
+            event => panic!("unexpected event while draining output: {event:?}"),
+        }
+    }
+    assert!(skipped > 0);
+    assert_eq!(seen + skipped, COUNT);
+    assert!(Arc::ptr_eq(
+        &session,
+        &rt.block_on(backend.sessions.get(&id)).unwrap()
+    ));
+    terminal.send(b"still-here".to_vec()).unwrap();
+    expect_output(&terminal, b"still-here");
+    terminal.resize(103, 37).unwrap();
+    expect_output(&terminal, b"size:103x37");
+    assert_eq!(auth.load(Ordering::SeqCst), 1);
+    terminal.close().unwrap();
+    assert!(matches!(next(&terminal), BackendEvent::Closed));
+}

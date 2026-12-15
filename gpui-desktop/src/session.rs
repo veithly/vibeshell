@@ -11,7 +11,9 @@ use gpui::{
     App, Context, Entity, FocusHandle, FontWeight, Task, Window, div, prelude::*, px, relative,
 };
 use std::{sync::mpsc::TryRecvError, time::Duration};
-use vibeshell_native_core::{Backend, BackendEvent, Target, Terminal as Transport};
+use vibeshell_native_core::{
+    Backend, BackendEvent, Target, Terminal as Transport, session::manager::PostLogin,
+};
 
 pub struct Session {
     pub target: Target,
@@ -23,6 +25,7 @@ pub struct Session {
     pub ended: bool,
     pub challenge: Option<String>,
     notice: Option<String>,
+    skipped_chunks: u64,
     focus: FocusHandle,
     transport: Transport,
     _poll: Task<()>,
@@ -33,13 +36,14 @@ impl Session {
         title: String,
         target: Target,
         backend: &Result<Backend, String>,
+        post_login: PostLogin,
         window: &mut Window,
         cx: &mut App,
     ) -> Result<Entity<Self>, String> {
         let terminal = cx.new(Terminal::new);
         let (cols, rows) = terminal.read(cx).dimensions();
         let transport = match backend {
-            Ok(backend) => backend.launch(target.clone(), cols, rows)?,
+            Ok(backend) => backend.launch_with_policy(target.clone(), cols, rows, post_login)?,
             Err(_) if target == Target::Local => Transport::local(cols, rows)?,
             Err(err) => return Err(err.clone()),
         };
@@ -104,6 +108,7 @@ impl Session {
                 ended: false,
                 challenge: None,
                 notice: None,
+                skipped_chunks: 0,
                 focus: cx.focus_handle(),
                 panel: None,
                 _poll: poll,
@@ -204,6 +209,10 @@ impl Session {
                         break;
                     }
                 }
+                Ok(BackendEvent::OutputLagged(count)) => {
+                    self.skipped_chunks = self.skipped_chunks.saturating_add(count);
+                    cx.notify();
+                }
                 Ok(BackendEvent::HostKey {
                     host,
                     port,
@@ -255,6 +264,11 @@ impl Render for Session {
                 Some("Session closed".into())
             } else if self.connected.is_none() {
                 Some("Connecting…".into())
+            } else if self.skipped_chunks > 0 {
+                Some(format!(
+                    "Output skipped ({} chunks). Display may be incomplete.",
+                    self.skipped_chunks
+                ))
             } else {
                 None
             }
