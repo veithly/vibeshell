@@ -86,6 +86,7 @@ impl Workspace {
         cx.observe_window_visibility(window, |this, visibility, _, cx| {
             if !visibility.is_visible() {
                 this.suspend_hidden_plugins(true, cx);
+                this.revoke_obscured_agent_links(true, cx);
             }
         })
         .detach();
@@ -528,7 +529,22 @@ impl Workspace {
     pub(crate) fn cancel_pending_insertion(&self, cx: &mut Context<Self>) {
         if let Some(session) = self.current() {
             let panel = session.read(cx).panels.clone();
-            panel.update(cx, |p, cx| p.cancel_snippet_review(cx));
+            panel.update(cx, |p, cx| {
+                p.revoke_agent_link(cx);
+                p.cancel_snippet_review(cx);
+            });
+        }
+    }
+
+    fn revoke_obscured_agent_links(&self, hidden: bool, cx: &mut App) {
+        for tab in &self.tabs {
+            if !hidden && self.dialog.is_none() && self.active == Some(tab.id) {
+                continue;
+            }
+            let panel = tab.session.read(cx).panels.clone();
+            if panel.read(cx).has_agent_link() {
+                panel.update(cx, |p, cx| p.revoke_agent_link(cx));
+            }
         }
     }
 
@@ -660,6 +676,9 @@ impl Render for Workspace {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let p = palette(&cx.global::<Theme>().0);
         self.suspend_hidden_plugins(false, cx);
+        // A split can still render its inactive session; a modal can render
+        // the review behind its backdrop. Neither counts as a visible review.
+        self.revoke_obscured_agent_links(!window.is_visible(), cx);
         let mut frame = chrome::frame(cx)
             .track_focus(&self.focus)
             .text_size(px(14.))

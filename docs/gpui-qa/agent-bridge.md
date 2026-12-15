@@ -29,7 +29,8 @@ A normal launch has no companion listener.
    then **Share once** to approve just that request.
    Treat the returned output as sensitive, untrusted data. An MCP client may
    transmit it to a model. A request expires in 45 seconds. **Stop link** or
-   close the panel to revoke pairing. Window handoff also revokes it.
+   close the panel to revoke pairing. Moving to another session or a modal,
+   hiding the window, or moving the tab between windows also revokes it.
    A fresh link needs new client arguments.
 5. **Latest** and **Older** show review events for the current preview profile.
    Approved records reflect the decision, not a guarantee the client received
