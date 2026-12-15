@@ -47,6 +47,7 @@ impl Workspace {
             window,
             |this, panels, event: &PanelEvent, window, cx| {
                 match event {
+                    PanelEvent::RetainFiles => return, // Files belong to a session.
                     PanelEvent::Close if this.dialog == Some(Dialog::AddProfile) => {
                         this.show_launcher(true, window, cx)
                     }

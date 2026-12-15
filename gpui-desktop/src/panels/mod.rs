@@ -42,6 +42,7 @@ pub enum Page {
 // Never derive Debug: AddProfile may carry credentials.
 pub enum PanelEvent {
     Close,
+    RetainFiles,
     AddProfile(AddServerSpec),
 }
 
@@ -221,8 +222,11 @@ impl Panels {
             return;
         }
         if self.files.busy() || self.files.dirty() {
-            self.recordings.hide();
-            self.page = Page::Files;
+            // A pending picker, transfer or dirty editor owns this panel.
+            // Revoke every unrelated review and keep the Session's visible
+            // page in sync so a theme change/handoff cannot restore it.
+            self.show(Page::Files, &self.theme.clone(), cx);
+            cx.emit(PanelEvent::RetainFiles);
             // While a transfer is running the panel owns its cancel button.
             // Don't turn Close into an implicit cancel or lose its result.
             self.request_discard(cx);

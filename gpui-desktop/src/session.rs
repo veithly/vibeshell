@@ -70,13 +70,12 @@ impl Session {
                 }
             })
             .detach();
-            // Keep the toolbar's REC indicator in sync even when the panel closes.
-            cx.observe(&panels, |_, _, cx| cx.notify()).detach();
             cx.subscribe_in(
                 &panels,
                 window,
                 |this, _, event: &PanelEvent, window, cx| {
                     match event {
+                        PanelEvent::RetainFiles => this.panel = Some(Page::Files),
                         PanelEvent::Close => {
                             this.panel = None;
                             this.focus_terminal(window, cx);
@@ -90,7 +89,8 @@ impl Session {
             .detach();
             let mut previous = None;
             cx.observe(&panels, move |_, panel, cx| {
-                let geometry = panel.read(cx).performance_geometry();
+                let panel = panel.read(cx);
+                let geometry = Some((panel.performance_geometry(), panel.is_recording()));
                 if previous != geometry {
                     previous = geometry;
                     cx.notify();

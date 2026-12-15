@@ -74,8 +74,22 @@ fn confirm_and_download_batches_on_one_session(cx: &mut TestAppContext) {
     let choose = |cx: &mut VisualTestContext| {
         click(cx, "Upload");
         assert!(cx.read_entity(&session, |s, cx| s.dirty(cx)));
+        // Keep a pending picker, visit another action, then Close. Returning
+        // to Files must discard that action as well as its visual review.
+        click(cx, "toolbar-Recordings");
+        click(cx, "Record SSH output");
+        assert!(cx.debug_bounds("Start recording").is_some());
         click(cx, "Close");
         assert!(cx.read_entity(&session, |s, _| s.panel == Some(panels::Page::Files)));
+        assert!(cx.debug_bounds("Start recording").is_none());
+        assert!(
+            fixture
+                .backend
+                .database()
+                .recording_list(None)
+                .unwrap()
+                .is_empty()
+        );
         cx.simulate_path_prompt_response(|opts| {
             assert!(opts.files && opts.multiple && !opts.directories);
             Some(vec![a.clone(), b.clone()])
