@@ -229,6 +229,16 @@ impl Session {
         cx.notify();
     }
 
+    pub(crate) fn hide_recordings_for_handoff(&mut self, cx: &mut Context<Self>) {
+        if self.panel == Some(Page::Recordings) {
+            // Never transfer a transcript or pending start/delete confirmation.
+            // The capture itself and its REC indicator remain session-owned.
+            self.panels.update(cx, |p, _| p.hide_recording_review());
+            self.panel = None;
+            cx.notify();
+        }
+    }
+
     pub fn dirty(&self, cx: &App) -> bool {
         self.panels.read(cx).is_dirty()
     }

@@ -206,6 +206,7 @@ impl Panels {
             return;
         }
         if self.files.busy() || self.files.dirty() {
+            self.recordings.hide();
             self.page = Page::Files;
             // While a transfer is running the panel owns its cancel button.
             // Don't turn Close into an implicit cancel or lose its result.

@@ -3,7 +3,10 @@
 use super::{Panels, button, row};
 use crate::theme::Palette;
 use gpui::{Context, Div, div, prelude::*, px};
-use std::{sync::mpsc::TryRecvError, time::Duration};
+use std::{
+    sync::{Arc, mpsc::TryRecvError},
+    time::Duration,
+};
 use vibeshell_native_core::{Backend, RecordingAction as Action, RecordingPanel, TRANSCRIPT_BYTES};
 
 #[derive(Default)]
@@ -16,10 +19,13 @@ pub(super) struct Recordings {
     busy: bool,
     changing: bool,
     transcript: Option<String>,
+    // A delayed file read may complete after a closed panel has been reopened.
+    view_generation: Arc<()>,
 }
 
 impl Recordings {
     pub(super) fn hide(&mut self) {
+        self.view_generation = Arc::new(());
         self.review = None;
         self.transcript = None;
     }
@@ -57,6 +63,10 @@ impl Panels {
         self.recording(Action::List, cx);
     }
 
+    pub(crate) fn hide_recording_review(&mut self) {
+        self.recordings.hide();
+    }
+
     pub fn recording_disconnected(&mut self, cx: &mut Context<Self>) {
         self.recordings = Recordings::default();
         cx.notify();
@@ -87,6 +97,7 @@ impl Panels {
         };
         s.panel.error = None;
         s.hide();
+        let generation = s.view_generation.clone();
         s.busy = true;
         s.changing = changing;
         cx.notify();
@@ -111,7 +122,9 @@ impl Panels {
                 s.changing = false;
                 if let Some(mut panel) = result {
                     let output = panel.output.take();
-                    if this.page == super::Page::Recordings {
+                    if this.page == super::Page::Recordings
+                        && Arc::ptr_eq(&generation, &s.view_generation)
+                    {
                         s.transcript = output.as_deref().map(transcript);
                     }
                     s.panel = panel;

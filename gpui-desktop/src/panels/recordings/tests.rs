@@ -106,6 +106,24 @@ fn explicit_recording_and_review_on_existing_ssh_channel(cx: &mut TestAppContext
             .unwrap()
             .contains("QA_MARKER")
     );
+    // Dismiss a view before the foreground callback can run. Reopening the
+    // same owner must not display the result of the previous request.
+    cx.update(|_, cx| {
+        panel.update(cx, |p, cx| {
+            p.recording(Action::View(log.id.clone()), cx);
+            assert!(p.recordings.busy);
+            p.hide_recording_review();
+            p.set_recordings(
+                fixture.backend.clone(),
+                p.recordings.owner.clone(),
+                fixture.profile.name.clone(),
+                cx,
+            );
+        });
+    });
+    cx.run_until_parked();
+    wait(cx, "recording-view-0");
+    cx.read_entity(&panel, |p, _| assert!(p.recordings.transcript.is_none()));
     click(cx, "recording-view-0");
     wait(cx, "Back to recordings");
     cx.read_entity(&panel, |p, _| {

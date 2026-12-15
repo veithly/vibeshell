@@ -346,6 +346,9 @@ impl Workspace {
     }
 
     pub(crate) fn dismiss(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.dialog == Some(Dialog::Settings) {
+            self.panels.update(cx, |p, _| p.hide_recording_review());
+        }
         self.hide_drafts();
         self.dialog = None;
         self.notice = None;
