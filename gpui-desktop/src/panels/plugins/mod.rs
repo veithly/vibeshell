@@ -2,6 +2,8 @@
 //! browsing, installing and choosing an action never run a command.
 mod manifests;
 mod runner;
+#[cfg(all(test, feature = "ui-tests"))]
+mod tests;
 
 use super::{Panels, button, field, input, row};
 use crate::theme::Palette;
@@ -156,6 +158,7 @@ fn chip(
 ) -> Stateful<Div> {
     div()
         .id(id)
+        .debug_selector(|| format!("plugin-{}-{}", id.0, id.1))
         .role(Role::Button)
         .aria_label(label.clone())
         .px(px(8.))
@@ -288,6 +291,7 @@ impl Panels {
             pane = pane.child(
                 stack()
                     .id(("plugin", index))
+                    .debug_selector(|| format!("plugin-card-{}", m.id))
                     .role(Role::Button)
                     .aria_label(m.name.clone())
                     .p(px(12.))
@@ -326,13 +330,7 @@ impl Panels {
         pane
     }
 
-    fn plugin_details(
-        &mut self,
-        r: &PluginRecord,
-        window: &mut Window,
-        p: Palette,
-        cx: &mut Context<Self>,
-    ) -> Div {
+    fn plugin_details(&mut self, r: &PluginRecord, p: Palette, cx: &mut Context<Self>) -> Div {
         let m = &r.manifest;
         let mut pane = stack()
             .child(
@@ -445,7 +443,11 @@ impl Panels {
         if let Some(editor) = &self.plugins.preferences {
             return pane
                 .child("Preferences · JSON object, 16 KiB max. Do not enter secrets.")
-                .child(row().child(input(editor, p)))
+                .child(
+                    row()
+                        .debug_selector(|| "plugin-preferences".into())
+                        .child(input(editor, p)),
+                )
                 .child(
                     row()
                         .child(button(cx, p, "Cancel", |this, _, _| {
@@ -506,7 +508,6 @@ impl Panels {
                 pane.child(div().text_color(p.fg_dark).child(name))
             };
         }
-        let _ = window;
         pane
     }
 
@@ -553,7 +554,7 @@ impl Panels {
             if let Some(index) = self.plugins.action {
                 ("plugin-runner", self.action_view(&r, index, p, cx))
             } else {
-                ("plugin-details", self.plugin_details(&r, window, p, cx))
+                ("plugin-details", self.plugin_details(&r, p, cx))
             }
         } else {
             ("plugin-catalog", self.catalog(window, p, cx))

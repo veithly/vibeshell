@@ -418,6 +418,7 @@ impl Workspace {
         )
         .child(
             tool("Plugins", icon::PLUGINS, p)
+                .debug_selector(|| "plugin-toolbar".into())
                 .on_click(cx.listener(|s, _, w, cx| s.panel(Page::Plugins, w, cx))),
         )
         .child(

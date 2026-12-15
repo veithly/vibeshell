@@ -8134,6 +8134,7 @@ dependencies = [
  "gpui_platform",
  "serde",
  "serde_json",
+ "tempfile",
  "vibeshell-native-core",
  "vt100",
  "windows-version",

@@ -59,6 +59,7 @@ fn button(
 ) -> Stateful<Div> {
     div()
         .id(label)
+        .debug_selector(|| label.into())
         .role(Role::Button)
         .aria_label(label)
         .flex_none()
