@@ -1,7 +1,8 @@
-use super::{Palette, Position, Terminal};
+use super::{Palette, Position, Terminal, palette::readable_foreground};
 use gpui::{
     App, Bounds, Pixels, TextAlign, TextRun, UnderlineStyle, Window, fill, point, px, rgb, size,
 };
+use std::collections::HashMap;
 
 #[derive(Default, PartialEq, Clone, Copy)]
 struct Style {
@@ -16,14 +17,21 @@ struct Style {
 // Only the VT default background lets the pane material through. An
 // application may deliberately paint a solid color equal to the theme.
 fn cell_colors(cell: &vt100::Cell, p: Palette) -> (u32, Option<u32>) {
-    let fg = p.resolve(cell.fgcolor(), p.fg);
+    let fg = cell.fgcolor();
     let bg = cell.bgcolor();
     if cell.inverse() {
-        (p.resolve(bg, p.bg), Some(fg))
+        (
+            if bg == vt100::Color::Default {
+                p.bg
+            } else {
+                p.foreground(bg, cell.bold())
+            },
+            Some(p.resolve(fg, p.fg)),
+        )
     } else if bg == vt100::Color::Default {
-        (fg, None)
+        (p.foreground(fg, cell.bold()), None)
     } else {
-        (fg, Some(p.resolve(bg, p.bg)))
+        (p.foreground(fg, cell.bold()), Some(p.resolve(bg, p.bg)))
     }
 }
 
@@ -105,6 +113,7 @@ impl Terminal {
         let focused = self.focus.is_focused(window);
         let show_cursor =
             (!focused || self.cursor_visible) && !screen.hide_cursor() && screen.scrollback() == 0;
+        let mut contrast_cache = HashMap::new();
         let selected = self.selection.map(|(a, b)| a.min(b)..=a.max(b));
         // Batch neighboring ASCII cells with equal attributes. Anchor each
         // fallback/combined/wide glyph separately to avoid cumulative drift.
@@ -127,6 +136,13 @@ impl Terminal {
                 if show_cursor && focused && pos == cursor && self.cursor_style == "block" {
                     fg = p.bg;
                     bg = Some(p.accent);
+                } else if !cell.dim() && !cell.contents().is_empty() {
+                    // Dim SGR intentionally attenuates luminance. Leave it
+                    // subdued, and keep the configured block cursor colors.
+                    let reference = bg.unwrap_or(p.bg);
+                    fg = *contrast_cache
+                        .entry((fg, reference))
+                        .or_insert_with(|| readable_foreground(fg, reference));
                 }
                 let style = Style {
                     fg,
