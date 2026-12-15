@@ -115,6 +115,13 @@ impl Workspace {
 }
 
 impl Panels {
+    /// A moved terminal stays connected, but the previous window's review
+    /// and any secret-bearing profile form are not part of the terminal.
+    pub(crate) fn suspend_plugins_for_handoff(&mut self, cx: &mut Context<Self>) {
+        self.plugins.suspend();
+        cx.notify();
+    }
+
     // Review in the full sidebar rather than clipping a command in a
     // collapsed or short dock. Cancel, or run once, returns to the dock.
     pub(crate) fn performance_geometry(&self) -> Option<(Pixels, bool)> {

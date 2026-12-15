@@ -257,6 +257,13 @@ impl Session {
         }
     }
 
+    pub(crate) fn suspend_plugins_for_handoff(&mut self, cx: &mut Context<Self>) {
+        if self.panel == Some(Page::Plugins) {
+            self.panels
+                .update(cx, |p, cx| p.suspend_plugins_for_handoff(cx));
+        }
+    }
+
     // The owner and its PTY move intact, but review state belongs to the
     // presenting window. Never carry its approval buttons across a handoff.
     pub(crate) fn stop_agent_for_handoff(&mut self, cx: &mut Context<Self>) {

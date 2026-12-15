@@ -815,3 +815,99 @@ fn database_profiles_from_plugin_store_are_local_and_password_never_prefills(
     wait(cx, "database-notice");
     assert!(b.database_profiles().unwrap().is_empty());
 }
+
+#[gpui::test]
+fn database_profile_password_and_removal_reviews_do_not_cross_windows(cx: &mut TestAppContext) {
+    use crate::snapshot::Snapshot;
+    use gpui::{MouseButton, point};
+    use std::sync::atomic::Ordering;
+    use vibeshell_native_core::{DatabaseCredential, DatabaseProfileInput, dbconn::DbEngine};
+
+    let fixture = SshFixture::new();
+    let profile = fixture
+        .backend
+        .save_database_profile(
+            None,
+            DatabaseProfileInput {
+                name: "Fixture only".into(),
+                engine: DbEngine::Postgres,
+                host: "127.0.0.1".into(),
+                port: String::new(),
+                username: "fixture".into(),
+                database: String::new(),
+                credential: DatabaseCredential::Keep,
+            },
+        )
+        .unwrap();
+    let (workspace, panel, cx) = ssh_plugins(cx, &fixture);
+    let (main, session) = cx.update(|w, cx| {
+        workspace.update(cx, |view, cx| {
+            // Enable tear-out without writing the user's saved layout.
+            view.restore = Some(Snapshot {
+                theme: "paper-white".into(),
+                tabs: vec![],
+                groups: vec![],
+                active: None,
+            });
+            view.owner = None;
+            cx.notify();
+            (w.window_handle(), view.current().unwrap().entity_id())
+        })
+    });
+    cx.run_until_parked();
+    fill(cx, "plugin-search", "database-inspector");
+    click(cx, "plugin-card-database-inspector");
+    click(cx, "Install");
+    click(cx, "Grant and enable");
+    click(cx, "Database profiles");
+    click(cx, "plugin-db-edit-0");
+    click(cx, "plugin-db-secret-1");
+    fill(cx, "db-field-5", "not saved, dummy password");
+    assert!(cx.debug_bounds("db-field-5").is_some());
+
+    let tab = point(
+        px(if cfg!(target_os = "macos") { 120. } else { 48. }),
+        px(24.),
+    );
+    let outside = point(px(80.), px(-24.));
+    let left = MouseButton::Left;
+    cx.simulate_mouse_down(tab, left, Default::default());
+    cx.simulate_mouse_up(outside, left, Default::default());
+    cx.run_until_parked();
+    let receiver = cx
+        .windows()
+        .into_iter()
+        .find(|w| *w != main)
+        .expect("tear-out opens a distinct window");
+    let mut child = VisualTestContext::from_window(receiver, cx);
+    child.update(|window, cx| {
+        window.simulate_next_frame(cx);
+        window.draw(cx).clear(cx);
+        let root = window.root::<Workspace>().unwrap().unwrap();
+        assert_eq!(root.read(cx).current().unwrap().entity_id(), session);
+    });
+    child.run_until_parked();
+    assert!(child.debug_bounds("db-field-5").is_none());
+    child.read_entity(&panel, |p, _| assert!(!p.plugins.db_profiles.open));
+
+    click(&mut child, "Database profiles");
+    click(&mut child, "plugin-db-remove-0");
+    assert!(child.debug_bounds("Remove profile").is_some());
+    assert!(
+        child.simulate_close(),
+        "native close returns the same session"
+    );
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("Remove profile").is_none());
+    cx.read_entity(&workspace, |view, _| {
+        assert!(view.detached.is_empty());
+        assert_eq!(view.current().unwrap().entity_id(), session);
+    });
+    cx.read_entity(&panel, |p, _| assert!(!p.plugins.db_profiles.open));
+    let rows = fixture.backend.database_profiles().unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].id, profile.id);
+    assert_eq!(rows[0].revision, profile.revision);
+    assert!(!rows[0].has_password);
+    assert_eq!(fixture.auth.load(Ordering::SeqCst), 1);
+}

@@ -860,6 +860,7 @@ impl Workspace {
                     };
                     session.update(cx, |s, cx| s.hide_recordings_for_handoff(cx));
                     session.update(cx, |s, cx| s.stop_agent_for_handoff(cx));
+                    session.update(cx, |s, cx| s.suspend_plugins_for_handoff(cx));
                     to.tabs.push(Self::make_tab(id, session, cx));
                     to.groups.push(single(id));
                     to.activate(id, window, cx);
@@ -919,6 +920,7 @@ impl Workspace {
                 s.detached.remove(&id);
                 session.update(cx, |s, cx| s.hide_recordings_for_handoff(cx));
                 session.update(cx, |s, cx| s.stop_agent_for_handoff(cx));
+                session.update(cx, |s, cx| s.suspend_plugins_for_handoff(cx));
                 s.tabs.push(Self::make_tab(id, session, cx));
                 s.active = Some(id);
                 s.dock.focus_on_return = true;
