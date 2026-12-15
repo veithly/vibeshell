@@ -73,7 +73,9 @@ jobs:
           cargo test --manifest-path gpui-desktop/Cargo.toml --locked -p vibeshell-gpui --features ui-tests \
             --bin vibeshell-gpui visual_tests::capture_workspace -- --exact --ignored --test-threads=1 --nocapture
           test -f test-results/gpui-offscreen-*/terminal-2x.png
-      - name: Exercise GPUI window movement in an isolated X11 display
-        if: runner.os == 'Linux'
-        timeout-minutes: 4
-        run: docs/gpui-qa/x11-smoke.sh gpui-desktop/target/debug/vibeshell-gpui
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Verify local preview archives and exercise the unpacked client on X11
+        timeout-minutes: 8
+        run: python scripts/package-gpui.py --debug ${{ runner.os == 'Linux' && '--smoke-x11' || '' }}
