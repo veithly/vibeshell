@@ -10,7 +10,7 @@ use crate::{
 };
 use anyhow::{anyhow, ensure};
 use std::{
-    path::Path,
+    path::{Component, Path, PathBuf},
     sync::{mpsc, Arc, Mutex, OnceLock},
     time::Duration,
 };
@@ -78,6 +78,60 @@ pub enum BackendEvent {
     Closed,
 }
 
+// Resolve aliases through existing directories without touching their files
+// or creating a missing tail. Keep relative/parent traversal out of overrides.
+fn canonical_with_missing_tail(path: &Path) -> std::io::Result<PathBuf> {
+    match path.canonicalize() {
+        Ok(canonical) => Ok(canonical),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            // Treat a dangling alias as an error rather than guessing its path.
+            if path.symlink_metadata().is_ok() {
+                return Err(error);
+            }
+            match path.parent().zip(path.file_name()) {
+                Some((parent, name)) => Ok(canonical_with_missing_tail(parent)?.join(name)),
+                None => Err(error),
+            }
+        }
+        Err(error) => Err(error),
+    }
+}
+
+fn contains_path(ancestor: &Path, path: &Path) -> bool {
+    let mut rest = path.components();
+    ancestor.components().all(|left| {
+        rest.next().is_some_and(|right| {
+            #[cfg(any(windows, target_os = "macos"))]
+            {
+                // Do not depend on default volume case-sensitivity; the
+                // protected app directory names themselves are ASCII.
+                left.as_os_str().eq_ignore_ascii_case(right.as_os_str())
+            }
+            #[cfg(not(any(windows, target_os = "macos")))]
+            {
+                left == right
+            }
+        })
+    })
+}
+
+fn validate_preview_dir(path: &Path, protected: &[PathBuf]) -> anyhow::Result<PathBuf> {
+    ensure!(path.is_absolute(), "GPUI data directory must be absolute");
+    ensure!(
+        !path.components().any(|c| matches!(c, Component::ParentDir)),
+        "GPUI data directory must not contain parent traversal"
+    );
+    let resolved = canonical_with_missing_tail(path)?;
+    for previous in protected {
+        let old = canonical_with_missing_tail(previous)?;
+        ensure!(
+            !contains_path(&old, &resolved) && !contains_path(&resolved, &old),
+            "GPUI must use a separate data directory, not the Tauri profile"
+        );
+    }
+    Ok(resolved)
+}
+
 #[derive(Clone)]
 pub struct Backend {
     db: Arc<Database>,
@@ -88,14 +142,23 @@ pub struct Backend {
 
 impl Backend {
     pub fn open() -> Result<Self, String> {
+        Self::open_at(&Self::data_dir()?)
+    }
+
+    /// Preview credentials, preferences and layout must resolve to the same
+    /// separate namespace. Importing a read-only copy is a distinct operation.
+    pub fn data_dir() -> Result<PathBuf, String> {
         let root = match std::env::var_os("VIBESHELL_GPUI_DATA_DIR") {
-            Some(path) => std::path::PathBuf::from(path),
+            Some(path) => PathBuf::from(path),
             None => directories::BaseDirs::new()
                 .ok_or("Could not find application data directory")?
                 .data_dir()
                 .join("com.vibeshell.gpui"),
         };
-        Self::open_at(&root)
+        let old = platform::default_app_data_dir().map_err(|e| e.to_string())?;
+        let historic = directories::ProjectDirs::from("com", "vibeshell", "VibeShell")
+            .ok_or("Could not determine the historic VibeShell profile directory")?;
+        validate_preview_dir(&root, &[old, historic.data_dir().into()]).map_err(|e| e.to_string())
     }
 
     /// Never migrate the legacy app backing store or use its device keys.
@@ -473,5 +536,44 @@ impl Live {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod preview_path_tests {
+    use super::*;
+
+    #[test]
+    fn candidate_must_not_modify_tauri_profile_or_its_parent() {
+        let temp = tempfile::tempdir().unwrap();
+        let data = temp.path().canonicalize().unwrap();
+        let legacy = data.join("com.vibeshell.desktop");
+        let sentinel = legacy.join("vibeshell.db");
+        std::fs::create_dir(&legacy).unwrap();
+        std::fs::write(&sentinel, b"synthetic old database").unwrap();
+        let protect = std::slice::from_ref(&legacy);
+        for rejected in [
+            legacy.clone(),
+            legacy.join("nested-preview"),
+            data.clone(),
+            data.join("gpui/../com.vibeshell.desktop"),
+        ] {
+            assert!(validate_preview_dir(&rejected, protect).is_err());
+        }
+        let separate = data.join("com.vibeshell.gpui");
+        assert_eq!(validate_preview_dir(&separate, protect).unwrap(), separate);
+        assert!(!separate.exists());
+        assert_eq!(std::fs::read(sentinel).unwrap(), b"synthetic old database");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn data_directory_alias_into_tauri_profile_is_rejected() {
+        let temp = tempfile::tempdir().unwrap();
+        let legacy = temp.path().join("tauri");
+        let alias = temp.path().join("misleading-gpui");
+        std::fs::create_dir(&legacy).unwrap();
+        std::os::unix::fs::symlink(&legacy, &alias).unwrap();
+        assert!(validate_preview_dir(&alias.join("missing"), &[legacy]).is_err());
     }
 }

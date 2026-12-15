@@ -36,17 +36,7 @@ struct Envelope<T> {
 }
 
 pub fn data_dir() -> Result<PathBuf, String> {
-    if let Some(value) = std::env::var_os("VIBESHELL_GPUI_DATA_DIR") {
-        let path = PathBuf::from(value);
-        return if path.is_absolute() {
-            Ok(path)
-        } else {
-            Err("VIBESHELL_GPUI_DATA_DIR must be an absolute directory".into())
-        };
-    }
-    directories::BaseDirs::new()
-        .map(|base| base.data_dir().join("com.vibeshell.gpui"))
-        .ok_or_else(|| "Could not determine the VibeShell data directory".into())
+    vibeshell_native_core::Backend::data_dir()
 }
 
 pub fn load() -> Result<Option<Snapshot>, String> {
