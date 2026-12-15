@@ -1,4 +1,4 @@
-use super::{Position, Terminal};
+use super::{Palette, Position, Terminal};
 use gpui::{
     App, Bounds, Pixels, TextAlign, TextRun, UnderlineStyle, Window, fill, point, px, rgb, size,
 };
@@ -6,11 +6,25 @@ use gpui::{
 #[derive(Default, PartialEq, Clone, Copy)]
 struct Style {
     fg: u32,
-    bg: u32,
+    bg: Option<u32>,
     bold: bool,
     italic: bool,
     underline: bool,
     dim: bool,
+}
+
+// Only the VT default background lets the pane material through. An
+// application may deliberately paint a solid color equal to the theme.
+fn cell_colors(cell: &vt100::Cell, p: Palette) -> (u32, Option<u32>) {
+    let fg = p.resolve(cell.fgcolor(), p.fg);
+    let bg = cell.bgcolor();
+    if cell.inverse() {
+        (p.resolve(bg, p.bg), Some(fg))
+    } else if bg == vt100::Color::Default {
+        (fg, None)
+    } else {
+        (fg, Some(p.resolve(bg, p.bg)))
+    }
 }
 
 impl Terminal {
@@ -39,8 +53,8 @@ impl Terminal {
         window: &mut Window,
         cx: &mut App,
     ) {
-        if style.bg != self.palette.bg {
-            window.paint_quad(fill(bounds, rgb(style.bg)));
+        if let Some(background) = style.bg {
+            window.paint_quad(fill(bounds, rgb(background)));
         }
         if text.is_empty() || (!style.underline && text.trim().is_empty()) {
             return;
@@ -106,17 +120,13 @@ impl Terminal {
                     continue;
                 }
                 let pos = (row, col);
-                let mut fg = p.resolve(cell.fgcolor(), p.fg);
-                let mut bg = p.resolve(cell.bgcolor(), p.bg);
-                if cell.inverse() {
-                    std::mem::swap(&mut fg, &mut bg);
-                }
+                let (mut fg, mut bg) = cell_colors(cell, p);
                 if selected.as_ref().is_some_and(|s| s.contains(&pos)) {
-                    bg = p.selection;
+                    bg = Some(p.selection);
                 }
                 if show_cursor && focused && pos == cursor && self.cursor_style == "block" {
                     fg = p.bg;
-                    bg = p.accent;
+                    bg = Some(p.accent);
                 }
                 let style = Style {
                     fg,
@@ -187,7 +197,7 @@ impl Terminal {
                 text,
                 Style {
                     fg: p.fg,
-                    bg: p.selection,
+                    bg: Some(p.selection),
                     underline: true,
                     ..Default::default()
                 },
@@ -196,4 +206,17 @@ impl Terminal {
             );
         }
     }
+}
+
+#[test]
+fn material_only_shows_through_default_cells() {
+    let p = Palette::named("paper-white");
+    let [_, r, g, b] = p.bg.to_be_bytes();
+    let mut parser = vt100::Parser::default();
+    parser.process(format!("a\x1b[48;2;{r};{g};{b}mb\x1b[49mc\x1b[7md").as_bytes());
+    let colors = |col| cell_colors(parser.screen().cell(0, col).unwrap(), p);
+    assert_eq!(colors(0), (p.fg, None));
+    assert_eq!(colors(1), (p.fg, Some(p.bg)));
+    assert_eq!(colors(2), (p.fg, None));
+    assert_eq!(colors(3), (p.bg, Some(p.fg)));
 }

@@ -117,3 +117,83 @@ pub fn observe(window: &Window, cx: &mut Context<Workspace>) {
     })
     .detach();
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::theme::palette;
+
+    #[test]
+    fn independent_masks_follow_the_original_tints() {
+        let mut prefs = Preferences::default();
+        for name in ["paper-white", "ink-black"] {
+            let p = palette(name);
+            let m = Material::new(&prefs, true);
+            assert_eq!(m.background(), WindowBackgroundAppearance::Blurred);
+            assert_eq!(m.root(p).a, 0.);
+            assert_eq!(m.panel(p).a, 0.12);
+            assert!((m.chrome(p).a - 0.2432).abs() < 0.0001);
+            assert_eq!(m.terminal(p).a, 0.6);
+            // One readable floor whether or not the card contains a panel.
+            let floor = m.floating(p, false, true).a;
+            let composed = floor + (1. - floor) * m.panel(p).a;
+            assert!((composed - m.floating(p, false, false).a).abs() < 0.0001);
+            assert_eq!(m.floating(p, true, true).a, 1.);
+        }
+        let p = palette("ink-black");
+        prefs.window_material_opacity = 1.;
+        let m = Material::new(&prefs, true);
+        assert_eq!(m.chrome(p).a, 1.);
+        assert_eq!(m.terminal(p).a, 0.6);
+        prefs.window_material_opacity = 0.;
+        prefs.terminal_background_opacity = 1.;
+        let m = Material::new(&prefs, true);
+        assert_eq!(m.panel(p).a, 0.);
+        assert_eq!(m.terminal(p).a, 1.);
+        assert_eq!(m.floating(p, false, false).a, 0.7);
+    }
+
+    #[test]
+    fn off_and_unsupported_are_solid_even_with_clear_masks() {
+        let p = palette("paper-white");
+        for (enabled, eligible) in [(false, true), (true, false)] {
+            let prefs = Preferences {
+                glass_enabled: enabled,
+                window_material_opacity: 0.,
+                terminal_background_opacity: 0.5,
+                ..Default::default()
+            };
+            let m = Material::new(&prefs, eligible);
+            assert_eq!(m.background(), WindowBackgroundAppearance::Opaque);
+            assert_eq!(m.root(p), p.bg);
+            assert_eq!(m.panel(p), p.bg);
+            assert_eq!(m.chrome(p), p.bg_dark);
+            assert_eq!(m.terminal(p), p.bg);
+            assert_eq!(m.floating(p, false, false), p.bg);
+        }
+    }
+
+    #[cfg(feature = "ui-tests")]
+    #[gpui::test]
+    fn both_window_kinds_keep_drag_affordances(cx: &mut gpui::TestAppContext) {
+        // Exercise the actual options shared by main and detached windows;
+        // the test platform does not simulate an OS backdrop.
+        for enabled in [true, false, true] {
+            cx.update(|cx| {
+                cx.set_global(Preferences {
+                    glass_enabled: enabled,
+                    ..Default::default()
+                });
+                let options = crate::chrome::options(cx);
+                let expected = if enabled && supported() {
+                    WindowBackgroundAppearance::Blurred
+                } else {
+                    WindowBackgroundAppearance::Opaque
+                };
+                assert_eq!(options.window_background, expected);
+                assert!(options.app_owns_titlebar_drag);
+                assert!(options.titlebar.unwrap().appears_transparent);
+            });
+        }
+    }
+}
