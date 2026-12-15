@@ -1,5 +1,5 @@
 use super::{Context, Div, PageId, Palette, Workspace, button, div, px};
-use gpui::{RenderImage, img, prelude::*};
+use gpui::{Corners, ObjectFit, RenderImage, canvas, img, prelude::*};
 use image::{DynamicImage, Frame, ImageDecoder, ImageFormat, ImageReader, Limits, RgbaImage};
 use std::{io::Cursor, sync::Arc};
 
@@ -75,7 +75,7 @@ impl Raster {
         (self.width * self.height * 4) as usize
     }
 
-    fn rotate(&mut self) -> Option<Arc<RenderImage>> {
+    pub(super) fn rotate(&mut self) -> Option<Arc<RenderImage>> {
         let buffer =
             RgbaImage::from_raw(self.width, self.height, self.image.as_bytes(0)?.to_vec())?;
         let new = render(image::imageops::rotate90(&buffer));
@@ -126,22 +126,39 @@ impl Raster {
         if let Some(quarter) = self.zoom {
             bar = bar.child(format!("{}%", quarter as u16 * 25));
         }
-        let image = img(self.image.clone());
-        let canvas = if let Some(q) = self.zoom {
+        let viewport = if let Some(q) = self.zoom {
             let scale = q as f32 / 4.;
             div().id(("image-canvas", id)).overflow_scroll().child(
-                image
+                img(self.image.clone())
                     .w(px(self.width as f32 * scale))
                     .h(px(self.height as f32 * scale)),
             )
         } else {
-            div()
-                .id(("image-canvas", id))
-                .overflow_hidden()
-                .child(image.size_full())
+            div().id(("image-canvas", id)).overflow_hidden().child(
+                canvas(|_, _, _| {}, {
+                    let image = self.image.clone();
+                    move |bounds, (), window, _| {
+                        // Scale against the visible viewport, not an Img
+                        // child whose intrinsic aspect ratio can expand its
+                        // percentage layout past the parent's clip.
+                        let fit = ObjectFit::Contain.get_bounds(bounds, image.size(0));
+                        let _ = window.paint_image(
+                            bounds,
+                            fit,
+                            Corners::default(),
+                            image.clone(),
+                            0,
+                            false,
+                        );
+                    }
+                })
+                .absolute()
+                .inset_0(),
+            )
         };
         div().size_full().flex().flex_col().child(bar).child(
-            canvas
+            viewport
+                .relative()
                 .debug_selector(|| "raster-pixels".into())
                 .min_h_0()
                 .min_w_0()

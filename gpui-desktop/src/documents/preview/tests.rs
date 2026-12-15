@@ -287,3 +287,107 @@ fn capture_previews() {
         }
     }
 }
+
+#[cfg(all(feature = "ui-tests", target_os = "linux"))]
+#[test]
+#[ignore = "requires a Vulkan adapter and a disposable local image"]
+fn capture_fit_rotation_keeps_both_halves_visible() {
+    use crate::{Theme, panels};
+    use gpui::{HeadlessAppContext, size};
+    let fixture = tempfile::tempdir().unwrap();
+    let picture = fixture.path().join("rotation.png");
+    image::RgbaImage::from_fn(80, 40, |x, _| {
+        if x < 40 {
+            image::Rgba([255, 0, 0, 255])
+        } else {
+            image::Rgba([0, 0, 255, 255])
+        }
+    })
+    .save(&picture)
+    .unwrap();
+    let platform = gpui_platform::current_platform(true);
+    let mut cx = HeadlessAppContext::with_platform(
+        platform.text_system(),
+        Arc::new(()),
+        gpui_platform::current_headless_renderer,
+    );
+    cx.update(|cx| {
+        panels::init(cx);
+        cx.set_global(Theme("paper-white".into()));
+        panels::input_colors("paper-white", cx);
+    });
+    let window = cx
+        .open_window(size(px(800.), px(600.)), move |window, cx| {
+            cx.new(|cx| {
+                let mut w = Workspace::new(Err("No backend".into()), None, Ok(None), window, cx);
+                w.load_documents(Some(vec![picture]), window, cx);
+                w
+            })
+        })
+        .unwrap();
+    cx.simulate_window_scale_factor_change(window.into(), 1.);
+    cx.run_until_parked();
+    let out = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../test-results")
+        .join(format!(
+            "gpui-fit-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+    std::fs::create_dir_all(&out).unwrap();
+    for (rotated, expected_ratio) in [(false, 2.0), (true, 0.5)] {
+        if rotated {
+            window
+                .update(&mut cx, |w, window, cx| {
+                    let Preview::Raster(raster) = &mut w.documents.tabs[0].preview else {
+                        panic!()
+                    };
+                    cx.drop_image(raster.rotate().unwrap(), Some(window));
+                    cx.notify();
+                })
+                .unwrap();
+        }
+        cx.update_window(window.into(), |_, window, cx| window.draw(cx).clear(cx))
+            .unwrap();
+        let frame = cx.capture_screenshot(window.into()).unwrap();
+        let mut min_x = 800;
+        let mut min_y = 600;
+        let mut max_x = 0;
+        let mut max_y = 0;
+        let mut red = 0;
+        let mut blue = 0;
+        for (x, y, p) in frame.enumerate_pixels() {
+            if p[0] > 225 && p[1] < 30 && p[2] < 30 {
+                red += 1;
+            } else if p[2] > 225 && p[1] < 30 && p[0] < 30 {
+                blue += 1;
+            } else {
+                continue;
+            }
+            min_x = min_x.min(x);
+            min_y = min_y.min(y);
+            max_x = max_x.max(x);
+            max_y = max_y.max(y);
+        }
+        frame
+            .save(out.join(if rotated {
+                "rotated.png"
+            } else {
+                "original.png"
+            }))
+            .unwrap();
+        eprintln!(
+            "{} rotated={rotated}: red={red}, blue={blue}, bounds={min_x} {min_y} {max_x} {max_y}",
+            out.display()
+        );
+        assert!(red > 40000 && blue > 40000);
+        assert!((red as f32 / blue as f32 - 1.).abs() < 0.12);
+        let ratio = (max_x - min_x + 1) as f32 / (max_y - min_y + 1) as f32;
+        assert!(
+            (ratio - expected_ratio).abs() < 0.07,
+            "ratio {ratio} rotated={rotated}"
+        );
+    }
+}
