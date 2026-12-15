@@ -121,9 +121,24 @@ fn tunnel_panel_owns_all_three_modes_and_rejects_stale_or_foreign_operations() {
         let mut hello = [0; 8];
         stream.read_exact(&mut hello).unwrap();
         assert_eq!(&hello, b"SSH-2.0-");
-        let stats = own(Refresh).unwrap().active.remove(0);
-        assert!(stats.bytes_out >= 8);
-        assert_eq!(stats.active_connections, 1);
+        // Receiving the prefix does not synchronize with the forwarding
+        // task's stats increment, which occurs after the socket write.
+        // Keep the connection open and wait for the same live counter.
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        loop {
+            let stats = own(Refresh).unwrap().active.remove(0);
+            assert_eq!(stats.id, info.id);
+            assert_eq!(stats.active_connections, 1);
+            if stats.bytes_out >= 8 {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "{kind:?} tunnel relayed the SSH prefix but only counted {} bytes",
+                stats.bytes_out
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
         drop(stream);
         assert!(own(Stop(info.id)).unwrap().active.is_empty());
         for _ in 0..100 {
