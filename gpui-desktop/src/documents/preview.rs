@@ -2,6 +2,7 @@
 //! never resolve a URL or path mentioned in a document or archive entry.
 mod archive;
 mod raster;
+mod raster_animation;
 mod wave;
 
 use super::{

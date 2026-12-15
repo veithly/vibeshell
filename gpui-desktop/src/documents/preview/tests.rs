@@ -280,6 +280,7 @@ fn capture_previews() {
     fs::write(cwd.join("image.png"), png()).unwrap();
     fs::write(cwd.join("package.tar"), tar()).unwrap();
     fs::write(cwd.join("chime.wav"), chime()).unwrap();
+    fs::write(cwd.join("animation.gif"), gif(2)).unwrap();
     fs::write(cwd.join("note.md"), "# Deployment notes\n\n**Ready** for testing.\n\n- [x] SSH\n- [ ] Transfer\n\n> Staging only\n\n[Inert link](https://example.invalid)\n").unwrap();
     let out = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../test-results")
@@ -303,7 +304,13 @@ fn capture_previews() {
         cx.set_global(Theme("paper-white".into()));
         panels::input_colors("paper-white", cx);
     });
-    for name in ["image.png", "package.tar", "note.md", "chime.wav"] {
+    for name in [
+        "image.png",
+        "package.tar",
+        "note.md",
+        "chime.wav",
+        "animation.gif",
+    ] {
         let root = cwd.to_owned();
         let window = cx
             .open_window(size(px(800.), px(600.)), move |window, cx| {
@@ -331,6 +338,22 @@ fn capture_previews() {
                 pixel[0] > 200 && pixel[1] < 30 && pixel[2] < 110,
                 "image color channels or size: {pixel:?}"
             );
+        } else if name == "animation.gif" {
+            assert!(frame.get_pixel(400, 350)[0] > 225 && frame.get_pixel(400, 350)[2] < 30);
+            window
+                .update(&mut cx, |w, _, cx| {
+                    let Preview::Raster(raster) = &mut w.documents.tabs[0].preview else {
+                        panic!()
+                    };
+                    raster.frame = 1;
+                    cx.notify();
+                })
+                .unwrap();
+            cx.update_window(window.into(), |_, window, cx| window.draw(cx).clear(cx))
+                .unwrap();
+            let next = cx.capture_screenshot(window.into()).unwrap();
+            assert!(next.get_pixel(400, 350)[0] < 30 && next.get_pixel(400, 350)[2] > 225);
+            next.save(out.join("animation-second-frame.png")).unwrap();
         } else if name == "chime.wav" {
             // A single vertical pixel column can cut through a near-zero
             // phase bucket. Compare bands instead of individual columns.
@@ -462,4 +485,146 @@ fn capture_fit_rotation_keeps_both_halves_visible() {
             "ratio {ratio} rotated={rotated}"
         );
     }
+}
+
+fn gif(count: usize) -> Vec<u8> {
+    let mut bytes = Vec::new();
+    image::codecs::gif::GifEncoder::new(&mut bytes)
+        .encode_frames((0..count).map(|i| {
+            let color = if i % 2 == 0 {
+                [255, 0, 0, 255]
+            } else {
+                [0, 0, 255, 255]
+            };
+            image::Frame::from_parts(
+                image::RgbaImage::from_pixel(4, 2, image::Rgba(color)),
+                0,
+                0,
+                image::Delay::from_numer_denom_ms(80, 1),
+            )
+        }))
+        .unwrap();
+    bytes
+}
+
+fn webp() -> Vec<u8> {
+    // Construct two full-canvas animation frames from the maintained WebP
+    // encoder's output. The app itself uses image's WebP compositor.
+    fn chunk(out: &mut Vec<u8>, label: &[u8; 4], payload: &[u8]) {
+        out.extend(label);
+        out.extend((payload.len() as u32).to_le_bytes());
+        out.extend(payload);
+        if payload.len() % 2 != 0 {
+            out.push(0);
+        }
+    }
+    let mut body = b"WEBP".to_vec();
+    chunk(&mut body, b"VP8X", &[2, 0, 0, 0, 3, 0, 0, 1, 0, 0]);
+    chunk(&mut body, b"ANIM", &[0, 0, 0, 255, 0, 0]);
+    for color in [[255, 0, 0, 255], [0, 0, 255, 255]] {
+        let mut frame = vec![0, 0, 0, 0, 0, 0, 3, 0, 0, 1, 0, 0, 80, 0, 0, 2];
+        let mut single = Vec::new();
+        image::codecs::webp::WebPEncoder::new_lossless(&mut single)
+            .encode(&color.repeat(8), 4, 2, image::ExtendedColorType::Rgba8)
+            .unwrap();
+        frame.extend(&single[12..]);
+        chunk(&mut body, b"ANMF", &frame);
+    }
+    let mut file = b"RIFF".to_vec();
+    file.extend((body.len() as u32).to_le_bytes());
+    file.extend(body);
+    file
+}
+
+#[test]
+fn raster_animation_decodes_and_charges_every_gif_and_webp_frame() {
+    for (name, bytes) in [("test.gif", gif(2)), ("test.webp", webp())] {
+        let loaded = from_bytes(Path::new(name), bytes).unwrap();
+        let Preview::Raster(mut raster) = loaded.preview else {
+            panic!("missing animation")
+        };
+        assert_eq!(raster.image.frame_count(), 2);
+        assert_eq!(raster.memory(), 64);
+        assert_eq!(&raster.image.as_bytes(0).unwrap()[..4], &[0, 0, 255, 255]);
+        assert_eq!(&raster.image.as_bytes(1).unwrap()[..4], &[255, 0, 0, 255]);
+        assert_eq!(
+            raster_animation::hold(&raster.image, 0),
+            std::time::Duration::from_millis(80)
+        );
+        raster.rotate().unwrap();
+        assert_eq!(raster.image.size(1).width.0, 2);
+        assert_eq!(raster.image.size(1).height.0, 4);
+        assert_eq!(&raster.image.as_bytes(1).unwrap()[..4], &[255, 0, 0, 255]);
+    }
+    let loaded = from_bytes(Path::new("long.gif"), gif(121)).unwrap();
+    let Preview::Raster(raster) = loaded.preview else {
+        panic!("missing still fallback")
+    };
+    assert_eq!(raster.image.frame_count(), 1);
+    assert_eq!(raster.memory(), 32);
+    assert!(raster.animation_limited);
+}
+
+#[cfg(all(feature = "ui-tests", debug_assertions))]
+#[gpui::test]
+fn raster_animation_requires_play_and_stops_after_last_frame(cx: &mut gpui::TestAppContext) {
+    use crate::{Theme, panels};
+    use gpui::{VisualTestContext, size};
+    use std::{fs, time::Duration};
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("demo.gif");
+    let bytes = gif(2);
+    fs::write(&path, &bytes).unwrap();
+    cx.update(|cx| {
+        panels::init(cx);
+        cx.set_global(Theme("paper-white".into()));
+    });
+    let (workspace, cx) = cx.add_window_view(|window, cx| {
+        Workspace::new(Err("No backend".into()), None, Ok(None), window, cx)
+    });
+    cx.simulate_resize(size(px(900.), px(650.)));
+    cx.run_until_parked();
+    cx.simulate_keystrokes("ctrl-o");
+    assert!(cx.did_prompt_for_paths());
+    cx.simulate_path_prompt_response(|_| Some(vec![path.clone()]));
+    cx.run_until_parked();
+    let advance = |cx: &mut VisualTestContext, millis| {
+        cx.executor().advance_clock(Duration::from_millis(millis));
+        cx.run_until_parked();
+    };
+    let frame = |cx: &mut VisualTestContext| {
+        cx.read_entity(&workspace, |w, _| {
+            let Preview::Raster(raster) = &w.documents.tabs[0].preview else {
+                panic!()
+            };
+            raster.frame
+        })
+    };
+    let click = |cx: &mut VisualTestContext, selector: &'static str| {
+        let button = cx
+            .debug_bounds(selector)
+            .unwrap_or_else(|| panic!("missing {selector}"));
+        cx.simulate_click(button.center(), Default::default());
+        cx.run_until_parked();
+    };
+    advance(cx, 100);
+    assert_eq!(frame(cx), 0, "No autoplay");
+    click(cx, "raster-next");
+    assert_eq!(frame(cx), 1);
+    click(cx, "raster-previous");
+    assert_eq!(frame(cx), 0);
+    click(cx, "raster-playback");
+    advance(cx, 100);
+    assert_eq!(frame(cx), 1);
+    advance(cx, 120);
+    assert_eq!(frame(cx), 1, "Play once keeps last frame");
+    click(cx, "raster-playback");
+    assert_eq!(frame(cx), 0, "Replay starts from the beginning");
+    click(cx, "raster-playback");
+    advance(cx, 100);
+    assert_eq!(frame(cx), 0, "Pause cancels the timer");
+    cx.simulate_keystrokes("ctrl-w");
+    cx.run_until_parked();
+    cx.read_entity(&workspace, |w, _| assert!(w.documents.tabs.is_empty()));
+    assert_eq!(fs::read(&path).unwrap(), bytes);
 }
