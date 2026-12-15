@@ -785,7 +785,15 @@ mod tests {
             click(cx, "forget-host-0");
             click(cx, "forget-host-confirm");
             assert!(backend.trusted_hosts().unwrap().is_empty());
-            panel.update(cx, |panel, _| panel.settings.hosts = Default::default());
+
+            // Both host keys and profiles retain the fixture's SQLite backend.
+            // Drop our handle first so closing the window releases the root
+            // panel in the same GPUI effect cycle, before Windows cleanup.
+            let weak_panel = panel.downgrade();
+            drop(panel);
+            cx.update(|window, _| window.remove_window());
+            cx.run_until_parked();
+            weak_panel.assert_released();
         }
         std::fs::remove_dir_all(dir).unwrap();
     }
