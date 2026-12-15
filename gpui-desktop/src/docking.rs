@@ -161,6 +161,12 @@ impl Workspace {
         window: &Window,
         cx: &mut Context<Self>,
     ) -> Option<ReturnZone> {
+        // The stationary source still covers part of its owner. A drop
+        // inside this window must never reach a hidden pane underneath.
+        let viewport = window.viewport_size();
+        if pos.x >= px(0.) && pos.y >= px(0.) && pos.x < viewport.width && pos.y < viewport.height {
+            return None;
+        }
         let owner = self.owner.as_ref()?;
         let id = self.active?;
         let display = window.display(cx)?.id();
@@ -315,6 +321,13 @@ impl Workspace {
             moved,
         } = gesture
         {
+            // macOS synthetic cancellation can deliver (-1, -1) instead
+            // of a release point. Do not guess the destination from a
+            // stale hover or let the sentinel tear out the original tab.
+            if mouse.position == point(px(-1.), px(-1.)) {
+                self.clear_return_preview(cx);
+                return;
+            }
             // The platform can coalesce the last move beyond the content
             // hitbox. Use the actual release point, not just the last hover.
             let delta = mouse.position - origin;

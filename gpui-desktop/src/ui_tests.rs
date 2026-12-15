@@ -341,6 +341,7 @@ fn detached_tab_drag_return(cx: &mut TestAppContext) {
     let data = std::env::var_os("VIBESHELL_GPUI_DATA_DIR").expect("provide a disposable profile");
     assert!(std::path::Path::new(&data).is_absolute());
     let (workspace, cx) = workspace(cx);
+    cx.simulate_resize(size(px(1800.), px(1200.)));
     let (main, original, origin) = cx.update(|window, cx| {
         workspace.update(cx, |view, cx| {
             for title in ["First", "Second"] {
@@ -371,18 +372,22 @@ fn detached_tab_drag_return(cx: &mut TestAppContext) {
         origin - window.bounds().origin
     });
     child.run_until_parked();
-    let middle = offset + point(px(600.), px(400.));
-    let far = offset + point(px(1500.), px(-50.));
-    for cancel in [true, false] {
+    // The 880px-wide child cannot cover this center-right owner point.
+    let middle = offset + point(px(1080.), px(600.));
+    let far = offset + point(px(2100.), px(-50.));
+    for (cancel, release) in [
+        (true, middle),
+        (false, far),
+        (false, point(px(-1.), px(-1.))),
+        (false, point(px(250.), px(200.))),
+    ] {
         child.simulate_mouse_down(tab, left, Default::default());
         child.simulate_mouse_move(middle, left, Default::default());
         if cancel {
             child.simulate_keystrokes("escape");
-            child.simulate_mouse_up(middle, left, Default::default());
-        } else {
-            // A stale hover must not win over the actual release point.
-            child.simulate_mouse_up(far, left, Default::default());
         }
+        // A stale hover must not win over the actual release point.
+        child.simulate_mouse_up(release, left, Default::default());
         child.run_until_parked();
         cx.read_entity(&workspace, |view, _| {
             assert!(view.detached.contains_key(&1));
