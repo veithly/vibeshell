@@ -47,6 +47,7 @@ impl server::Server for Fixture {
             channels: HashMap::new(),
             shell: None,
             size: (0, 0),
+            reverse: None,
         }
     }
 }
@@ -56,6 +57,7 @@ struct Peer {
     channels: HashMap<ChannelId, Channel<server::Msg>>,
     shell: Option<ChannelId>,
     size: (u32, u32),
+    reverse: Option<(u32, tokio::sync::oneshot::Sender<()>)>,
 }
 
 impl server::Handler for Peer {
@@ -115,6 +117,51 @@ impl server::Handler for Peer {
             let _ = tokio::io::copy_bidirectional(&mut origin, &mut target).await;
         });
         Ok(())
+    }
+    // Reverse-forward fixture: one ephemeral loopback-only listener, and one
+    // forwarded channel at a time. Dropping the peer cancels the listener.
+    async fn tcpip_forward(
+        &mut self,
+        address: &str,
+        port: &mut u32,
+        session: &mut server::Session,
+    ) -> Result<bool, Self::Error> {
+        if self.reverse.is_some() || address != "127.0.0.1" || *port != 0 {
+            return Ok(false);
+        }
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await?;
+        let assigned = u32::from(listener.local_addr()?.port());
+        let handle = session.handle();
+        let (stop, stopped) = tokio::sync::oneshot::channel();
+        self.reverse = Some((assigned, stop));
+        *port = assigned;
+        tokio::spawn(async move {
+            tokio::select! {
+                _ = stopped => {}
+                _ = async {
+                    while let Ok((mut tcp, origin)) = listener.accept().await {
+                        let Ok(channel) = handle.channel_open_forwarded_tcpip(
+                            "127.0.0.1", assigned, "127.0.0.1", u32::from(origin.port())
+                        ).await else { break };
+                        let mut stream = channel.into_stream();
+                        let _ = tokio::io::copy_bidirectional(&mut tcp, &mut stream).await;
+                    }
+                } => {}
+            }
+        });
+        Ok(true)
+    }
+    async fn cancel_tcpip_forward(
+        &mut self,
+        address: &str,
+        port: u32,
+        _: &mut server::Session,
+    ) -> Result<bool, Self::Error> {
+        if address != "127.0.0.1" || !self.reverse.as_ref().is_some_and(|(id, _)| *id == port) {
+            return Ok(false);
+        }
+        self.reverse.take();
+        Ok(true)
     }
     async fn channel_open_session(
         &mut self,
@@ -754,6 +801,9 @@ fn isolated_profiles_do_not_share_ssh_keys_or_credentials() {
     );
     assert!(Backend::open_at(std::path::Path::new("relative")).is_err());
 }
+
+#[cfg(test)]
+mod tunnels;
 
 #[test]
 fn jump_and_target_have_independent_identity_auth_and_teardown() {

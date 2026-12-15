@@ -138,6 +138,7 @@ pub struct Backend {
     pub(crate) sessions: Arc<SessionManager>,
     pub(crate) local: Arc<LocalShellManager>,
     trust: Arc<FingerprintStore>,
+    pub(crate) tunnel_actions: Arc<tokio::sync::Mutex<()>>,
 }
 
 impl Backend {
@@ -184,6 +185,7 @@ impl Backend {
             sessions,
             local,
             trust,
+            tunnel_actions: Arc::default(),
         })
     }
 
