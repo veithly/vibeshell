@@ -8,7 +8,6 @@ use std::{collections::BTreeMap, sync::mpsc::TryRecvError, time::Duration};
 use vibeshell_native_core::{
     PluginReview,
     plugins::{PluginAction, PluginInputKind, PluginOutputKind},
-    services::session::ServerStatus,
 };
 
 impl Plugins {
@@ -70,6 +69,7 @@ impl Panels {
                     .collect()
             }
         };
+        s.snapshot = None;
         s.action = Some(index);
         s.fields = fields;
         s.result = None;
@@ -88,7 +88,9 @@ impl Panels {
         let rx = match s.host().and_then(|backend| review.run(backend)) {
             Ok(rx) => rx,
             Err(error) => {
-                s.monitor = None;
+                s.cancel_review();
+                s.snapshot = None;
+                s.result = None;
                 s.notice = Some(Err(error));
                 return;
             }
@@ -122,12 +124,12 @@ impl Panels {
                 }
                 s.busy = None;
                 if s.target.is_some() {
-                    match result {
-                        Ok(value) => s.result = Some(value),
-                        Err(e) => {
-                            s.monitor = None;
-                            s.notice = Some(Err(e));
-                        }
+                    let now = cx.background_executor().now();
+                    if let Err(e) = result.and_then(|value| s.accept_result(value, now)) {
+                        s.cancel_review();
+                        s.snapshot = None;
+                        s.result = None;
+                        s.notice = Some(Err(e));
                     }
                 }
                 cx.notify();
@@ -308,10 +310,8 @@ impl Panels {
                     })),
             );
             let data = &result.output;
-            if action.is_none()
-                && let Ok(status) = serde_json::from_str::<ServerStatus>(data)
-            {
-                pane = pane.child(metrics(status, p));
+            if let Some(snapshot) = &s.snapshot {
+                pane = pane.child(snapshot.render(p));
             } else if let Some(action) = action.filter(|a| a.output.kind == PluginOutputKind::Table)
             {
                 pane = pane.child(table(action, data, p));
@@ -345,47 +345,6 @@ fn visible_command(command: &str) -> String {
         }
     }
     display
-}
-
-fn metrics(status: ServerStatus, p: Palette) -> Div {
-    use super::super::paths::size_label;
-    let mut pane = stack()
-        .p(px(8.))
-        .bg(p.bg_dark)
-        .rounded_md()
-        .child(format!(
-            "{} · up {}h {}m",
-            status.hostname,
-            status.uptime_seconds / 3600,
-            status.uptime_seconds / 60 % 60
-        ))
-        .child(format!(
-            "CPU {:.1}% · {} cores · load {:.2}",
-            status.cpu.usage_percent, status.cpu.core_count, status.cpu.load_average[0]
-        ))
-        .child(format!(
-            "Memory {:.1}% · {} / {}",
-            status.memory.usage_percent,
-            size_label(status.memory.used),
-            size_label(status.memory.total)
-        ));
-    for disk in status.disks.into_iter().take(24) {
-        pane = pane.child(format!(
-            "{}   {:.1}% · {} free",
-            disk.mount_point,
-            disk.usage_percent,
-            size_label(disk.available)
-        ));
-    }
-    for network in status.network.into_iter().take(24) {
-        pane = pane.child(format!(
-            "{}   ↓ {}   ↑ {}",
-            network.interface,
-            size_label(network.rx_bytes),
-            size_label(network.tx_bytes)
-        ));
-    }
-    pane
 }
 
 fn table(action: &PluginAction, data: &str, p: Palette) -> Div {

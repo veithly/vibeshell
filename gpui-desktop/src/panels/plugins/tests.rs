@@ -1,5 +1,5 @@
-//! GPUI dispatch through actual toolbar and card bounds. No live sessions,
-//! real user configuration, shell, system metrics or network are used.
+//! GPUI toolbar and card dispatch. Transport tests use a disposable in-memory
+//! loopback, never real user configuration or an external host.
 use super::*;
 use crate::{Theme, Workspace, panels, terminal::Preferences};
 use gpui::{TestAppContext, VisualTestContext, size};
@@ -193,4 +193,146 @@ fn plugin_metrics_monitor_is_opt_in_and_stoppable(cx: &mut TestAppContext) {
     cx.read_entity(&panel, |view, _| {
         assert!(view.plugins.monitor.is_none() && view.plugins.result.is_none())
     });
+}
+
+/// GPUI test-platform toolbar and approval clicks, real disposable SSH
+/// channel and native status parser; no shell command runs at the fixture.
+#[gpui::test]
+fn performance_over_ssh_only_reads_when_visible_and_approved(cx: &mut TestAppContext) {
+    use gpui::WindowVisibility;
+    use std::{
+        sync::atomic::Ordering,
+        time::{Duration, Instant},
+    };
+    use vibeshell_native_core::{SshFixture, Target as TerminalTarget};
+
+    #[track_caller]
+    fn wait(cx: &mut VisualTestContext, selector: &'static str) {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while cx.debug_bounds(selector).is_none() {
+            assert!(Instant::now() < deadline, "Missing {selector}");
+            std::thread::sleep(Duration::from_millis(5));
+            cx.executor().advance_clock(Duration::from_millis(40));
+            cx.run_until_parked();
+        }
+    }
+
+    let fixture = SshFixture::new();
+    let count = || fixture.status_reads.load(Ordering::SeqCst);
+    cx.update(|cx| {
+        panels::init(cx);
+        cx.set_global(Theme("paper-white".into()));
+    });
+    let (workspace, cx) = cx.add_window_view(|w, cx| {
+        // A detached owner sentinel keeps autosave out of the user's profile.
+        Workspace::new(
+            Ok(fixture.backend.clone()),
+            Some(cx.weak_entity()),
+            Ok(None),
+            w,
+            cx,
+        )
+    });
+    cx.simulate_resize(size(px(1200.), px(1000.)));
+    cx.update(|window, cx| {
+        workspace.update(cx, |view, cx| {
+            view.launch(
+                fixture.profile.name.clone(),
+                TerminalTarget::Saved(fixture.profile.id.clone()),
+                window,
+                cx,
+            );
+        })
+    });
+    cx.run_until_parked();
+    wait(cx, "trust-and-connect");
+    click(cx, "trust-and-connect");
+    wait(cx, "toolbar-SSH Tunnels");
+    let panel = cx.read_entity(&workspace, |w, cx| {
+        w.current().unwrap().read(cx).panels.clone()
+    });
+    click(cx, "plugin-toolbar");
+    click(cx, "plugin-card-server-performance");
+    click(cx, "Install");
+    click(cx, "Grant and enable");
+    click(cx, "Preferences");
+    click(cx, "plugin-interval-1");
+    click(cx, "Save preferences");
+    click(cx, "plugin-action-0");
+    click(cx, "Review action");
+    let advance = |cx: &mut VisualTestContext| {
+        cx.executor().advance_clock(Duration::from_secs(5));
+        cx.run_until_parked();
+    };
+    advance(cx);
+    assert_eq!(count(), 0);
+    click(cx, "Start monitoring");
+    wait(cx, "performance-network-Total");
+    assert!(cx.debug_bounds("performance-load").is_some());
+    assert!(cx.debug_bounds("performance-swap").is_some());
+    assert_eq!(count(), 1);
+    let status = |cx: &mut VisualTestContext| {
+        cx.read_entity(&panel, |p, _| {
+            serde_json::from_str::<vibeshell_native_core::services::session::ServerStatus>(
+                &p.plugins.result.as_ref().unwrap().output,
+            )
+            .unwrap()
+        })
+    };
+    let first = status(cx);
+    assert_eq!(first.hostname, "fixture-status");
+    assert_eq!(first.cpu.load_average, [0.42, 0.33, 0.17]);
+    assert_eq!(first.memory.swap_used, 256 * 1024);
+    assert_eq!(first.network[0].rx_bytes, 1_000_000);
+    assert_eq!(first.network[0].tx_bytes, 2_000_000);
+
+    advance(cx);
+    wait(cx, "performance-network-Rate");
+    let second = status(cx);
+    assert_eq!(second.network[0].rx_bytes, 1_040_000);
+    assert_eq!(second.network[0].tx_bytes, 2_010_000);
+    assert_eq!(count(), 2);
+    click(cx, "Stop monitoring");
+    advance(cx);
+    assert_eq!(count(), 2);
+
+    click(cx, "Review action");
+    click(cx, "Start monitoring");
+    wait(cx, "performance-network-Total");
+    assert_eq!(count(), 3);
+    cx.simulate_visibility_change(WindowVisibility::Hidden);
+    advance(cx);
+    cx.simulate_visibility_change(WindowVisibility::Visible);
+    advance(cx);
+    assert_eq!(count(), 3);
+    assert!(cx.debug_bounds("Stop monitoring").is_none());
+
+    click(cx, "Review action");
+    click(cx, "Start monitoring");
+    wait(cx, "Copy output");
+    assert_eq!(count(), 4);
+    click(cx, "Close");
+    advance(cx);
+    assert_eq!(count(), 4);
+
+    click(cx, "plugin-toolbar");
+    click(cx, "plugin-card-server-performance");
+    click(cx, "plugin-action-0");
+    click(cx, "Review action");
+    click(cx, "Start monitoring");
+    wait(cx, "Copy output");
+    assert_eq!(count(), 5);
+    // Deliver the real UI's disconnect notification while the fixture is
+    // still listening: any erroneous follow-up would increment its counter.
+    cx.update(|_, cx| panel.update(cx, |p, cx| p.plugin_disconnected(cx)));
+    advance(cx);
+    cx.read_entity(&panel, |p, _| {
+        assert!(
+            p.plugins.monitor.is_none()
+                && p.plugins.snapshot.is_none()
+                && p.plugins.result.is_none()
+        );
+    });
+    assert_eq!(count(), 5);
+    assert_eq!(fixture.auth.load(Ordering::SeqCst), 1);
 }

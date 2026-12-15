@@ -39,6 +39,7 @@ pub(super) struct Plugins {
     action: Option<usize>,
     fields: Vec<Entity<InputState>>,
     result: Option<PluginExecutionResult>,
+    snapshot: Option<performance::Snapshot>,
     monitor: Option<gpui::Task<()>>,
     visibility: Option<gpui::FocusHandle>,
     busy: Option<&'static str>,
@@ -61,11 +62,17 @@ impl Plugins {
         self.fields.clear();
         self.cancel_review();
         self.result = None;
+        self.snapshot = None;
         self.notice = None;
     }
 
     pub(super) fn cancel_review(&mut self) {
-        self.monitor = None;
+        if self.monitor.take().is_some() {
+            // A channel already dispatched can finish, but must not replace
+            // the last completed frame or become another run's baseline.
+            self.generation = self.generation.wrapping_add(1);
+            self.busy = None;
+        }
         self.prompt = None;
     }
 
@@ -187,7 +194,12 @@ impl Panels {
         backend: &Result<Backend, String>,
         session: Option<(String, bool, String)>,
     ) {
-        if self.plugins.busy.is_some() {
+        let same_session = match (&self.plugins.target, &session) {
+            (Some(a), Some((id, local, _))) => a.id == *id && a.local == *local,
+            (None, None) => true,
+            _ => false,
+        };
+        if same_session && self.plugins.busy.is_some() {
             return;
         }
         self.plugins = Plugins {
@@ -205,6 +217,8 @@ impl Panels {
     pub fn plugin_disconnected(&mut self, cx: &mut Context<Self>) {
         if self.plugins.target.take().is_some() {
             self.plugins.cancel_review();
+            self.plugins.snapshot = None;
+            self.plugins.result = None;
             self.plugins.notice = Some(Err(
                 "Session closed. Reconnect before running actions.".into()
             ));
@@ -549,7 +563,7 @@ impl Panels {
                 p,
                 "Stop monitoring",
                 |this, _, _| {
-                    this.plugins.monitor = None;
+                    this.plugins.cancel_review();
                 },
             )));
         }
@@ -569,7 +583,11 @@ impl Panels {
             );
         }
         let (id, body) = if let Some(busy) = self.plugins.busy {
-            ("plugin-busy", stack().child(busy))
+            let mut pending = stack().child(busy);
+            if let Some(snapshot) = &self.plugins.snapshot {
+                pending = pending.child(snapshot.render(p));
+            }
+            ("plugin-busy", pending)
         } else if let Some(Prompt::Import(manifest)) = &self.plugins.prompt {
             ("plugin-import", self.import_review(manifest, p, cx))
         } else if let Some(r) = self.plugins.record().cloned() {

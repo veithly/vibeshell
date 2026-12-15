@@ -34,6 +34,7 @@ mod transfers;
 
 #[derive(Clone)]
 struct Fixture {
+    status_reads: Arc<AtomicUsize>,
     auth: Arc<AtomicUsize>,
     client_key: Option<russh::keys::PublicKey>,
     destination: Option<u16>,
@@ -228,6 +229,26 @@ impl server::Handler for Peer {
         s: &mut server::Session,
     ) -> Result<(), Self::Error> {
         // Protocol fixture only: no command interpreter or process is invoked.
+        if data == crate::services::session::REMOTE_STATUS_COMMAND.as_bytes() {
+            // One fixed wire response per status exec; never interpret the command.
+            let n = self.fixture.status_reads.fetch_add(1, Ordering::SeqCst);
+            let rx = 1_000_000 + n * 40_000;
+            let tx = 2_000_000 + n * 10_000;
+            let sample = format!(
+                "===HOSTNAME===\nfixture-status\n===UPTIME===\n12345.0 0.0\n\
+                 ===LOADAVG===\n0.42 0.33 0.17 1/80 17\n===CPUCOUNT===\n4\n\
+                 ===CPUSTAT===\ncpu  10 0 10 80 0\n===MEMINFO===\n\
+                 MemTotal: 2048 kB\nMemAvailable: 512 kB\nSwapTotal: 1024 kB\nSwapFree: 768 kB\n\
+                 ===DISKINFO===\nFilesystem 1024-blocks Used Available Capacity Mounted on\n\
+                 /dev/fixture 4000 3000 1000 75% /\n===NETDEV===\nInter-| Receive | Transmit\n\
+                 face |bytes packets |bytes packets\neth0: {rx} 10 0 0 0 0 0 0 {tx} 20 0 0 0 0 0 0\n"
+            );
+            s.channel_success(id)?;
+            s.data(id, sample.into_bytes())?;
+            s.exit_status_request(id, 0)?;
+            s.eof(id)?;
+            return s.close(id);
+        }
         if data != b"inert-fixture 'two words'" {
             return s.channel_failure(id);
         }
@@ -449,12 +470,22 @@ fn serve(
     client_key: Option<russh::keys::PublicKey>,
     destination: Option<u16>,
 ) -> (u16, Arc<AtomicUsize>, String) {
+    serve_counted(rt, client_key, destination, Arc::default())
+}
+
+fn serve_counted(
+    rt: &tokio::runtime::Runtime,
+    client_key: Option<russh::keys::PublicKey>,
+    destination: Option<u16>,
+    status_reads: Arc<AtomicUsize>,
+) -> (u16, Arc<AtomicUsize>, String) {
     let socket = rt
         .block_on(tokio::net::TcpListener::bind(("127.0.0.1", 0)))
         .unwrap();
     let port = socket.local_addr().unwrap().port();
     let auth = Arc::new(AtomicUsize::new(0));
     let mut fixture = Fixture {
+        status_reads,
         auth: auth.clone(),
         client_key,
         destination,
@@ -487,6 +518,7 @@ pub struct SshFixture {
     pub profile: crate::Profile,
     pub destination: u16,
     pub auth: Arc<AtomicUsize>,
+    pub status_reads: Arc<AtomicUsize>,
     _runtime: tokio::runtime::Runtime,
     _root: tempfile::TempDir,
 }
@@ -498,7 +530,8 @@ impl SshFixture {
         let backend = crate::Backend::open_at(root.path()).unwrap();
         let rt = tokio::runtime::Runtime::new().unwrap();
         let (destination, _, _) = serve(&rt, None, None);
-        let (port, auth, _) = serve(&rt, None, Some(destination));
+        let status_reads = Arc::<AtomicUsize>::default();
+        let (port, auth, _) = serve_counted(&rt, None, Some(destination), status_reads.clone());
         let profile = backend
             .add_profile(crate::AddServerSpec {
                 name: "Loopback fixture".into(),
@@ -515,6 +548,7 @@ impl SshFixture {
             profile,
             destination,
             auth,
+            status_reads,
             _runtime: rt,
             _root: root,
         }
