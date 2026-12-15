@@ -332,16 +332,19 @@ fn capture_previews() {
                 "image color channels or size: {pixel:?}"
             );
         } else if name == "chime.wav" {
-            let accent = |x: u32| {
+            // A single vertical pixel column can cut through a near-zero
+            // phase bucket. Compare bands instead of individual columns.
+            let ink = |xmin, xmax| {
                 (140..330)
-                    .filter(|&y| {
+                    .flat_map(|y| (xmin..xmax).map(move |x| (x, y)))
+                    .filter(|&(x, y)| {
                         let p = frame.get_pixel(x, y);
                         p[2] > 150 && p[0] < 100 && p[1] < 140
                     })
                     .count()
             };
-            assert!(accent(400) > 90, "missing waveform");
-            assert!(accent(48) < 45, "waveform lost its amplitude envelope");
+            assert!(ink(350, 450) > 7000, "missing waveform");
+            assert!(ink(40, 100) < 2100, "waveform lost its amplitude envelope");
         } else {
             let ink = |x0, x1| {
                 (160..380)
