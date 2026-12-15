@@ -5,6 +5,7 @@ mod paths;
 mod plugins;
 mod profile;
 mod settings;
+mod tunnels;
 use crate::terminal::Preferences;
 pub(crate) use settings::input_colors;
 
@@ -25,6 +26,7 @@ pub fn init(cx: &mut App) {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Page {
+    Tunnels,
     Plugins,
     Files,
     Settings,
@@ -41,6 +43,7 @@ pub struct Panels {
     page: Page,
     theme: String,
     files: Files,
+    tunnels: tunnels::Tunnels,
     plugins: plugins::Plugins,
     profile: Option<ProfileForm>,
     profile_backend: Option<vibeshell_native_core::Backend>,
@@ -155,6 +158,7 @@ impl Panels {
             page: Page::Files,
             theme: "paper-white".into(),
             files: Files::default(),
+            tunnels: Default::default(),
             plugins: plugins::Plugins::default(),
             profile: None,
             profile_backend: None,
@@ -176,6 +180,9 @@ impl Panels {
         }
         if page != Page::Plugins {
             self.plugins.cancel_review();
+        }
+        if page != Page::Tunnels {
+            self.tunnels.hide();
         }
         self.page = page;
         self.theme = theme.to_string();
@@ -201,6 +208,7 @@ impl Panels {
         }
         self.profile = None;
         self.plugins.cancel_review();
+        self.tunnels.hide();
         cx.emit(PanelEvent::Close);
     }
 }
@@ -213,6 +221,7 @@ impl Render for Panels {
         }
         let p = palette(&self.theme);
         let (title, body) = match self.page {
+            Page::Tunnels => ("SSH Tunnels", self.tunnel_view(p, cx).into_any_element()),
             Page::Plugins => (
                 "Plugins",
                 self.plugin_view(window, p, cx).into_any_element(),

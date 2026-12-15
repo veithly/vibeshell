@@ -545,6 +545,16 @@ impl Workspace {
         let available = self
             .current()
             .is_some_and(|s| s.read(cx).connected.is_some());
+        if available
+            && self.current().is_some_and(|s| {
+                matches!(s.read(cx).target, vibeshell_native_core::Target::Saved(_))
+            })
+        {
+            bar = bar.child(
+                tool("SSH Tunnels", icon::TUNNELS, p)
+                    .on_click(cx.listener(|s, _, w, cx| s.panel(Page::Tunnels, w, cx))),
+            );
+        }
         bar.child(
             tool("Files", icon::FILES, p)
                 .when(!available, |d| d.opacity(0.45).cursor_default())

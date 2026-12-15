@@ -151,6 +151,22 @@ impl Session {
     }
 
     pub fn show(&mut self, page: Page, backend: &Result<Backend, String>, cx: &mut Context<Self>) {
+        if page == Page::Tunnels {
+            let (Some(session), Target::Saved(server), Ok(host)) =
+                (&self.connected, &self.target, backend)
+            else {
+                return;
+            };
+            self.panels.update(cx, |panels, cx| {
+                panels.set_tunnels(
+                    host.clone(),
+                    session.clone(),
+                    server.clone(),
+                    self.title.clone(),
+                    cx,
+                );
+            });
+        }
         if page == Page::Plugins {
             let target = self
                 .connected
@@ -227,7 +243,10 @@ impl Session {
                     cx.notify();
                 }
                 Ok(BackendEvent::Closed) | Err(TryRecvError::Disconnected) => {
-                    self.panels.update(cx, |p, cx| p.plugin_disconnected(cx));
+                    self.panels.update(cx, |p, cx| {
+                        p.plugin_disconnected(cx);
+                        p.tunnel_disconnected(cx);
+                    });
                     self.connected = None;
                     self.ended = true;
                     self.challenge = None;

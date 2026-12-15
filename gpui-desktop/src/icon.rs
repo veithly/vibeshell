@@ -17,6 +17,7 @@ pub const SETTINGS: &str =
 pub const PLUGINS: &str =
     "M4 5h5a3 3 0 1 1 6 0h4v5a3 3 0 1 1 0 6v4h-5a3 3 0 1 0-6 0H4v-5a3 3 0 1 0 0-6z";
 pub const DOCUMENT: &str = "M5 3h9l5 5v13H5zM14 3v5h5M9 12h6M9 16h5";
+pub const TUNNELS: &str = "M3 7h18l-4-4M21 17H3l4 4";
 pub const FILES: &str = "M3 19V5h7l2 3h8v4M3 19h16l3-7H7z";
 pub const OUT: &str = "M14 4h6v6M20 4L10 14M10 5H4v15h15v-6";
 pub const BACK: &str = "M3 12h17M3 12l7-7M3 12l7 7";
