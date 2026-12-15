@@ -70,6 +70,8 @@ impl Session {
                 }
             })
             .detach();
+            // Keep the toolbar's REC indicator in sync even when the panel closes.
+            cx.observe(&panels, |_, _, cx| cx.notify()).detach();
             cx.subscribe_in(
                 &panels,
                 window,
@@ -160,6 +162,19 @@ impl Session {
     }
 
     pub fn show(&mut self, page: Page, backend: &Result<Backend, String>, cx: &mut Context<Self>) {
+        if page == Page::Recordings {
+            let Ok(host) = backend else {
+                return;
+            };
+            let (owner, label) = match (&self.connected, &self.target) {
+                (Some(id), Target::Saved(server)) => {
+                    (Some((id.clone(), server.clone())), self.title.clone())
+                }
+                _ => (None, "Local recording history".into()),
+            };
+            self.panels
+                .update(cx, |p, cx| p.set_recordings(host.clone(), owner, label, cx));
+        }
         if page == Page::Tunnels {
             let (Some(session), Target::Saved(server), Ok(host)) =
                 (&self.connected, &self.target, backend)
@@ -254,6 +269,7 @@ impl Session {
                 Ok(BackendEvent::Closed) | Err(TryRecvError::Disconnected) => {
                     self.panels.update(cx, |p, cx| {
                         p.plugin_disconnected(cx);
+                        p.recording_disconnected(cx);
                         p.tunnel_disconnected(cx);
                     });
                     self.connected = None;

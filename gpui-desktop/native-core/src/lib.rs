@@ -59,8 +59,10 @@ pub use backend::{Backend, BackendEvent, Profile, Target, Terminal};
 
 mod files;
 mod local_files;
+mod recordings;
 mod tunnel_panel;
 pub use files::{Sftp, SftpCommand, SftpEntry, SftpResponse, Transfer};
+pub use recordings::{RecordingAction, RecordingPanel, TRANSCRIPT_BYTES};
 pub use tunnel_panel::{TunnelAction, TunnelSnapshot};
 
 #[cfg(any(test, feature = "loopback-fixture"))]

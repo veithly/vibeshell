@@ -20,6 +20,7 @@ struct LoggerHandle {
     /// Signaling this sender tells the writer task to flush and exit cleanly
     /// instead of being aborted mid-write.
     shutdown: tokio::sync::oneshot::Sender<()>,
+    writer: tokio::task::JoinHandle<Result<()>>,
 }
 
 pub struct SessionLogger {
@@ -47,38 +48,60 @@ impl SessionLogger {
         }
     }
 
+    pub fn directory(&self) -> &std::path::Path {
+        &self.log_dir
+    }
+
     /// Start recording a session's terminal output
     pub async fn start_recording(&self, session: Arc<Session>, server_id: &str) -> Result<String> {
         let session_id = session.id.clone();
 
-        // Check if already recording
-        {
-            let loggers = self.active_loggers.read().await;
-            if loggers.values().any(|h| h.session_id == session_id) {
-                return Err(anyhow::anyhow!(
-                    "Session {} is already being recorded",
-                    session_id
-                ));
-            }
-        }
+        // Reserve the session until opening the file and installing the writer
+        // have both completed. A simultaneous start/stop must not race setup.
+        let mut loggers = self.active_loggers.write().await;
+        anyhow::ensure!(
+            !loggers.values().any(|h| h.session_id == session_id),
+            "Session {} is already being recorded",
+            session_id
+        );
+        anyhow::ensure!(session.server_id == server_id, "Recording profile changed.");
+        anyhow::ensure!(Uuid::parse_str(&session_id).is_ok(), "Invalid session ID.");
+        tokio::fs::create_dir_all(&self.log_dir).await?;
+        anyhow::ensure!(
+            tokio::fs::symlink_metadata(&self.log_dir).await?.is_dir(),
+            "Recording root is not a directory"
+        );
 
         // Create directory for this session's recordings
         let session_dir = self.log_dir.join(&session_id);
         tokio::fs::create_dir_all(&session_dir).await?;
+        anyhow::ensure!(
+            tokio::fs::symlink_metadata(&session_dir).await?.is_dir(),
+            "Recording folder is not a directory"
+        );
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            let _ = std::fs::set_permissions(&session_dir, std::fs::Permissions::from_mode(0o700));
+            std::fs::set_permissions(&session_dir, std::fs::Permissions::from_mode(0o700))?;
         }
 
         // Generate file path
         let now = Utc::now();
-        let filename = now.format("%Y-%m-%d_%H-%M-%S.log").to_string();
-        let file_path = session_dir.join(&filename);
-        let file_path_str = file_path.to_string_lossy().to_string();
-
-        // Create recording in database
+        // Stopping and restarting in one second must not overwrite a previous log.
         let recording_id = Uuid::new_v4().to_string();
+        let filename = format!("{}_{recording_id}.log", now.format("%Y-%m-%d_%H-%M-%S"));
+        let file_path = session_dir.join(&filename);
+        let file_path_str = file_path
+            .to_str()
+            .ok_or_else(|| anyhow::anyhow!("Invalid recording directory"))?
+            .to_string();
+        let mut options = tokio::fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        options.mode(0o600);
+        let file = options.open(&file_path).await?;
+
+        // Only report a recording after its private output file exists.
         let mut recording = Recording {
             id: recording_id.clone(),
             session_id: session_id.clone(),
@@ -89,7 +112,11 @@ impl SessionLogger {
             sync_status: SyncStatus::Local,
         };
 
-        self.database.recording_add(&mut recording)?;
+        if let Err(error) = self.database.recording_add(&mut recording) {
+            drop(file);
+            let _ = tokio::fs::remove_file(&file_path).await;
+            return Err(error);
+        }
 
         // Subscribe to session output
         let mut receiver = session.subscribe();
@@ -100,22 +127,8 @@ impl SessionLogger {
         // Shutdown signal: stop_recording sends on this so the writer can
         // flush its BufWriter before exiting instead of being aborted.
         let (shutdown_tx, mut shutdown_rx) = tokio::sync::oneshot::channel::<()>();
-        tokio::spawn(async move {
-            let file = match tokio::fs::File::create(&fp).await {
-                Ok(f) => f,
-                Err(e) => {
-                    error!("[SessionLogger] Failed to create log file {:?}: {}", fp, e);
-                    return;
-                }
-            };
-            // Recording files may contain sensitive terminal output; keep
-            // them private to the user.
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                let _ = std::fs::set_permissions(&fp, std::fs::Permissions::from_mode(0o600));
-            }
-
+        let writer = tokio::spawn(async move {
+            let mut incomplete = false;
             let mut writer = tokio::io::BufWriter::new(file);
             let mut flush_interval = tokio::time::interval(std::time::Duration::from_secs(5));
 
@@ -125,46 +138,57 @@ impl SessionLogger {
                 tokio::select! {
                     biased;
                     _ = &mut shutdown_rx => {
+                        // Drain just the pending messages, not an unbounded feed.
+                        for _ in 0..receiver.len() {
+                            match receiver.try_recv() {
+                                Ok(data) => writer.write_all(&data).await?,
+                                Err(tokio::sync::broadcast::error::TryRecvError::Lagged(_)) => {
+                                    incomplete = true;
+                                }
+                                Err(_) => break,
+                            }
+                        }
                         break;
                     }
                     result = receiver.recv() => {
                         match result {
                             Ok(data) => {
-                                if let Err(e) = writer.write_all(&data).await {
-                                    error!("[SessionLogger] Write error for {}: {}", rec_id, e);
-                                    break;
-                                }
+                                writer.write_all(&data).await?;
                             }
                             Err(tokio::sync::broadcast::error::RecvError::Closed) => {
                                 info!("[SessionLogger] Channel closed for {}", rec_id);
                                 break;
                             }
                             Err(tokio::sync::broadcast::error::RecvError::Lagged(n)) => {
+                                incomplete = true;
                                 warn!("[SessionLogger] Lagged {} messages for {}", n, rec_id);
                             }
                         }
                     }
                     _ = flush_interval.tick() => {
-                        if let Err(e) = writer.flush().await {
-                            error!("[SessionLogger] Flush error for {}: {}", rec_id, e);
-                        }
+                        writer.flush().await?;
                     }
                 }
             }
 
             // Final flush
-            let _ = writer.flush().await;
+            writer.flush().await?;
+            anyhow::ensure!(
+                !incomplete,
+                "Recording may be incomplete: some output was skipped."
+            );
             info!("[SessionLogger] Finished recording {}", rec_id);
+            Ok(())
         });
 
         // Store the handle
-        let mut loggers = self.active_loggers.write().await;
         loggers.insert(
             recording_id.clone(),
             LoggerHandle {
                 recording_id: recording_id.clone(),
                 session_id,
                 shutdown: shutdown_tx,
+                writer,
             },
         );
 
@@ -175,22 +199,25 @@ impl SessionLogger {
         Ok(recording_id)
     }
 
+    async fn finish(&self, handle: LoggerHandle) -> Result<()> {
+        let _ = handle.shutdown.send(());
+        // Do not expose an ended recording until the writer actually flushed.
+        // On I/O failure keep the row without ended_at as an interrupted log.
+        handle.writer.await??;
+        self.database
+            .recording_update_ended(&handle.recording_id, Utc::now().timestamp())?;
+        Ok(())
+    }
+
     /// Stop an active recording
     pub async fn stop_recording(&self, recording_id: &str) -> Result<()> {
-        let mut loggers = self.active_loggers.write().await;
-
-        if let Some(handle) = loggers.remove(recording_id) {
-            // Signal the writer to flush and exit instead of aborting it,
-            // which would discard up to 5s of unflushed output.
-            let _ = handle.shutdown.send(());
-            // Update ended_at in database
-            let now = Utc::now().timestamp();
-            self.database.recording_update_ended(recording_id, now)?;
-            info!("[SessionLogger] Stopped recording {}", recording_id);
-            Ok(())
-        } else {
-            Err(anyhow::anyhow!("Recording {} not found", recording_id))
-        }
+        let handle = self
+            .active_loggers
+            .write()
+            .await
+            .remove(recording_id)
+            .ok_or_else(|| anyhow::anyhow!("Recording {} not found", recording_id))?;
+        self.finish(handle).await
     }
 
     /// Check if a session is being recorded
@@ -210,31 +237,25 @@ impl SessionLogger {
 
     /// Stop all active recordings
     pub async fn stop_all(&self) {
-        let mut loggers = self.active_loggers.write().await;
-        let now = Utc::now().timestamp();
-
-        for (id, handle) in loggers.drain() {
-            let _ = handle.shutdown.send(());
-            let _ = self.database.recording_update_ended(&id, now);
-            info!("[SessionLogger] Stopped recording {}", id);
+        let pending: Vec<_> = self
+            .active_loggers
+            .write()
+            .await
+            .drain()
+            .map(|(_, h)| h)
+            .collect();
+        for handle in pending {
+            if let Err(error) = self.finish(handle).await {
+                error!("[SessionLogger] Failed to finish recording: {error}");
+            }
         }
     }
 
     /// Stop all recordings for a specific session
     pub async fn stop_for_session(&self, session_id: &str) {
-        let mut loggers = self.active_loggers.write().await;
-        let now = Utc::now().timestamp();
-
-        let to_remove: Vec<String> = loggers
-            .iter()
-            .filter(|(_, h)| h.session_id == session_id)
-            .map(|(k, _)| k.clone())
-            .collect();
-
-        for id in to_remove {
-            if let Some(handle) = loggers.remove(&id) {
-                let _ = handle.shutdown.send(());
-                let _ = self.database.recording_update_ended(&id, now);
+        if let Some(id) = self.get_recording_id(session_id).await {
+            if let Err(error) = self.stop_recording(&id).await {
+                error!("[SessionLogger] Failed to finish recording: {error}");
             }
         }
     }

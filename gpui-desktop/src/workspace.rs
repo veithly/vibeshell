@@ -400,7 +400,7 @@ impl Workspace {
                     .pending_for(tab.session.read(cx).connected.as_ref())
             {
                 self.notice = Some(
-                    "Finish file operations and save or discard edits before closing this session."
+                    "Stop any recording, finish transfers and resolve edits before closing this session."
                         .into(),
                 );
             } else {
@@ -453,7 +453,7 @@ impl Workspace {
             self.notice = Some("Save or discard your file edits before quitting.".into());
         } else if self.has_pending_changes(cx) {
             self.notice = Some(
-                "Finish file operations and save or discard pending edits before quitting.".into(),
+                "Stop any recordings, finish transfers and resolve edits before quitting.".into(),
             );
         } else if self.tabs.is_empty() {
             return true;
@@ -501,6 +501,13 @@ impl Workspace {
         {
             current.update(cx, |s, cx| s.show(page, &self.backend, cx));
             return;
+        }
+        if page == Page::Recordings
+            && let Ok(backend) = &self.backend
+        {
+            self.panels.update(cx, |p, cx| {
+                p.set_recordings(backend.clone(), None, "Local recording history".into(), cx)
+            });
         }
         if page == Page::Plugins {
             self.panels

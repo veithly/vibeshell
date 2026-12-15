@@ -4,6 +4,7 @@ mod files;
 pub(crate) mod paths;
 mod plugins;
 mod profile;
+mod recordings;
 mod settings;
 mod tunnels;
 use crate::terminal::Preferences;
@@ -26,6 +27,7 @@ pub fn init(cx: &mut App) {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Page {
+    Recordings,
     Tunnels,
     Plugins,
     Files,
@@ -43,6 +45,7 @@ pub struct Panels {
     page: Page,
     theme: String,
     files: Files,
+    recordings: recordings::Recordings,
     tunnels: tunnels::Tunnels,
     plugins: plugins::Plugins,
     profile: Option<ProfileForm>,
@@ -158,6 +161,7 @@ impl Panels {
             page: Page::Files,
             theme: "paper-white".into(),
             files: Files::default(),
+            recordings: Default::default(),
             tunnels: Default::default(),
             plugins: plugins::Plugins::default(),
             profile: None,
@@ -181,6 +185,9 @@ impl Panels {
         if page != Page::Plugins {
             self.plugins.cancel_review();
         }
+        if page != Page::Recordings {
+            self.recordings.hide();
+        }
         if page != Page::Tunnels {
             self.tunnels.hide();
         }
@@ -191,7 +198,7 @@ impl Panels {
     }
 
     pub fn is_dirty(&self) -> bool {
-        self.files.busy() || self.files.dirty() || self.saving_profile()
+        self.recording_pending() || self.files.busy() || self.files.dirty() || self.saving_profile()
     }
 
     fn close(&mut self, cx: &mut Context<Self>) {
@@ -208,6 +215,7 @@ impl Panels {
         }
         self.profile = None;
         self.plugins.cancel_review();
+        self.recordings.hide();
         self.tunnels.hide();
         cx.emit(PanelEvent::Close);
     }
@@ -221,6 +229,7 @@ impl Render for Panels {
         }
         let p = palette(&self.theme);
         let (title, body) = match self.page {
+            Page::Recordings => ("Recordings", self.recordings_view(p, cx).into_any_element()),
             Page::Tunnels => ("SSH Tunnels", self.tunnel_view(p, cx).into_any_element()),
             Page::Plugins => (
                 "Plugins",

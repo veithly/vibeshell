@@ -466,6 +466,14 @@ impl Workspace {
                         geo.tabs.insert(id, b);
                     }))
                     .child(div().size(px(7.)).rounded_full().bg(color))
+                    .when(session.panels.read(cx).is_recording(), |d| {
+                        d.child(
+                            div()
+                                .debug_selector(|| "recording-indicator".into())
+                                .text_color(p.red)
+                                .child("REC"),
+                        )
+                    })
                     .child(
                         div()
                             .w(px(112.))
@@ -559,6 +567,12 @@ impl Workspace {
         let available = self
             .current()
             .is_some_and(|s| s.read(cx).connected.is_some());
+        if self.backend.is_ok() {
+            bar = bar.child(
+                tool("Recordings", icon::RECORDINGS, p)
+                    .on_click(cx.listener(|s, _, w, cx| s.panel(Page::Recordings, w, cx))),
+            );
+        }
         if available
             && self.current().is_some_and(|s| {
                 matches!(s.read(cx).target, vibeshell_native_core::Target::Saved(_))

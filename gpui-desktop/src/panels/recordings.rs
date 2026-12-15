@@ -1,0 +1,273 @@
+//! Explicit SSH output capture. The log is a byte stream, not a keystroke
+//! macro: its viewer is a separate, inert terminal parser without a PTY.
+use super::{Panels, button, row};
+use crate::theme::Palette;
+use gpui::{Context, Div, div, prelude::*, px};
+use std::{sync::mpsc::TryRecvError, time::Duration};
+use vibeshell_native_core::{Backend, RecordingAction as Action, RecordingPanel, TRANSCRIPT_BYTES};
+
+#[derive(Default)]
+pub(super) struct Recordings {
+    backend: Option<Backend>,
+    owner: Option<(String, String)>,
+    label: String,
+    review: Option<Action>,
+    panel: RecordingPanel,
+    busy: bool,
+    changing: bool,
+    transcript: Option<String>,
+}
+
+impl Recordings {
+    pub(super) fn hide(&mut self) {
+        self.review = None;
+        self.transcript = None;
+    }
+}
+
+fn transcript(bytes: &[u8]) -> String {
+    // The historical log has no timing or geometry. Keep output bounded,
+    // never send escape sequences, cursor reports or OSC back to a host.
+    let mut parser = vt100::Parser::new(36, 100, 0);
+    parser.process(&bytes[..bytes.len().min(TRANSCRIPT_BYTES)]);
+    let mut text = parser.screen().contents();
+    text.retain(|c| !matches!(c, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}'));
+    if bytes.len() > TRANSCRIPT_BYTES {
+        text.push_str("\n[Preview limited to the first 256 KiB.]");
+    }
+    text
+}
+
+impl Panels {
+    pub fn set_recordings(
+        &mut self,
+        backend: Backend,
+        owner: Option<(String, String)>,
+        label: String,
+        cx: &mut Context<Self>,
+    ) {
+        let s = &mut self.recordings;
+        if s.owner != owner {
+            *s = Recordings::default();
+        }
+        s.owner = owner;
+        s.label = label;
+        s.backend = Some(backend);
+        s.hide();
+        self.recording(Action::List, cx);
+    }
+
+    pub fn recording_disconnected(&mut self, cx: &mut Context<Self>) {
+        self.recordings = Recordings::default();
+        cx.notify();
+    }
+
+    pub fn is_recording(&self) -> bool {
+        self.recordings.panel.active.is_some()
+    }
+
+    pub fn recording_pending(&self) -> bool {
+        self.recordings.changing || self.is_recording()
+    }
+
+    fn recording(&mut self, action: Action, cx: &mut Context<Self>) {
+        let s = &mut self.recordings;
+        if s.busy {
+            return;
+        }
+        let Some(backend) = &s.backend else { return };
+        let changing = matches!(action, Action::Start | Action::Stop(_));
+        let owner = s.owner.clone();
+        let receiver = match backend.recording_request(owner.clone(), action) {
+            Ok(rx) => rx,
+            Err(error) => {
+                s.panel.error = Some(error);
+                return;
+            }
+        };
+        s.panel.error = None;
+        s.hide();
+        s.busy = true;
+        s.changing = changing;
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let result = loop {
+                match receiver.try_recv() {
+                    Ok(panel) => break Some(panel),
+                    Err(TryRecvError::Disconnected) => break None,
+                    Err(TryRecvError::Empty) => {
+                        cx.background_executor()
+                            .timer(Duration::from_millis(20))
+                            .await
+                    }
+                }
+            };
+            let _ = this.update(cx, |this, cx| {
+                let s = &mut this.recordings;
+                if s.owner != owner {
+                    return;
+                }
+                s.busy = false;
+                s.changing = false;
+                if let Some(mut panel) = result {
+                    let output = panel.output.take();
+                    if this.page == super::Page::Recordings {
+                        s.transcript = output.as_deref().map(transcript);
+                    }
+                    s.panel = panel;
+                } else {
+                    s.panel.error =
+                        Some("Recording worker stopped. Refresh to check the state.".into());
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub(super) fn recordings_view(&self, p: Palette, cx: &Context<Self>) -> Div {
+        let s = &self.recordings;
+        let mut root = div()
+            .size_full()
+            .id("recording-history")
+            .overflow_y_scroll()
+            .child(
+                div()
+                    .p(px(10.))
+                    .text_color(p.fg_dark)
+                    .child(s.label.clone()),
+            );
+        if s.backend.is_none() {
+            return div()
+                .p_3()
+                .child("Session ended. Reopen Recordings to see the history.");
+        }
+        if s.busy {
+            return div().p_3().child("Updating recordings…");
+        }
+        if let Some(err) = &s.panel.error {
+            root = root.child(div().p_2().text_color(p.red).child(err.clone()));
+        }
+        if let Some(review) = &s.review {
+            let (label, warning) = if matches!(review, Action::Start) {
+                (
+                    "Start recording",
+                    "Save this SSH session’s output to a private local log? Output may include sensitive information. Recording continues if you hide this panel. Stop before closing the tab.",
+                )
+            } else {
+                (
+                    "Delete log",
+                    "Permanently delete the selected recording from this device?",
+                )
+            };
+            let detail = match review {
+                Action::Delete(id) => s
+                    .panel
+                    .items
+                    .iter()
+                    .find(|item| &item.id == id)
+                    .map(|item| item.label.clone())
+                    .unwrap_or_default(),
+                _ => String::new(),
+            };
+            return div()
+                .p_3()
+                .child(s.label.clone())
+                .child(detail)
+                .child(div().py_2().child(warning))
+                .child(
+                    row()
+                        .child(button(cx, p, "Cancel", |this, _, _| {
+                            this.recordings.review = None
+                        }))
+                        .child(button(cx, p, label, |this, _, cx| {
+                            if let Some(action) = this.recordings.review.take() {
+                                this.recording(action, cx);
+                            }
+                        })),
+                );
+        }
+        let mut controls = row().px_2();
+        if let Some(id) = s.panel.active.clone() {
+            controls = controls.child(
+                button(cx, p, "Stop recording", move |this, _, cx| {
+                    this.recording(Action::Stop(id.clone()), cx)
+                })
+                .text_color(p.red),
+            );
+        } else if s.owner.is_some() {
+            controls = controls.child(button(cx, p, "Record SSH output", |this, _, _| {
+                this.recordings.review = Some(Action::Start)
+            }));
+        }
+        root = root.child(controls.child(button(cx, p, "Refresh", |this, _, cx| {
+            this.recording(Action::List, cx)
+        })));
+        if let Some(text) = &s.transcript {
+            return div().size_full().child(
+                root.child(
+                    div()
+                        .p_2()
+                        .child(button(cx, p, "Back to recordings", |this, _, _| {
+                            this.recordings.transcript = None
+                        })),
+                )
+                .child(
+                    div()
+                        .p_2()
+                        .text_color(p.fg_dark)
+                        .child("Read-only · final screen of 100 × 36 replay (up to 256 KiB)"),
+                )
+                .child(
+                    div()
+                        .p_2()
+                        .text_size(px(12.))
+                        .bg(p.bg_dark)
+                        .child(text.clone()),
+                ),
+            );
+        }
+        if s.panel.items.is_empty() {
+            return div().size_full().child(
+                root.child(
+                    div()
+                        .p_3()
+                        .text_color(p.fg_dark)
+                        .child("No recordings yet."),
+                ),
+            );
+        }
+        for (index, item) in s.panel.items.iter().enumerate() {
+            let mut line = row().child(item.label.clone());
+            if item.complete {
+                let view = item.id.clone();
+                let remove = item.id.clone();
+                line = line
+                    .child(
+                        button(cx, p, "Review", move |this, _, cx| {
+                            this.recording(Action::View(view.clone()), cx)
+                        })
+                        .debug_selector(move || format!("recording-view-{index}").into()),
+                    )
+                    .child(
+                        button(cx, p, "Delete", move |this, _, _| {
+                            this.recordings.review = Some(Action::Delete(remove.clone()))
+                        })
+                        .debug_selector(move || format!("recording-delete-{index}").into()),
+                    );
+            }
+            root = root.child(
+                div()
+                    .id(("recording", index))
+                    .p_2()
+                    .border_b_1()
+                    .border_color(p.bg_hl)
+                    .child(line),
+            );
+        }
+        div().size_full().child(root)
+    }
+}
+
+#[cfg(all(test, feature = "ui-tests"))]
+mod tests;
