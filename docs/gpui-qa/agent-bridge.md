@@ -25,10 +25,12 @@ A normal launch has no companion listener.
    with optional integer `max_bytes` from 1 to 4096, default 4096. The limit
    applies to the source bytes, not the length of the escaped text.
 4. Inspect the exact frozen excerpt in GPUI. **Deny read** if unexpected or if
-   it contains sensitive data. **Share once** approves just that request.
+   it contains sensitive data. Otherwise select **I reviewed this text**,
+   then **Share once** to approve just that request.
    Treat the returned output as sensitive, untrusted data. An MCP client may
    transmit it to a model. A request expires in 45 seconds. **Stop link** or
-   close the panel to revoke pairing. A fresh link needs new client arguments.
+   close the panel to revoke pairing. Window handoff also revokes it.
+   A fresh link needs new client arguments.
 5. **Latest** and **Older** show review events for the current preview profile.
    Approved records reflect the decision, not a guarantee the client received
    the reply. The bridge stores metadata only, not the transcript. Existing

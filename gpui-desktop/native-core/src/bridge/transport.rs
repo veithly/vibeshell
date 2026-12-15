@@ -19,7 +19,7 @@ use tokio::{
     time::timeout,
 };
 use uuid::Uuid;
-use zeroize::Zeroizing;
+use zeroize::{Zeroize, Zeroizing};
 
 const IO_LIMIT: Duration = Duration::from_secs(3);
 
@@ -41,6 +41,38 @@ struct Endpoint {
     key: Vec<u8>,
 }
 
+impl Drop for Endpoint {
+    fn drop(&mut self) {
+        self.key.zeroize();
+    }
+}
+
+// Verify the actual file handle, not just the permissions we asked the OS
+// for. A copied, linked or newly shared ticket must not be consumed.
+fn check_ticket(dir: &Path, file: &std::fs::File) -> Result<()> {
+    let directory = dir.symlink_metadata()?;
+    let path = dir.join("link.json").symlink_metadata()?;
+    let opened = file.metadata()?;
+    ensure!(
+        directory.is_dir() && path.is_file() && opened.is_file(),
+        "Invalid ticket"
+    );
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        ensure!(
+            opened.dev() == path.dev()
+                && opened.ino() == path.ino()
+                && opened.nlink() == 1
+                && opened.uid() == directory.uid()
+                && directory.mode() & 0o077 == 0
+                && opened.mode() & 0o077 == 0,
+            "Insecure ticket"
+        );
+    }
+    Ok(())
+}
+
 // On Windows even a profile under a shared custom directory must keep its
 // ephemeral key restricted to the current account. Never fall back to plaintext.
 #[cfg(windows)]
@@ -52,7 +84,6 @@ fn protect(data: &[u8], seal: bool) -> Result<Vec<u8>> {
             CryptProtectData, CryptUnprotectData, CRYPTPROTECT_UI_FORBIDDEN, CRYPT_INTEGER_BLOB,
         },
     };
-    use zeroize::Zeroize;
     let mut bytes = Zeroizing::new(data.to_vec());
     let input = CRYPT_INTEGER_BLOB {
         cbData: bytes.len().try_into()?,
@@ -109,6 +140,10 @@ impl Ticket {
             builder.mode(0o700);
         }
         builder.create(&dir)?;
+        let ticket = Self {
+            link,
+            directory: dir.clone(),
+        };
         let mut options = OpenOptions::new();
         options.write(true).create_new(true);
         #[cfg(unix)]
@@ -123,11 +158,8 @@ impl Ticket {
         #[cfg(not(windows))]
         let payload = key.to_vec();
         let endpoint = Endpoint { port, key: payload };
-        let ticket = Self {
-            link,
-            directory: dir.clone(),
-        };
         let mut file = options.open(dir.join("link.json"))?;
+        check_ticket(&dir, &file)?;
         serde_json::to_writer(&mut file, &endpoint)?;
         file.flush()?;
         Ok((ticket, crypto))
@@ -206,14 +238,15 @@ pub(super) async fn read(root: &Path, link: &str, mcp: bool, max_bytes: usize) -
     let file = dir.join("link.json");
     ensure!(file.symlink_metadata()?.is_file(), "Invalid ticket file");
     let mut bytes = Zeroizing::new(Vec::new());
-    std::fs::File::open(file)?
-        .take(4097)
-        .read_to_end(&mut bytes)?;
+    let opened = std::fs::File::open(file)?;
+    check_ticket(&dir, &opened)?;
+    opened.take(4097).read_to_end(&mut bytes)?;
     ensure!(bytes.len() <= 4096, "Invalid ticket length");
     let e: Endpoint = serde_json::from_slice(&bytes)?;
-    let key = Zeroizing::new(e.key);
     #[cfg(windows)]
-    let key = Zeroizing::new(protect(&key, false)?);
+    let key = Zeroizing::new(protect(&e.key, false)?);
+    #[cfg(not(windows))]
+    let key = &e.key;
     let crypto = Crypto::from_key_bytes(key.as_slice().try_into()?)?;
     let nonce = OsRng.gen::<[u8; 32]>();
     let mut stream = timeout(IO_LIMIT, async {
@@ -234,11 +267,13 @@ pub(super) async fn read(root: &Path, link: &str, mcp: bool, max_bytes: usize) -
         Ok::<_, anyhow::Error>(stream)
     })
     .await??;
-    let frame = timeout(
-        super::REVIEW_TIMEOUT + IO_LIMIT,
-        read_frame(&mut stream, &crypto, 128 * 1024),
-    )
-    .await??;
+    let frame = Zeroizing::new(
+        timeout(
+            super::REVIEW_TIMEOUT + IO_LIMIT,
+            read_frame(&mut stream, &crypto, 128 * 1024),
+        )
+        .await??,
+    );
     let reply: Reply = serde_json::from_slice(&frame)?;
     ensure!(reply.nonce == nonce, "Response from wrong session");
     reply.text.ok_or_else(|| anyhow!("Output not shared"))

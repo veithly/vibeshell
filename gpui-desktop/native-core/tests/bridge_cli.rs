@@ -193,3 +193,38 @@ fn closing_owner_or_review_does_not_grant_access() {
     assert!(!result.status.success() && result.stdout.is_empty());
     assert_eq!(f.auth.load(Ordering::SeqCst), 1);
 }
+
+#[cfg(unix)]
+#[test]
+fn companion_rejects_shared_or_aliased_tickets_without_prompting() {
+    use std::{
+        fs,
+        os::unix::fs::{symlink, PermissionsExt},
+    };
+    let f = SshFixture::new();
+    let (_term, id) = connection(&f);
+    let b = f.backend.share_ssh_excerpt(&id).unwrap();
+    let dir = f
+        .bridge_test_profile()
+        .join(format!("session-{}", b.link()));
+    let file = dir.join("link.json");
+    let other = dir.join("copy.json");
+    let denied = || {
+        let result = request(&f, &b, None).wait_with_output().unwrap();
+        assert!(!result.status.success() && result.stdout.is_empty());
+        assert!(b.pending().is_none());
+    };
+    fs::set_permissions(&dir, fs::Permissions::from_mode(0o710)).unwrap();
+    denied();
+    fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
+    fs::set_permissions(&file, fs::Permissions::from_mode(0o640)).unwrap();
+    denied();
+    fs::set_permissions(&file, fs::Permissions::from_mode(0o600)).unwrap();
+    fs::hard_link(&file, &other).unwrap();
+    denied();
+    fs::remove_file(&file).unwrap();
+    symlink(&other, &file).unwrap();
+    denied();
+    fs::remove_file(&other).unwrap();
+    assert!(f.backend.share_history(None).unwrap().0.is_empty());
+}

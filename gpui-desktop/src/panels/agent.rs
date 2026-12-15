@@ -13,6 +13,7 @@ pub(super) struct Agent {
     visibility: Option<FocusHandle>,
     poll: Option<Task<()>>,
     displayed: Option<String>,
+    reviewed: Option<String>,
     history: Vec<String>,
     more: Option<i64>,
 }
@@ -33,10 +34,15 @@ impl Agent {
     fn stop(&mut self) {
         self.link = None;
         self.displayed = None;
+        self.reviewed = None;
         self.poll = None;
     }
 
     fn decide(&mut self, id: &str, approved: bool) {
+        if approved && self.reviewed.as_deref() != Some(id) {
+            return;
+        }
+        self.reviewed = None;
         let success = self
             .link
             .as_ref()
@@ -106,6 +112,9 @@ impl Panels {
                     }
                     let id = bridge.pending().map(|p| p.id);
                     if state.displayed != id {
+                        if id.is_some() {
+                            state.notice = None;
+                        }
                         state.displayed = id;
                         state.refresh(None);
                         cx.notify();
@@ -134,32 +143,82 @@ impl Panels {
         let Some((_, id)) = &state.target else {
             return div().child("SSH session closed.");
         };
-        let mut content=div().flex_none().flex().flex_col().min_w_0().gap(px(10.))
-            .child(format!("Session {}",id.chars().take(8).collect::<String>())).child("Read only. No commands or keyboard input. Approve each excerpt separately. Anyone running as your local user can request a read while linked.");
+        let mut content = div()
+            .flex_none()
+            .flex()
+            .flex_col()
+            .min_w_0()
+            .gap(px(10.))
+            .child(format!(
+                "Session {}",
+                id.chars().take(8).collect::<String>()
+            ))
+            .child(concat!(
+                "Read only. No commands or keyboard input. Approve each excerpt separately. ",
+                "Anyone running as your local user can request a read while linked."
+            ));
         if let Some(link) = &state.link {
             content = content.child(button(cx, p, "Stop link", |this, _, _| {
                 this.agent.stop();
                 this.agent.notice = Some("Link stopped.".to_owned());
             }));
             if let Some(review) = link.pending() {
-                let decline = review.id.clone();
-                let allow = review.id;
-                content=content
-                    .child(format!("{} · 45 s to review",review.source))
-                    .child(div().text_color(p.red).child("Check for secrets. Only the escaped text below will be shared. The client may send it to an external model."))
-                    .child(div().id("excerpt").bg(p.bg_dark).rounded_md().p(px(8.)).h(px(152.)).overflow_scroll().child(div().whitespace_normal().child(review.excerpt)))
-                    .child(row()
-                        .child(button(cx,p,"Deny read",move |this,_,_|this.agent.decide(&decline,false)))
-                        .child(button(cx,p,"Share once",move |this,_,_|this.agent.decide(&allow,true)))
-                    );
+                // Bind pointer state and the explicit review step to this request.
+                // Neither a stale mouse-up nor a double click may approve the next one.
+                let key = format!("review-{}", review.id);
+                let deny = review.id.clone();
+                let action = if state.reviewed.as_deref() == Some(&review.id) {
+                    button(cx, p, "Share once", move |this, _, _| {
+                        this.agent.decide(&review.id, true);
+                    })
+                } else {
+                    button(cx, p, "I reviewed this text", move |this, _, _| {
+                        this.agent.reviewed = Some(review.id.clone());
+                    })
+                };
+                let excerpt = div()
+                    .id(format!("excerpt-{key}"))
+                    .bg(p.bg_dark)
+                    .rounded_md()
+                    .p(px(8.))
+                    .flex_none()
+                    .h(px(152.))
+                    .overflow_scroll()
+                    .child(div().whitespace_normal().child(review.excerpt));
+                let buttons = row()
+                    .id(key)
+                    .flex_wrap()
+                    .child(button(cx, p, "Deny read", move |this, _, _| {
+                        this.agent.decide(&deny, false);
+                    }))
+                    .child(action);
+                content = content
+                    .child(format!("{} · expires after 45 s", review.source))
+                    .child(div().text_color(p.red).child(concat!(
+                        "Check for secrets. Only the escaped text below will be shared. ",
+                        "The client may send it to an external model."
+                    )))
+                    .child(excerpt)
+                    .child(buttons);
             } else {
-                let id = link.link().to_string();
-                content=content.child("Pair the CLI or stdio MCP companion with this link. Closing the panel revokes it.")
-                    .child(div().bg(p.bg_dark).rounded_md().p(px(8.)).child(id.clone()))
-                    .child(row().child(button(cx,p,"Copy CLI command",{
-                        let id=id.clone();
-                        move |_,_,cx|cx.write_to_clipboard(gpui::ClipboardItem::new_string(format!("vibeshell-session read {id}")))
-                    })).child(button(cx,p,"Copy MCP command",move |_,_,cx|cx.write_to_clipboard(gpui::ClipboardItem::new_string(format!("vibeshell-session mcp {id}"))))));
+                let id = link.link().to_owned();
+                let cli = format!("vibeshell-session read {id}");
+                let mcp = format!("vibeshell-session mcp {id}");
+                let commands = row()
+                    .flex_wrap()
+                    .child(button(cx, p, "Copy CLI command", move |_, _, cx| {
+                        cx.write_to_clipboard(gpui::ClipboardItem::new_string(cli.clone()))
+                    }))
+                    .child(button(cx, p, "Copy MCP command", move |_, _, cx| {
+                        cx.write_to_clipboard(gpui::ClipboardItem::new_string(mcp.clone()))
+                    }));
+                content = content
+                    .child(concat!(
+                        "Pair the CLI or stdio MCP companion with this link. ",
+                        "Closing the panel revokes it."
+                    ))
+                    .child(div().bg(p.bg_dark).rounded_md().p(px(8.)).child(id))
+                    .child(commands);
             }
         } else {
             content = content.child(button(cx, p, "Enable read requests", |this, w, cx| {
@@ -169,12 +228,12 @@ impl Panels {
         if let Some(notice) = &state.notice {
             content = content.child(notice.clone());
         }
-        let mut history = row().child("Read history · this profile").child(button(
-            cx,
-            p,
-            "Latest",
-            |this, _, _| this.agent.refresh(None),
-        ));
+        let mut history = row()
+            .flex_wrap()
+            .child("Read history · this profile")
+            .child(button(cx, p, "Latest", |this, _, _| {
+                this.agent.refresh(None)
+            }));
         if let Some(cursor) = state.more {
             history = history.child(button(cx, p, "Older", move |this, _, _| {
                 this.agent.refresh(Some(cursor))
@@ -263,19 +322,22 @@ mod tests {
             p.agent.link.as_ref().unwrap().link().to_owned()
         });
         let denied = fixture.request_test_excerpt(id.clone());
+        click(cx, "I reviewed this text");
         click(cx, "Deny read");
         assert!(!denied.join().unwrap());
         let allowed = fixture.request_test_excerpt(id.clone());
+        click(cx, "I reviewed this text");
         click(cx, "Share once");
         assert!(allowed.join().unwrap());
         let revoked = fixture.request_test_excerpt(id.clone());
         let started = Instant::now();
-        while cx.debug_bounds("Share once").is_none() {
+        while cx.debug_bounds("I reviewed this text").is_none() {
             assert!(started.elapsed() < Duration::from_secs(8));
             std::thread::sleep(Duration::from_millis(10));
             cx.executor().advance_clock(Duration::from_millis(175));
             cx.run_until_parked();
         }
+        assert!(cx.debug_bounds("Share once").is_none());
         click(cx, "Close");
         assert!(!revoked.join().unwrap());
         assert!(!fixture.request_test_excerpt(id).join().unwrap());
@@ -290,6 +352,24 @@ mod tests {
                     .any(|line| line.contains("Not shared"))
             );
         });
+        click(cx, "Enable read requests");
+        let id = cx.read_entity(&panel, |p, _| {
+            p.agent.link.as_ref().unwrap().link().to_owned()
+        });
+        let handoff = fixture.request_test_excerpt(id.clone());
+        click(cx, "I reviewed this text");
+        assert!(cx.debug_bounds("Share once").is_some());
+        cx.update(|_, cx| {
+            workspace.update(cx, |w, cx| {
+                w.current()
+                    .unwrap()
+                    .update(cx, |s, cx| s.stop_agent_for_handoff(cx));
+            });
+        });
+        cx.run_until_parked();
+        assert!(!handoff.join().unwrap());
+        assert!(!fixture.request_test_excerpt(id).join().unwrap());
+        assert!(cx.debug_bounds("Share once").is_none());
         assert_eq!(fixture.auth.load(Ordering::SeqCst), 1);
     }
 }

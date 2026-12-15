@@ -248,6 +248,16 @@ impl Session {
         }
     }
 
+    // The owner and its PTY move intact, but review state belongs to the
+    // presenting window. Never carry its approval buttons across a handoff.
+    pub(crate) fn stop_agent_for_handoff(&mut self, cx: &mut Context<Self>) {
+        if self.panel == Some(Page::Agent) {
+            self.panels.update(cx, |panels, _| panels.stop_agent());
+            self.panel = None;
+            cx.notify();
+        }
+    }
+
     pub fn dirty(&self, cx: &App) -> bool {
         self.panels.read(cx).is_dirty()
     }
