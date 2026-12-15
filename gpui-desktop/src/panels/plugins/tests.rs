@@ -139,3 +139,58 @@ fn plugin_import_export_and_review_only(cx: &mut TestAppContext) {
         );
     });
 }
+
+#[gpui::test]
+fn plugin_metrics_monitor_is_opt_in_and_stoppable(cx: &mut TestAppContext) {
+    let tmp = tempfile::tempdir().unwrap();
+    let b = Backend::open_at(tmp.path()).unwrap();
+    let (panel, cx) = setup(cx, &b);
+    click(cx, "plugin-card-server-performance");
+    click(cx, "Install");
+    click(cx, "Grant and enable");
+    click(cx, "Preferences");
+    click(cx, "plugin-interval-2");
+    click(cx, "Save preferences");
+    cx.update(|_, cx| {
+        panel.update(cx, |this, cx| {
+            assert_eq!(
+                this.plugins.record().unwrap().settings["refreshInterval"],
+                "10s"
+            );
+            // No registered transport: the worker must reject this synthetic
+            // target before agent::execute can collect even a single metric.
+            this.plugins.target = Some(Target {
+                id: "no-such-session".into(),
+                local: true,
+                title: "Fixture".into(),
+            });
+            cx.notify();
+        })
+    });
+    cx.run_until_parked();
+    click(cx, "plugin-action-0");
+    click(cx, "Review action");
+    cx.read_entity(&panel, |view, _| {
+        assert!(view.plugins.monitor.is_none() && view.plugins.busy.is_none());
+        assert_eq!(
+            view.plugins.monitor_delay(),
+            Some(std::time::Duration::from_secs(10))
+        );
+    });
+    assert!(cx.debug_bounds("Start monitoring").is_some());
+    // Keep start and cancellation in one turn so the disconnected worker
+    // cannot race the stop assertion on a fast machine.
+    cx.update(|_, cx| {
+        panel.update(cx, |view, cx| {
+            view.start_monitor(cx);
+            assert!(view.plugins.monitor.is_some() && view.plugins.busy.is_some());
+            view.plugins.cancel_review();
+            assert!(view.plugins.monitor.is_none());
+        })
+    });
+    cx.executor()
+        .advance_clock(std::time::Duration::from_secs(11));
+    cx.read_entity(&panel, |view, _| {
+        assert!(view.plugins.monitor.is_none() && view.plugins.result.is_none())
+    });
+}

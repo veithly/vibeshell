@@ -1,6 +1,7 @@
 //! Native marketplace + per-session action panel. All grants are explicit;
 //! browsing, installing and choosing an action never run a command.
 mod manifests;
+mod performance;
 mod runner;
 #[cfg(all(test, feature = "ui-tests"))]
 mod tests;
@@ -38,6 +39,8 @@ pub(super) struct Plugins {
     action: Option<usize>,
     fields: Vec<Entity<InputState>>,
     result: Option<PluginExecutionResult>,
+    monitor: Option<gpui::Task<()>>,
+    visibility: Option<gpui::FocusHandle>,
     busy: Option<&'static str>,
     notice: Option<Result<String, String>>,
     generation: u64,
@@ -62,6 +65,7 @@ impl Plugins {
     }
 
     pub(super) fn cancel_review(&mut self) {
+        self.monitor = None;
         self.prompt = None;
     }
 
@@ -441,6 +445,9 @@ impl Panels {
         }
         pane = pane.child(controls);
         if let Some(editor) = &self.plugins.preferences {
+            if let Some(controls) = self.plugins.status_controls(r, p, cx) {
+                pane = pane.child(controls);
+            }
             return pane
                 .child("Preferences · JSON object, 16 KiB max. Do not enter secrets.")
                 .child(
@@ -517,7 +524,12 @@ impl Panels {
         p: Palette,
         cx: &mut Context<Self>,
     ) -> impl IntoElement + use<> {
+        let focus = self
+            .plugins
+            .visibility
+            .get_or_insert_with(|| cx.focus_handle());
         let mut pane = div()
+            .track_focus(focus)
             .size_full()
             .min_w_0()
             .flex()
@@ -529,6 +541,16 @@ impl Panels {
                 "{}  ·  {}",
                 if target.local { "Local" } else { "SSH" },
                 target.title
+            )));
+        }
+        if self.plugins.monitor.is_some() {
+            pane = pane.child(row().flex_none().child("Monitoring metrics").child(button(
+                cx,
+                p,
+                "Stop monitoring",
+                |this, _, _| {
+                    this.plugins.monitor = None;
+                },
             )));
         }
         if let Some(notice) = &self.plugins.notice {

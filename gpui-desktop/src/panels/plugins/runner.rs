@@ -12,7 +12,7 @@ use vibeshell_native_core::{
 };
 
 impl Plugins {
-    fn prepare(&self, cx: &Context<Panels>) -> Result<PluginReview, String> {
+    pub(super) fn prepare(&self, cx: &Context<Panels>) -> Result<PluginReview, String> {
         let target = self.target.as_ref().ok_or("Session disconnected.")?;
         let record = self.record().ok_or("Choose a plugin.")?;
         let mut inputs = BTreeMap::new();
@@ -77,7 +77,7 @@ impl Panels {
         s.notice = None;
     }
 
-    fn execute_review(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn execute_review(&mut self, cx: &mut Context<Self>) {
         let s = &mut self.plugins;
         let Some(Prompt::Review(review)) = s.prompt.take() else {
             return;
@@ -88,6 +88,7 @@ impl Panels {
         let rx = match s.host().and_then(|backend| review.run(backend)) {
             Ok(rx) => rx,
             Err(error) => {
+                s.monitor = None;
                 s.notice = Some(Err(error));
                 return;
             }
@@ -123,7 +124,10 @@ impl Panels {
                 if s.target.is_some() {
                     match result {
                         Ok(value) => s.result = Some(value),
-                        Err(e) => s.notice = Some(Err(e)),
+                        Err(e) => {
+                            s.monitor = None;
+                            s.notice = Some(Err(e));
+                        }
                     }
                 }
                 cx.notify();
@@ -226,6 +230,14 @@ impl Panels {
             };
             // A separate confirmation screen prevents editing after preview.
             // Escape invisible/control characters in untrusted argument text.
+            if let Some(delay) = s.monitor_delay()
+                && !review.guarded()
+            {
+                pane = pane.child(format!(
+                    "Optional: repeat this read every {} seconds while visible, until stopped.",
+                    delay.as_secs()
+                ));
+            }
             return pane
                 .child(div().text_color(p.orange).child(description))
                 .child(
@@ -247,26 +259,36 @@ impl Panels {
                             button(cx, p, "Run once", |this, _, cx| this.execute_review(cx))
                                 .bg(if review.guarded() { p.red } else { p.accent })
                                 .text_color(p.on_accent),
-                        ),
+                        )
+                        .when(s.monitor_delay().is_some() && !review.guarded(), |bar| {
+                            bar.child(
+                                button(cx, p, "Start monitoring", |this, _, cx| {
+                                    this.start_monitor(cx)
+                                })
+                                .text_color(p.accent),
+                            )
+                        }),
                 );
         }
         if let Some(action) = action {
             pane = pane.child(self.action_inputs(action, p, cx));
         }
-        pane = pane.child(
-            row().child(
-                button(cx, p, "Review action", |this, _, cx| {
-                    let s = &mut this.plugins;
-                    s.notice = None;
-                    match s.prepare(cx) {
-                        Ok(review) => s.prompt = Some(Prompt::Review(review)),
-                        Err(error) => s.notice = Some(Err(error)),
-                    }
-                })
-                .bg(p.accent)
-                .text_color(p.on_accent),
-            ),
-        );
+        if s.monitor.is_none() {
+            pane = pane.child(
+                row().child(
+                    button(cx, p, "Review action", |this, _, cx| {
+                        let s = &mut this.plugins;
+                        s.notice = None;
+                        match s.prepare(cx) {
+                            Ok(review) => s.prompt = Some(Prompt::Review(review)),
+                            Err(error) => s.notice = Some(Err(error)),
+                        }
+                    })
+                    .bg(p.accent)
+                    .text_color(p.on_accent),
+                ),
+            );
+        }
         if let Some(result) = &s.result {
             pane = pane.child(
                 row()
