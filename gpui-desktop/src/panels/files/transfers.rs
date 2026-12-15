@@ -34,16 +34,16 @@ impl Plan {
         } else {
             local.parent().unwrap_or(local).display().to_string()
         };
-        let mut names = self
+        // All selected items are reviewable, not just an ellipsized count.
+        let names = self
             .items
             .iter()
-            .take(4)
-            .map(|(_, path)| path.rsplit('/').next().unwrap_or(path))
+            .map(|(local, remote)| match self.direction {
+                Direction::Upload => local.display().to_string(),
+                Direction::Download => remote.clone(),
+            })
             .collect::<Vec<_>>()
-            .join(", ");
-        if self.items.len() > 4 {
-            names.push_str(", …");
-        }
+            .join("\n");
         format!(
             "Copy {} files to {destination}? Existing files will not be replaced.\n{names}",
             self.items.len()
@@ -55,6 +55,14 @@ pub(super) struct Running {
     current: String,
     progress: Transfer,
     stopping: bool,
+}
+
+impl Drop for Running {
+    fn drop(&mut self) {
+        // Last-resort cleanup if the panel itself is destroyed. No effect
+        // after the worker wins the atomic transition into publication.
+        self.progress.cancel();
+    }
 }
 
 #[derive(Default)]
@@ -332,7 +340,7 @@ impl Panels {
                     "{heading}: {completed} done · {failed} failed · {remaining} skipped"
                 ))
                 .child(button(cx, p, "Dismiss", |this, _, _| {
-                    if this.files.running.is_none() {
+                    if !this.files.busy() {
                         this.files.report = None;
                     }
                 })),
@@ -350,3 +358,6 @@ impl Panels {
         pane
     }
 }
+
+#[cfg(all(test, feature = "ui-tests"))]
+mod tests;

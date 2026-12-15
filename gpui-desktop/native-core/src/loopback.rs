@@ -411,8 +411,15 @@ impl russh_sftp::server::Handler for MemoryFiles {
             id,
             files: self
                 .files
-                .keys()
-                .map(|path| File::dummy(path.rsplit('/').next().unwrap()))
+                .iter()
+                .map(|(path, bytes)| {
+                    // File::dummy supplies a directory attribute, which
+                    // incorrectly hides every file-only panel action.
+                    let mut attrs = FileAttributes::empty();
+                    attrs.set_regular(true);
+                    attrs.size = Some(bytes.len() as u64);
+                    File::new(path.rsplit('/').next().unwrap(), attrs)
+                })
                 .collect(),
         })
     }

@@ -337,6 +337,9 @@ impl Panels {
     }
 
     fn upload(&mut self, cx: &mut Context<Self>) {
+        if !self.files.ready() {
+            return;
+        }
         let generation = self.files.generation;
         self.files.busy = Some("Selecting a file…");
         let picker = cx.prompt_for_paths(PathPromptOptions {
@@ -364,6 +367,9 @@ impl Panels {
     }
 
     fn download(&mut self, cx: &mut Context<Self>) {
+        if !self.files.ready() {
+            return;
+        }
         let Some(entry) = self.files.selected() else {
             return;
         };
@@ -510,7 +516,13 @@ impl Panels {
             .rounded_md()
             .border_1()
             .border_color(p.bg_hl)
-            .child(title)
+            .child(
+                div()
+                    .id("file-confirmation-details")
+                    .max_h(px(126.))
+                    .overflow_y_scroll()
+                    .child(title),
+            )
             .when_some(text, |pane, text| pane.child(row().child(input(text, p))))
             .child(
                 row()
