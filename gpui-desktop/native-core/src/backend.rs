@@ -187,7 +187,7 @@ fn check_preview_entry(root: &Path, name: &str, directory: bool) -> anyhow::Resu
 }
 
 #[cfg(windows)]
-fn windows_single_link(path: &Path) -> anyhow::Result<bool> {
+pub(crate) fn windows_single_link(path: &Path) -> anyhow::Result<bool> {
     use std::{
         mem::MaybeUninit,
         os::windows::{fs::OpenOptionsExt, io::AsRawHandle},

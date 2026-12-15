@@ -82,7 +82,8 @@ impl Database {
         }
 
         let conn = if isolated {
-            // Protect the real open as well as the preview's entry check.
+            // Ask supporting VFSes to refuse links at open too. The Windows
+            // VFS does not guarantee this, so keep the entry checks.
             Connection::open_with_flags(
                 db_path,
                 rusqlite::OpenFlags::default() | rusqlite::OpenFlags::SQLITE_OPEN_NOFOLLOW,

@@ -11,7 +11,7 @@ use std::{collections::HashMap, fs, path::Path};
 
 const MAX_ROWS: usize = 1000;
 const BAD_SOURCE: &str =
-    "Choose a closed VibeShell desktop database (vibeshell.db). No data was imported.";
+    "Choose a closed VibeShell desktop database or an ordinary local copy, not a link. No data was imported.";
 
 #[derive(Clone, Copy, Eq, PartialEq)]
 pub enum Login {
@@ -45,14 +45,43 @@ pub struct ImportList {
     pub skipped: usize,
 }
 
-fn check_snapshot(path: &Path) -> Result<fs::Metadata> {
+// A Windows UNC URI is not supported by our bundled SQLite VFS. Reject
+// explicit network and device prefixes before issuing even a metadata query.
+// Drive syntax alone does not prove a drive is physically local.
+fn ensure_local_snapshot(path: &Path) -> Result<()> {
     ensure!(path.is_absolute());
+    #[cfg(windows)]
+    {
+        use std::path::{Component, Prefix};
+        ensure!(matches!(
+            path.components().next(),
+            Some(Component::Prefix(p))
+                if matches!(p.kind(), Prefix::Disk(_) | Prefix::VerbatimDisk(_))
+        ));
+    }
+    Ok(())
+}
+
+fn check_snapshot(path: &Path) -> Result<fs::Metadata> {
+    ensure_local_snapshot(path)?;
     let meta = fs::symlink_metadata(path)?;
     ensure!(meta.is_file() && (100..=512 * 1024 * 1024).contains(&meta.len()));
+    // A second hard-linked name can hide the original database's WAL or
+    // rollback journal, invalidating the immutable-snapshot assumption.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        ensure!(meta.nlink() == 1);
+    }
+    #[cfg(windows)]
+    ensure!(crate::backend::windows_single_link(path)?);
     for suffix in ["-wal", "-shm", "-journal"] {
         let mut sidecar = path.as_os_str().to_os_string();
         sidecar.push(suffix);
-        ensure!(!Path::new(&sidecar).try_exists()?);
+        ensure!(matches!(
+            fs::symlink_metadata(&sidecar),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound
+        ));
     }
     Ok(meta)
 }
@@ -583,6 +612,42 @@ mod tests {
         assert!(portal.is_teleport());
         assert_eq!(portal.teleport_proxy.as_deref(), Some("proxy.invalid:443"));
         assert!(dest.database().credential_get("portal").unwrap().is_none());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_snapshot_prefix_check_is_lexical_only() {
+        for path in [
+            r"\\server\share\closed.db",
+            r"\\?\UNC\server\share\closed.db",
+            r"\\.\pipe\not-a-file",
+            r"C:relative.db",
+        ] {
+            assert!(ensure_local_snapshot(Path::new(path)).is_err());
+        }
+        for path in [r"C:\旧版 #1%20\closed.db", r"\\?\C:\旧版 #1%20\closed.db"] {
+            assert!(ensure_local_snapshot(Path::new(path)).is_ok());
+        }
+    }
+
+    #[test]
+    fn closed_snapshot_and_writable_preview_refuse_a_second_database_link() {
+        let parent = tempfile::tempdir().unwrap();
+        let source = parent.path().join("旧版 #1%20");
+        let preview = parent.path().join("gpui");
+        drop(Backend::open_at(&source).unwrap());
+        let original = source.join("vibeshell.db");
+        let before = fs::read(&original).unwrap();
+        fs::create_dir(&preview).unwrap();
+        let alias = preview.join("vibeshell.db");
+        fs::hard_link(&original, &alias).unwrap();
+        assert!(ImportList::read(&alias).is_err());
+        assert!(ImportList::read(&original).is_err());
+        assert!(Backend::open_at(&preview).is_err());
+        assert_eq!(fs::read_dir(&preview).unwrap().count(), 1);
+        fs::remove_file(&alias).unwrap();
+        assert!(ImportList::read(&original).is_ok());
+        assert_eq!(fs::read(&original).unwrap(), before);
     }
 
     #[test]

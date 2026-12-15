@@ -42,8 +42,10 @@ credential tables, private-key paths, post-login commands, fingerprints,
 settings, tunnels, history, recordings, plugins or workspace are imported.
 Only a group's name is retained, not its parent or color. The picker accepts
 the current desktop schema, up to 512 MiB, 1,000 groups and 1,000 servers.
-Sources with WAL/SHM/journal sidecars, malformed schemas or excess row counts
-are refused. A skipped count flags malformed or unsupported entries. Never
+Sources with WAL/SHM/journal sidecars, links to another database, malformed
+schemas or excess row counts are refused. Use a closed local copy at a short
+path. Windows UNC and device paths are unsupported; a drive letter alone
+does not guarantee local storage. A skipped count flags malformed or unsupported entries. Never
 use a database sent by an untrusted party.
 
 ## Export and reimport one saved profile
