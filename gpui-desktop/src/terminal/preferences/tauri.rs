@@ -207,21 +207,37 @@ impl Review {
             .legacy_undo
             .as_ref()
             .ok_or("There is no imported preference backup.")?;
-        if Values::snapshot(before) != backup.applied {
-            return Err(
-                "Imported preferences have been edited. Undo would replace those changes.".into(),
-            );
+        // An import owns only the fields it actually changed. Keep unrelated
+        // edits, but do not silently replace subsequent changes to those fields.
+        let current = Values::snapshot(before);
+        let mut restored = current.clone();
+        macro_rules! revert {
+            ($($name:ident),+ $(,)?) => {$(
+                if backup.before.$name != backup.applied.$name {
+                    if current.$name != backup.applied.$name {
+                        return Err("Imported preferences have been edited. Undo would replace those changes.".into());
+                    }
+                    restored.$name = backup.before.$name.clone();
+                }
+            )+}
         }
+        revert!(
+            font_family,
+            font_size,
+            cursor_style,
+            cursor_blink,
+            scrollback,
+            theme,
+            follow_system,
+            light_theme,
+            dark_theme,
+            window_material_opacity,
+            terminal_background_opacity,
+        );
         let mut next = before.clone();
-        backup.before.apply(&mut next);
+        restored.apply(&mut next);
         next.legacy_undo = None;
-        Self::new(
-            before,
-            next,
-            store,
-            true,
-            backup.applied.changes(&backup.before),
-        )
+        Self::new(before, next, store, true, current.changes(&restored))
     }
 
     fn new(
@@ -276,6 +292,35 @@ mod tests {
     use super::*;
 
     #[test]
+    fn review_cannot_replace_preferences_while_another_writer_holds_the_lock() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = PreferenceStore(Ok(dir.path().to_owned()));
+        let original = Preferences::default();
+        original.save(&store).unwrap();
+        let review = Review::import(
+            &original,
+            &store,
+            TauriUiPreferences {
+                font_size: Some(18.),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let blob = fs::read(dir.path().join(FILE)).unwrap();
+        let lock = File::options()
+            .read(true)
+            .write(true)
+            .open(dir.path().join(super::super::LOCK))
+            .unwrap();
+        lock.try_lock().unwrap();
+        let failure = review.apply(&original, &store).unwrap_err();
+        assert!(failure.contains("Another window"), "{failure}");
+        assert_eq!(fs::read(dir.path().join(FILE)).unwrap(), blob);
+        drop(lock);
+        original.save(&store).unwrap();
+    }
+
+    #[test]
     fn checked_preference_version_and_single_level_undo_do_not_clobber_edits() {
         let dir = tempfile::tempdir().unwrap();
         let store = PreferenceStore(Ok(dir.path().join("prefs")));
@@ -309,11 +354,14 @@ mod tests {
 
         let after = Preferences {
             default_port: 2200,
+            cursor_blink: !after.cursor_blink,
             ..after
         };
         after.save(&store).unwrap();
         let undo = Review::undo(&after, &store).unwrap();
+        assert_eq!(undo.changes.len(), 1);
         let restored = undo.apply(&after, &store).unwrap();
+        assert_eq!(restored.cursor_blink, !original.cursor_blink);
         assert_eq!(restored.font_size, original.font_size);
         assert_eq!(restored.default_port, 2200);
         assert!(restored.legacy_undo.is_none());

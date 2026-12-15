@@ -18,9 +18,9 @@
    Changing this profile's preferences between preview and apply invalidates
    the review. **Cancel preference review** changes nothing.
 5. **Review undo** shows the one saved reversal. It survives restarts but is
-   replaced by the next import. Undo never replaces subsequent edits to
-   imported settings and clears the backup once applied. Unrelated settings
-   remain as they are.
+   replaced by the next import. If an imported value changed afterward, Undo
+   refuses to overwrite it. Changes to other preferences, even other supported
+   fields, are preserved. Applying Undo clears the backup.
 
 No SSH defaults, credentials, trust, clipboard behavior, custom CSS, plugins,
 prediction settings, commands, providers, or window placement are imported.

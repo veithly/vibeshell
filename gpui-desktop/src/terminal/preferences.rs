@@ -320,6 +320,12 @@ mod tests {
         fs::write(dir.join(FILE), br#"{"scrollback":999999999}"#).unwrap();
         assert_eq!(Preferences::read(&dir), None);
         fs::remove_file(dir.join(FILE)).unwrap();
+        // A writer must not unlink the lock while another window may hold it.
+        // Once the fixture is finished, account for the lock and no other files.
+        assert!(private_regular(
+            &fs::symlink_metadata(dir.join(LOCK)).unwrap()
+        ));
+        fs::remove_file(dir.join(LOCK)).unwrap();
         fs::remove_dir(dir).unwrap();
     }
 }
