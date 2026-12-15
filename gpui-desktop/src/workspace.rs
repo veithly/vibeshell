@@ -82,6 +82,12 @@ impl Workspace {
             }
         })
         .detach();
+        cx.observe_window_visibility(window, |this, visibility, _, cx| {
+            if !visibility.is_visible() {
+                this.suspend_hidden_plugins(true, cx);
+            }
+        })
+        .detach();
         let handle = cx.weak_entity();
         window.on_window_should_close(cx, move |window, cx| {
             handle
@@ -652,6 +658,7 @@ pub(crate) fn single(id: PageId) -> Layout {
 impl Render for Workspace {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let p = palette(&cx.global::<Theme>().0);
+        self.suspend_hidden_plugins(false, cx);
         let mut frame = chrome::frame(cx)
             .track_focus(&self.focus)
             .text_size(px(14.))

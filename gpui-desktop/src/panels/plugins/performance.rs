@@ -245,7 +245,7 @@ impl Snapshot {
         }
     }
 
-    pub(super) fn render(&self, p: Palette) -> Div {
+    pub(super) fn render(&self, p: Palette, docked: bool) -> Div {
         let s = &self.status;
         let stamp = s.collected_at.rem_euclid(86400);
         let section = |name: &'static str| {
@@ -254,7 +254,14 @@ impl Snapshot {
                 .text_color(p.fg)
                 .child(name)
         };
-        let card = || stack().rounded_lg().bg(p.bg_dark).p(px(10.)).gap(px(5.));
+        let card = || {
+            stack()
+                .when(docked, |e| e.flex_1().min_w(px(210.)))
+                .rounded_lg()
+                .bg(p.bg_dark)
+                .p(px(10.))
+                .gap(px(5.))
+        };
         let [one, five, quarter] = s.cpu.load_average;
         let mem = &s.memory;
         let mut memory = card()
@@ -336,45 +343,48 @@ impl Snapshot {
         if s.network.len() > 24 {
             network = network.child("Showing 24 interfaces. Copy output for all counters.");
         }
-        stack()
-            .child(
-                row()
-                    .child(
-                        div()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .child(s.hostname.clone()),
-                    )
-                    .child(format!(
-                        "Up {}h {}m",
-                        s.uptime_seconds / 3600,
-                        s.uptime_seconds / 60 % 60
-                    ))
-                    .child(div().text_color(p.fg_dark).child(format!(
-                        "Updated {:02}:{:02}:{:02} UTC",
-                        stamp / 3600,
-                        stamp / 60 % 60,
-                        stamp % 60
-                    ))),
-            )
-            .child(
-                card()
-                    .child(
-                        row()
-                            .child(section("CPU"))
-                            .child(format!("{} cores", s.cpu.core_count)),
-                    )
-                    .child(meter(s.cpu.usage_percent, p))
-                    .child(
-                        div()
-                            .debug_selector(|| "performance-load".into())
-                            .child(format!(
-                                "Load (1 / 5 / 15m)   {one:.2}   {five:.2}   {quarter:.2}"
-                            )),
-                    ),
-            )
-            .child(memory)
-            .child(disks)
-            .child(network)
+        let title = stack().child(
+            row()
+                .child(
+                    div()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .child(s.hostname.clone()),
+                )
+                .child(format!(
+                    "Up {}h {}m",
+                    s.uptime_seconds / 3600,
+                    s.uptime_seconds / 60 % 60
+                ))
+                .child(div().text_color(p.fg_dark).child(format!(
+                    "Updated {:02}:{:02}:{:02} UTC",
+                    stamp / 3600,
+                    stamp / 60 % 60,
+                    stamp % 60
+                ))),
+        );
+        let cards = if docked { row().items_start() } else { stack() };
+        title.child(
+            cards
+                .child(
+                    card()
+                        .child(
+                            row()
+                                .child(section("CPU"))
+                                .child(format!("{} cores", s.cpu.core_count)),
+                        )
+                        .child(meter(s.cpu.usage_percent, p))
+                        .child(
+                            div()
+                                .debug_selector(|| "performance-load".into())
+                                .child(format!(
+                                    "Load (1 / 5 / 15m)   {one:.2}   {five:.2}   {quarter:.2}"
+                                )),
+                        ),
+                )
+                .child(memory)
+                .child(disks)
+                .child(network),
+        )
     }
 }
 

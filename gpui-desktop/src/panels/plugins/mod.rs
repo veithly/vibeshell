@@ -1,6 +1,7 @@
 //! Native marketplace + per-session action panel. All grants are explicit;
 //! browsing, installing and choosing an action never run a command.
 mod dashboards;
+mod dock;
 mod manifests;
 mod performance;
 mod runner;
@@ -42,6 +43,7 @@ pub(super) struct Plugins {
     result: Option<PluginExecutionResult>,
     snapshot: Option<performance::Snapshot>,
     dashboard: dashboards::Dashboard,
+    dock: dock::Dock,
     monitor: Option<gpui::Task<()>>,
     visibility: Option<gpui::FocusHandle>,
     busy: Option<&'static str>,
@@ -66,6 +68,7 @@ impl Plugins {
         self.result = None;
         self.snapshot = None;
         self.dashboard = Default::default();
+        self.dock = Default::default();
         self.notice = None;
     }
 
@@ -219,8 +222,7 @@ impl Panels {
 
     pub fn plugin_disconnected(&mut self, cx: &mut Context<Self>) {
         if self.plugins.target.take().is_some() {
-            self.plugins.cancel_review();
-            self.plugins.snapshot = None;
+            self.plugins.suspend();
             self.plugins.result = None;
             self.plugins.dashboard = Default::default();
             self.plugins.notice = Some(Err(
@@ -605,7 +607,7 @@ impl Panels {
         let (id, body) = if let Some(busy) = self.plugins.busy {
             let mut pending = stack().child(busy);
             if let Some(snapshot) = &self.plugins.snapshot {
-                pending = pending.child(snapshot.render(p));
+                pending = pending.child(snapshot.render(p, false));
             }
             ("plugin-busy", pending)
         } else if let Some(Prompt::Import(manifest)) = &self.plugins.prompt {

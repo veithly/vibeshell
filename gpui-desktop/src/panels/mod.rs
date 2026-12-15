@@ -194,7 +194,7 @@ impl Panels {
             self.stop_agent();
         }
         if page != Page::Plugins {
-            self.plugins.cancel_review();
+            self.plugins.suspend();
         }
         if page != Page::Recordings {
             self.recordings.hide();
@@ -230,7 +230,7 @@ impl Panels {
             return;
         }
         self.profile = None;
-        self.plugins.cancel_review();
+        self.plugins.suspend();
         self.recordings.hide();
         self.tunnels.hide();
         self.snippets.hide();
@@ -245,6 +245,9 @@ impl Render for Panels {
             self.update_wrap = false;
         }
         let p = palette(&self.theme);
+        if self.performance_geometry().is_some() {
+            return self.performance_dock(p, cx);
+        }
         let (title, body) = match self.page {
             Page::Recordings => ("Recordings", self.recordings_view(p, cx).into_any_element()),
             Page::Snippets => (

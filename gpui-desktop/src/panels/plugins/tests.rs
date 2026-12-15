@@ -211,7 +211,7 @@ fn wait(cx: &mut VisualTestContext, selector: &'static str) {
 fn ssh_plugins<'a>(
     cx: &'a mut TestAppContext,
     fixture: &SshFixture,
-) -> (Entity<Panels>, &'a mut VisualTestContext) {
+) -> (Entity<Workspace>, Entity<Panels>, &'a mut VisualTestContext) {
     cx.update(|cx| {
         panels::init(cx);
         cx.set_global(Theme("paper-white".into()));
@@ -245,7 +245,7 @@ fn ssh_plugins<'a>(
         w.current().unwrap().read(cx).panels.clone()
     });
     click(cx, "plugin-toolbar");
-    (panel, cx)
+    (workspace, panel, cx)
 }
 
 /// GPUI test-platform toolbar and approval clicks, real disposable SSH
@@ -257,7 +257,7 @@ fn performance_over_ssh_only_reads_when_visible_and_approved(cx: &mut TestAppCon
 
     let fixture = SshFixture::new();
     let count = || fixture.status_reads.load(Ordering::SeqCst);
-    let (panel, cx) = ssh_plugins(cx, &fixture);
+    let (_, panel, cx) = ssh_plugins(cx, &fixture);
     click(cx, "plugin-card-server-performance");
     click(cx, "Install");
     click(cx, "Grant and enable");
@@ -346,7 +346,7 @@ fn performance_over_ssh_only_reads_when_visible_and_approved(cx: &mut TestAppCon
 #[gpui::test]
 fn process_explorer_over_ssh_filters_and_previews_details(cx: &mut TestAppContext) {
     let fixture = SshFixture::new();
-    let (panel, cx) = ssh_plugins(cx, &fixture);
+    let (_, panel, cx) = ssh_plugins(cx, &fixture);
     click(cx, "plugin-search");
     cx.simulate_input("Process Explorer");
     cx.run_until_parked();
@@ -397,4 +397,117 @@ fn process_explorer_over_ssh_filters_and_previews_details(cx: &mut TestAppContex
         assert_eq!(result.action_id, "process-detail");
         assert!(result.output.contains("cwd: /fixture"));
     });
+}
+
+#[gpui::test]
+fn dock_over_ssh_resizes_and_revokes_reads_on_collapse_and_switch(cx: &mut TestAppContext) {
+    use gpui::{MouseButton, WindowVisibility, point};
+    use std::{sync::atomic::Ordering, time::Duration};
+
+    let fixture = SshFixture::new();
+    let count = || fixture.status_reads.load(Ordering::SeqCst);
+    let (workspace, panel, cx) = ssh_plugins(cx, &fixture);
+    click(cx, "plugin-card-server-performance");
+    click(cx, "Install");
+    click(cx, "Grant and enable");
+    click(cx, "Preferences");
+    click(cx, "plugin-interval-1");
+    click(cx, "Save preferences");
+    click(cx, "plugin-action-0");
+    click(cx, "Dock below terminal");
+    let height =
+        |cx: &mut VisualTestContext| cx.debug_bounds("performance-dock").unwrap().size.height;
+    let advance = |cx: &mut VisualTestContext| {
+        cx.executor().advance_clock(Duration::from_secs(6));
+        cx.run_until_parked();
+    };
+    assert_eq!(height(cx), px(230.));
+    assert!(cx.debug_bounds("performance-dock").unwrap().size.width > px(1000.));
+    let drag = |cx: &mut VisualTestContext, dy: f32, cancel: bool| {
+        let from = cx.debug_bounds("performance-resize").unwrap().center();
+        let to = from + point(px(0.), px(dy));
+        cx.simulate_mouse_down(from, MouseButton::Left, Default::default());
+        cx.run_until_parked();
+        cx.simulate_mouse_move(to, MouseButton::Left, Default::default());
+        cx.run_until_parked();
+        if cancel {
+            cx.simulate_keystrokes("escape");
+            cx.run_until_parked();
+        }
+        cx.simulate_mouse_up(to, MouseButton::Left, Default::default());
+        cx.run_until_parked();
+    };
+    drag(cx, -90., false);
+    assert_eq!(height(cx), px(320.));
+    cx.simulate_keystrokes("up");
+    cx.run_until_parked();
+    assert_eq!(height(cx), px(340.));
+    drag(cx, -130., true);
+    assert_eq!(height(cx), px(340.));
+    drag(cx, -130., false);
+    assert_eq!(height(cx), px(420.));
+    drag(cx, 300., false);
+    assert_eq!(height(cx), px(150.));
+    drag(cx, -80., false);
+    advance(cx);
+    assert_eq!(count(), 0);
+    click(cx, "Review action");
+    assert!(cx.debug_bounds("performance-dock").is_none());
+    click(cx, "Start monitoring");
+    wait(cx, "performance-network-Total");
+    assert_eq!(count(), 1);
+    advance(cx);
+    wait(cx, "performance-network-Rate");
+    assert_eq!(count(), 2);
+    click(cx, "Collapse");
+    assert_eq!(height(cx), px(40.));
+    advance(cx);
+    click(cx, "Expand");
+    assert_eq!(height(cx), px(230.));
+    advance(cx);
+    assert_eq!(count(), 2);
+    assert!(cx.debug_bounds("performance-network-Rate").is_none());
+    click(cx, "Review action");
+    click(cx, "Start monitoring");
+    wait(cx, "performance-network-Total");
+    assert_eq!(count(), 3);
+    cx.update(|window, cx| {
+        workspace.update(cx, |view, cx| {
+            view.launch(
+                "Second fixture".into(),
+                TerminalTarget::Saved(fixture.profile.id.clone()),
+                window,
+                cx,
+            )
+        });
+    });
+    cx.run_until_parked();
+    wait(cx, "toolbar-SSH Tunnels");
+    cx.read_entity(&workspace, |w, _| assert_eq!(w.active, Some(2)));
+    cx.read_entity(&panel, |p, _| {
+        assert!(p.plugins.monitor.is_none() && p.plugins.snapshot.is_none())
+    });
+    advance(cx);
+    cx.simulate_keystrokes("ctrl-tab");
+    cx.run_until_parked();
+    cx.read_entity(&workspace, |w, _| assert_eq!(w.active, Some(1)));
+    assert_eq!(height(cx), px(230.));
+    advance(cx);
+    assert_eq!(count(), 3);
+    click(cx, "Review action");
+    cx.simulate_keystrokes("ctrl-tab");
+    cx.run_until_parked();
+    cx.read_entity(&workspace, |w, _| assert_eq!(w.active, Some(2)));
+    cx.read_entity(&panel, |p, _| assert!(p.plugins.prompt.is_none()));
+    cx.simulate_keystrokes("ctrl-tab");
+    cx.run_until_parked();
+    click(cx, "Review action");
+    cx.simulate_visibility_change(WindowVisibility::Hidden);
+    cx.simulate_visibility_change(WindowVisibility::Visible);
+    cx.run_until_parked();
+    cx.read_entity(&panel, |p, _| assert!(p.plugins.prompt.is_none()));
+    click(cx, "Sidebar");
+    assert!(cx.debug_bounds("performance-dock").is_none());
+    assert!(cx.debug_bounds("Dock below terminal").is_some());
+    assert_eq!(count(), 3);
 }

@@ -273,6 +273,13 @@ impl Panels {
                         }),
                 );
         }
+        if super::performance::is_status_reader(r) {
+            pane = pane.child(
+                row().child(button(cx, p, "Dock below terminal", |this, _, _| {
+                    this.plugins.dock.attached = true
+                })),
+            );
+        }
         if let Some(bar) = s.dashboard.controls(r, index, p, cx) {
             pane = pane.child(bar);
         }
@@ -284,11 +291,7 @@ impl Panels {
                 row().child(
                     button(cx, p, "Review action", |this, _, cx| {
                         let s = &mut this.plugins;
-                        s.notice = None;
-                        match s.prepare(cx) {
-                            Ok(review) => s.prompt = Some(Prompt::Review(review)),
-                            Err(error) => s.notice = Some(Err(error)),
-                        }
+                        s.review_action(cx);
                     })
                     .bg(p.accent)
                     .text_color(p.on_accent),
@@ -315,7 +318,7 @@ impl Panels {
             );
             let data = &result.output;
             if let Some(snapshot) = &s.snapshot {
-                pane = pane.child(snapshot.render(p));
+                pane = pane.child(snapshot.render(p, false));
             } else if let Some(dashboard) = s.dashboard.render(p, cx) {
                 pane = pane.child(dashboard);
             } else if let Some(action) = action.filter(|a| a.output.kind == PluginOutputKind::Table)

@@ -88,6 +88,15 @@ impl Session {
                 },
             )
             .detach();
+            let mut previous = None;
+            cx.observe(&panels, move |_, panel, cx| {
+                let geometry = panel.read(cx).performance_geometry();
+                if previous != geometry {
+                    previous = geometry;
+                    cx.notify();
+                }
+            })
+            .detach();
             cx.observe_global::<Theme>(|this, cx| this.apply_theme(cx))
                 .detach();
             // Store the task on Session, not Workspace. It lives across handoffs,
@@ -411,6 +420,11 @@ impl Render for Session {
                     .child(text),
             );
         }
+        let dock = self
+            .panels
+            .read(cx)
+            .performance_geometry()
+            .filter(|_| self.panel == Some(Page::Plugins));
         view = view.child(
             div()
                 .flex_1()
@@ -426,7 +440,7 @@ impl Render for Session {
                         .overflow_hidden()
                         .child(self.terminal.clone()),
                 )
-                .when(self.panel.is_some(), |d| {
+                .when(self.panel.is_some() && dock.is_none(), |d| {
                     d.child(
                         div()
                             .w(relative(0.48))
@@ -439,6 +453,21 @@ impl Render for Session {
                     )
                 }),
         );
+        if let Some((height, dragging)) = dock {
+            view = view.child(
+                div()
+                    .flex_none()
+                    .h(height)
+                    .max_h(relative(0.70))
+                    .w_full()
+                    .overflow_hidden()
+                    .child(self.panels.clone()),
+            );
+            if dragging {
+                let overlay = self.panels.update(cx, |_, cx| Panels::performance_drag(cx));
+                view = view.child(overlay);
+            }
+        }
         if let Some(challenge) = self.challenge.clone() {
             view = view.child(
                 div()
