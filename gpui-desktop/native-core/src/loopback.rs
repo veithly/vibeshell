@@ -37,6 +37,7 @@ mod reviewed_routes;
 
 #[derive(Clone)]
 struct Fixture {
+    exec_requests: Arc<AtomicUsize>,
     status_reads: Arc<AtomicUsize>,
     auth: Arc<AtomicUsize>,
     client_key: Option<russh::keys::PublicKey>,
@@ -232,6 +233,7 @@ impl server::Handler for Peer {
         s: &mut server::Session,
     ) -> Result<(), Self::Error> {
         // Protocol fixture only: no command interpreter or process is invoked.
+        self.fixture.exec_requests.fetch_add(1, Ordering::SeqCst);
         if data == crate::services::session::REMOTE_STATUS_COMMAND.as_bytes() {
             // One fixed wire response per status exec; never interpret the command.
             let n = self.fixture.status_reads.fetch_add(1, Ordering::SeqCst);
@@ -252,7 +254,26 @@ impl server::Handler for Peer {
             s.eof(id)?;
             return s.close(id);
         }
+        if data == b"qa-missing-tool" {
+            s.channel_success(id)?;
+            s.data(id, b"qa-missing-tool: not found\n".to_vec())?;
+            s.exit_status_request(id, 127)?;
+            s.eof(id)?;
+            return s.close(id);
+        }
+        if data == b"qa-large-output" {
+            s.channel_success(id)?;
+            let mut output = vec![b'x'; crate::plugins::MAX_PLUGIN_OUTPUT_BYTES - 1];
+            output.extend_from_slice("茶".as_bytes());
+            s.data(id, output)?;
+            s.exit_status_request(id, 0)?;
+            s.eof(id)?;
+            return s.close(id);
+        }
         let response: &[u8] = match data {
+            command if command == r#"printf '%s\t%s\t%s\t%s\n' 'A B'"'"'s 茶' 7 false beta"#.as_bytes() =>
+                "A B's 茶\t7\tfalse\tbeta\n".as_bytes(),
+            br"printf '%s\t%s\t%s\t%s\n' Second 7 false beta" => b"Second\t7\tfalse\tbeta\n",
             b"inert-fixture 'two words'" => b"fixture-response",
             b"ps -eo pid,ppid,user,%cpu,%mem,rss,etime,comm --sort=-%cpu" =>
                 b"    PID    PPID USER %CPU %MEM RSS ELAPSED COMMAND\n\
@@ -260,7 +281,10 @@ impl server::Handler for Peer {
                   4243 1 bob 1.5 1.3 4096 00:32 scheduler\n",
             br#"sh -c 'tr "\0" " " < /proc/$1/cmdline; echo; printf "cwd: "; readlink /proc/$1/cwd 2>/dev/null || echo -; printf "exe: "; readlink /proc/$1/exe 2>/dev/null || echo -' vibeshell 4242"# =>
                 b"fixture-worker\ncwd: /fixture\nexe: /fixture/worker\n",
-            _ => return s.channel_failure(id),
+            _ => match dashboard_sample(data) {
+                Some(response)=>response,
+                None=>return s.channel_failure(id),
+            },
         };
         s.channel_success(id)?;
         s.data(id, response.to_vec())?;
@@ -282,6 +306,55 @@ impl server::Handler for Peer {
         s.channel_success(id)?;
         russh_sftp::server::run(channel.into_stream(), MemoryFiles::default()).await;
         Ok(())
+    }
+}
+
+// Match *only* the read-only test vectors below. A manifest contributes
+// argument formatting for the long clients; no command is interpreted.
+fn dashboard_sample(command: &[u8]) -> Option<&'static [u8]> {
+    use crate::plugins::{builtin_catalog, render_remote_command, PluginEntry};
+    use std::collections::BTreeMap;
+    match command {
+        b"df -P -h" => Some(
+            b"Filesystem Size Used Avail Use% Mounted on\n/dev/fixture 10G 9G 1G 90% /fixture\n",
+        ),
+        b"git status --short --branch" => Some(b"## fixture\n M demo.rs\n"),
+        b"journalctl --no-pager -n 200" => Some(b"warning: fixture paused\n"),
+        b"ss -lntup" => Some(b"tcp LISTEN 0 4096 [::1]:6250 [::]:* fixture\n"),
+        b"systemctl list-units --type=service --all --no-legend --no-pager --plain -o json" => {
+            Some(br#"[{"unit":"fixture.service","active":"active","sub":"running"}]"#)
+        }
+        b"sh -c 'crontab -l 2>&1 || true'" => Some(b"*/5 * * * * echo fixture\n"),
+        b"kubectl get pods --all-namespaces -o wide" => {
+            Some(b"NAMESPACE NAME READY STATUS\nqa fixture-pod 1/1 Running 0 1h\n")
+        }
+        _ => {
+            for manifest in builtin_catalog().ok()? {
+                let mut inputs = BTreeMap::new();
+                let (id, sample): (&str, &[u8]) = match manifest.id.as_str() {
+                    "redis-inspector" => {
+                        inputs.insert("section".to_string(), serde_json::json!("all"));
+                        ("info", b"redis_version:fixture\n")
+                    }
+                    "database-inspector" => ("postgres-databases", b"fixture_db\n"),
+                    "docker-containers" => (
+                        "running-containers",
+                        b"abcd1234\tfixture\tweb:latest\trunning\tUp 1 hour\t8080/tcp\n",
+                    ),
+                    _ => continue,
+                };
+                let PluginEntry::Commands { actions } = manifest.entry else {
+                    continue;
+                };
+                let action = actions
+                    .iter()
+                    .find(|a| a.id == id && !a.elevate && !a.requires_confirmation)?;
+                if render_remote_command(action, &inputs).ok()?.as_bytes() == command {
+                    return Some(sample);
+                }
+            }
+            None
+        }
     }
 }
 
@@ -514,7 +587,7 @@ fn serve(
     client_key: Option<russh::keys::PublicKey>,
     destination: Option<u16>,
 ) -> (u16, Arc<AtomicUsize>, String) {
-    serve_counted(rt, client_key, destination, Arc::default())
+    serve_counted(rt, client_key, destination, Arc::default(), Arc::default())
 }
 
 fn serve_counted(
@@ -522,6 +595,7 @@ fn serve_counted(
     client_key: Option<russh::keys::PublicKey>,
     destination: Option<u16>,
     status_reads: Arc<AtomicUsize>,
+    exec_requests: Arc<AtomicUsize>,
 ) -> (u16, Arc<AtomicUsize>, String) {
     let socket = rt
         .block_on(tokio::net::TcpListener::bind(("127.0.0.1", 0)))
@@ -530,6 +604,7 @@ fn serve_counted(
     let auth = Arc::new(AtomicUsize::new(0));
     let mut fixture = Fixture {
         status_reads,
+        exec_requests,
         auth: auth.clone(),
         client_key,
         destination,
@@ -563,6 +638,7 @@ pub struct SshFixture {
     pub destination: u16,
     pub auth: Arc<AtomicUsize>,
     pub status_reads: Arc<AtomicUsize>,
+    pub exec_requests: Arc<AtomicUsize>,
     _runtime: tokio::runtime::Runtime,
     _root: tempfile::TempDir,
 }
@@ -575,7 +651,14 @@ impl SshFixture {
         let rt = tokio::runtime::Runtime::new().unwrap();
         let (destination, _, _) = serve(&rt, None, None);
         let status_reads = Arc::<AtomicUsize>::default();
-        let (port, auth, _) = serve_counted(&rt, None, Some(destination), status_reads.clone());
+        let exec_requests = Arc::<AtomicUsize>::default();
+        let (port, auth, _) = serve_counted(
+            &rt,
+            None,
+            Some(destination),
+            status_reads.clone(),
+            exec_requests.clone(),
+        );
         let profile = backend
             .add_profile(crate::AddServerSpec {
                 name: "Loopback fixture".into(),
@@ -593,6 +676,7 @@ impl SshFixture {
             destination,
             auth,
             status_reads,
+            exec_requests,
             _runtime: rt,
             _root: root,
         }

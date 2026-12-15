@@ -598,6 +598,7 @@ impl Panels {
                 div()
                     .flex_none()
                     .id("plugin-notice")
+                    .debug_selector(|| "plugin-notice".into())
                     .max_h(px(84.))
                     .overflow_y_scroll()
                     .text_color(color)

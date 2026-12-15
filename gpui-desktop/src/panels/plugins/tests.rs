@@ -511,3 +511,246 @@ fn dock_over_ssh_resizes_and_revokes_reads_on_collapse_and_switch(cx: &mut TestA
     assert!(cx.debug_bounds("Dock below terminal").is_some());
     assert_eq!(count(), 3);
 }
+
+fn fill(cx: &mut VisualTestContext, selector: &'static str, value: &str) {
+    click(cx, selector);
+    cx.simulate_keystrokes(if cfg!(target_os = "macos") {
+        "cmd-a"
+    } else {
+        "ctrl-a"
+    });
+    cx.simulate_input(value);
+    cx.run_until_parked();
+}
+
+fn import_file(cx: &mut VisualTestContext, path: &std::path::Path) {
+    click(cx, "Import JSON");
+    cx.simulate_path_prompt_response(|_| Some(vec![path.to_path_buf()]));
+    cx.run_until_parked();
+}
+
+/// Exercise the same manifest and field values as docs/gpui-qa/desktop-ab.md U2.
+/// The fixture counts *every* exec request and serves only exact test vectors.
+#[gpui::test]
+fn echo_over_ssh_binds_typed_inputs_grants_and_single_use_review(cx: &mut TestAppContext) {
+    use std::sync::atomic::Ordering;
+    let fixture = SshFixture::new();
+    let execs = || fixture.exec_requests.load(Ordering::SeqCst);
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("qa.json");
+    let manifest = include_str!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../docs/gpui-qa/qa-echo.plugin.json"
+    ));
+    fs::write(&path, manifest).unwrap();
+    let (_, panel, cx) = ssh_plugins(cx, &fixture);
+    let record = || {
+        fixture
+            .backend
+            .plugins()
+            .unwrap()
+            .into_iter()
+            .find(|r| r.manifest.id == "qa.echo")
+    };
+    import_file(cx, &path);
+    click(cx, "Cancel");
+    assert!(record().is_none());
+    import_file(cx, &path);
+    click(cx, "Import disabled");
+    let disabled = record().unwrap();
+    assert!(!disabled.enabled && disabled.granted_permissions.is_empty());
+    click(cx, "Enable");
+    click(cx, "Cancel");
+    assert!(!record().unwrap().enabled);
+    click(cx, "Enable");
+    click(cx, "Grant and enable");
+    let enabled = record().unwrap();
+    assert_eq!(enabled.granted_permissions, [PluginPermission::RemoteExec]);
+    assert!(cx.debug_bounds("Open dashboard").is_none());
+    click(cx, "plugin-action-0");
+    fill(cx, "plugin-input-0", "A B's 茶");
+    fill(cx, "plugin-input-1", "not-an-integer");
+    click(cx, "plugin-option-69"); // false
+    click(cx, "plugin-option-103"); // beta
+    click(cx, "Review action");
+    assert!(cx.debug_bounds("Run once").is_none());
+    cx.read_entity(&panel, |v, _| {
+        assert!(matches!(&v.plugins.notice,Some(Err(e)) if e.contains("integer")))
+    });
+    fill(cx, "plugin-input-1", "007");
+    click(cx, "Review action");
+    cx.read_entity(&panel, |v, _| {
+        let Some(Prompt::Review(review)) = &v.plugins.prompt else {
+            panic!("no review")
+        };
+        assert!(review.guarded());
+        assert_eq!(
+            review.command(),
+            r#"printf '%s\t%s\t%s\t%s\n' 'A B'"'"'s 茶' 7 false beta"#
+        );
+    });
+    click(cx, "Cancel");
+    assert_eq!(execs(), 0);
+    click(cx, "Review action");
+    click(cx, "Run once");
+    wait(cx, "Copy output");
+    assert_eq!(execs(), 1);
+    for cell in [
+        "plugin-cell-1-0",
+        "plugin-cell-1-1",
+        "plugin-cell-1-2",
+        "plugin-cell-1-3",
+    ] {
+        assert!(cx.debug_bounds(cell).is_some(), "{cell}");
+    }
+    cx.read_entity(&panel, |v, _| {
+        let result = v.plugins.result.as_ref().unwrap();
+        assert_eq!(result.output.trim_end(), "A B's 茶\t7\tfalse\tbeta");
+    });
+    fill(cx, "plugin-input-0", "Second");
+    click(cx, "Review action");
+    // A hidden form modified while a review is mounted must invalidate it.
+    cx.update(|w, cx| {
+        panel.update(cx, |p, cx| {
+            p.plugins.fields[0].update(cx, |field, cx| field.set_value("changed", w, cx));
+        });
+    });
+    click(cx, "Run once");
+    assert_eq!(execs(), 1);
+    assert!(cx.debug_bounds("Run once").is_none());
+    fill(cx, "plugin-input-0", "Second");
+    click(cx, "Review action");
+    click(cx, "Run once");
+    wait(cx, "Copy output");
+    cx.read_entity(&panel, |v, _| {
+        assert_eq!(
+            v.plugins.result.as_ref().unwrap().output.trim_end(),
+            "Second\t7\tfalse\tbeta"
+        );
+    });
+    assert_eq!(execs(), 2);
+    click(cx, "Review action");
+    fixture
+        .backend
+        .change_plugin(&enabled, PluginChange::Enable(false))
+        .unwrap();
+    click(cx, "Run once");
+    assert_eq!(execs(), 2);
+    assert!(record().unwrap().granted_permissions.is_empty());
+    assert_eq!(fixture.auth.load(Ordering::SeqCst), 1);
+}
+
+#[gpui::test]
+fn plugin_errors_over_ssh_show_nonzero_and_mark_bounded_utf8_output(cx: &mut TestAppContext) {
+    use std::sync::atomic::Ordering;
+    use vibeshell_native_core::plugins::MAX_PLUGIN_OUTPUT_BYTES;
+    let fixture = SshFixture::new();
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("sample.json");
+    let mut manifest: Value = serde_json::from_str(include_str!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../docs/gpui-qa/qa-echo.plugin.json"
+    )))
+    .unwrap();
+    manifest["entry"]["actions"] = json!([
+        {"id":"missing","name":"Missing tool","description":"Inert unavailable utility","program":"qa-missing-tool","requiresConfirmation":true},
+        {"id":"large","name":"Long result","description":"Synthetic bounded output","program":"qa-large-output","requiresConfirmation":true}
+    ]);
+    fs::write(&path, manifest.to_string()).unwrap();
+    let (_, panel, cx) = ssh_plugins(cx, &fixture);
+    import_file(cx, &path);
+    click(cx, "Import disabled");
+    click(cx, "Enable");
+    click(cx, "Grant and enable");
+    click(cx, "plugin-action-0");
+    click(cx, "Review action");
+    click(cx, "Run once");
+    wait(cx, "plugin-notice");
+    cx.read_entity(&panel, |v, _| {
+        let Some(Err(error)) = &v.plugins.notice else {
+            panic!("Expected an error")
+        };
+        assert!(
+            error.contains("127") && error.contains("not found"),
+            "{error}"
+        );
+        assert!(v.plugins.result.is_none());
+    });
+    click(cx, "‹ Actions");
+    click(cx, "plugin-action-1");
+    click(cx, "Review action");
+    click(cx, "Run once");
+    wait(cx, "Copy output");
+    cx.read_entity(&panel, |v, _| {
+        let result = v.plugins.result.as_ref().unwrap();
+        assert!(result.truncated);
+        assert_eq!(result.output.len(), MAX_PLUGIN_OUTPUT_BYTES - 1);
+    });
+    assert_eq!(fixture.exec_requests.load(Ordering::SeqCst), 2);
+}
+
+/// This exercises one reviewed, read-only request per dashboard. It verifies
+/// the transport and user workflow, not the availability of any server tool.
+#[gpui::test]
+fn remaining_dashboards_over_ssh_execute_only_reviewed_reads(cx: &mut TestAppContext) {
+    use std::sync::atomic::Ordering;
+    let fixture = SshFixture::new();
+    let (_, panel, cx) = ssh_plugins(cx, &fixture);
+    cx.simulate_resize(size(px(1300.), px(1250.)));
+    let execs = || fixture.exec_requests.load(Ordering::SeqCst);
+    let vectors = [
+        ("disk-usage", "plugin-card-disk-usage", "filesystems"),
+        ("git-workspace", "plugin-card-git-workspace", "status"),
+        ("system-logs", "plugin-card-system-logs", "recent"),
+        (
+            "network-inspector",
+            "plugin-card-network-inspector",
+            "sockets",
+        ),
+        ("systemd-services", "plugin-card-systemd-services", "list"),
+        (
+            "cron-scheduler",
+            "plugin-card-cron-scheduler",
+            "crontab-list",
+        ),
+        ("kubernetes-pods", "plugin-card-kubernetes-pods", "pods"),
+        (
+            "docker-containers",
+            "plugin-card-docker-containers",
+            "running-containers",
+        ),
+        ("redis-inspector", "plugin-card-redis-inspector", "info"),
+        (
+            "database-inspector",
+            "plugin-card-database-inspector",
+            "postgres-databases",
+        ),
+    ];
+    for (index, (plugin, selector, action)) in vectors.into_iter().enumerate() {
+        fill(cx, "plugin-search", plugin);
+        click(cx, selector);
+        click(cx, "Install");
+        click(cx, "Grant and enable");
+        click(cx, "Open dashboard");
+        match plugin {
+            "kubernetes-pods" => click(cx, "plugin-view-1"),
+            "redis-inspector" => click(cx, "plugin-option-0"),
+            _ => (),
+        }
+        click(cx, "Review action");
+        assert_eq!(execs(), index, "{plugin} ran before review");
+        assert!(cx.debug_bounds("Start monitoring").is_none());
+        click(cx, "Run once");
+        wait(cx, "dashboard-row-0");
+        cx.read_entity(&panel, |p, _| {
+            let result = p.plugins.result.as_ref().unwrap();
+            assert_eq!(result.plugin_id, plugin);
+            assert_eq!(result.action_id, action);
+            assert!(result.output.contains("fixture"));
+        });
+        assert_eq!(execs(), index + 1);
+        click(cx, "‹ Actions");
+        click(cx, "‹ Catalog");
+    }
+    assert_eq!(fixture.auth.load(Ordering::SeqCst), 1);
+}

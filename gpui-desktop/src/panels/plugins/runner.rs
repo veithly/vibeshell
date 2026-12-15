@@ -86,6 +86,20 @@ impl Panels {
         if s.busy.is_some() || s.target.is_none() {
             return;
         }
+        // The original form can survive a remount. Reject stale fields,
+        // changed installations and revoked grants before dispatch, in
+        // addition to the backend's final check on the actual transport.
+        if !s.prepare(cx).is_ok_and(|current| {
+            current.command() == review.command() && current.guarded() == review.guarded()
+        }) {
+            s.cancel_review();
+            s.snapshot = None;
+            s.result = None;
+            s.notice = Some(Err(
+                "Plugin, permissions or inputs changed. Refresh and review again.".into(),
+            ));
+            return;
+        }
         let rx = match s.host().and_then(|backend| review.run(backend)) {
             Ok(rx) => rx,
             Err(error) => {
@@ -161,7 +175,11 @@ impl Panels {
                                 .child(format!("Example: {}", spec.placeholder)),
                         );
                     }
-                    form = form.child(row().child(input(editor, p)));
+                    form = form.child(
+                        row()
+                            .debug_selector(|| format!("plugin-input-{index}"))
+                            .child(input(editor, p)),
+                    );
                     continue;
                 }
             };
@@ -358,15 +376,23 @@ fn visible_command(command: &str) -> String {
 
 fn table(action: &PluginAction, data: &str, p: Palette) -> Div {
     let columns = &action.output.columns;
-    let cells = |values: Vec<String>| {
+    let cells = |row: usize, values: Vec<String>| {
         let mut line = div().flex().flex_none().gap(px(10.));
-        for value in values {
-            line = line.child(div().w(px(132.)).flex_none().truncate().child(value));
+        for (column, value) in values.into_iter().enumerate() {
+            let preview: String = value.chars().take(500).collect();
+            line = line.child(
+                div()
+                    .debug_selector(|| format!("plugin-cell-{row}-{column}"))
+                    .w(px(132.))
+                    .flex_none()
+                    .truncate()
+                    .child(preview),
+            );
         }
         line
     };
     let mut rows = stack().child(
-        cells(columns.clone())
+        cells(0, columns.clone())
             .font_weight(FontWeight::SEMIBOLD)
             .text_color(p.accent),
     );
@@ -376,6 +402,7 @@ fn table(action: &PluginAction, data: &str, p: Palette) -> Div {
             break;
         }
         rows = rows.child(cells(
+            i + 1,
             line.splitn(columns.len(), action.output.delimiter.as_str())
                 .map(str::to_owned)
                 .collect(),
