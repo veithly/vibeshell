@@ -10,8 +10,8 @@ screenshot or a green CI status.
   Use clean checkouts and log each SHA, binary hash, OS build/arch, GPU,
   display scale, compositor, input method and Rust version. Run the locked
   build/test commands in the main guide on all three OSes. The optional
-  manual GPUI CI job links native binaries but does **not** run interactive
-  macOS, Windows or Wayland tests. Do not count zero selected tests.
+  manual GPUI CI job checks [local packages](packaging.md) but does **not**
+  run interactive macOS, Windows or Wayland tests. Do not count zero selected tests.
 - Use disposable non-admin OS accounts or VM snapshots, no real hosts,
   shell startup customizations, clipboards, cloud sync, SSH agent or tokens.
   Give B a new, absolute `VIBESHELL_GPUI_DATA_DIR` per target. This does not
@@ -39,7 +39,7 @@ screenshot or a green CI status.
 | Case | Sequence | Evidence required for each build |
 | --- | --- | --- |
 | A1 Layout | Reach Settings with pointer and keyboard; navigate sections, scroll to last control, Escape then reopen. | Geometry and order vs original **page** (not merely a dialog); focused header/input, working navigation, no clipped or unreachable controls. Escape must not send input to the shell. |
-| A2 Theme | Select all five presets; choose different light/dark presets in System mode and compare both OS appearances on the fixture. Detach before changing, then reattach and relaunch. | Actual palette changes in both windows, terminal and editor; manual and system selections survive restart. Test local CSS preview/import/disable separately; presets alone are not CSS support. |
+| A2 Theme | Select all five presets; choose different light/dark presets in System mode and compare both OS appearances on the fixture. Detach before changing, then reattach and relaunch. | Actual palette changes in both windows, terminal and editor; manual and system selections survive restart. Compare built-in appearance only, with custom CSS off on the original. User CSS is not a cutover requirement. |
 | A3 Terminal | Check 14 px JetBrains Mono, blinking block and 10,000 history default. Exercise 10/17/24 px, all four families, block/underline/bar, blink off/on, 1,000/17,000/100,000 lines. | Check glyph widths and actual cursor over time, PTY rows/columns after reflow and history in **new** sessions. Distinguish unavailable fonts from successful face changes. Verify no process swap or session input. |
 | A4 Defaults | Try invalid port 0/65536, then a fixture port and account. Compare new vs saved profiles, reset cancel vs confirm, unwritable synthetic profile and restart. | New defaults actually applied, existing profile preserved; no false “saved” on error. Test timeout (5–120 s), keepalive (0–300 s) and transfer exclusions independently from port/user. |
 | A5 Coverage | Compare every settings section against [the Tauri page](../../src/components/Settings/Settings.tsx), not just the navigation labels. | Record separate rows for security/known hosts, sync, prediction, proxy, recording, Agent Gateway/guard, skills, notices and updates. Use offline doubles only. No calls to production or vendor services. |
@@ -73,6 +73,21 @@ screenshot or a green CI status.
    Do not run real administrative actions or enter sudo credentials. Check
    live metrics over time, performance dock resizing and database profile
    workflows separately: a static table or generic JSON is not equivalent.
+
+## S5: staged uploads
+
+On a disposable POSIX test host run the [no-clobber probe](sftp_noclobber_probe.py)
+with a trusted local OpenSSH server program, not the interactive client:
+
+```sh
+python3 docs/gpui-qa/sftp_noclobber_probe.py /absolute/path/to/sftp-server
+```
+
+It sends standard SFTP v3 RENAME requests over pipes in a fresh temporary
+directory. Existing bytes must survive a collision; a new name must receive
+the staged bytes. This checks **only** the fixture server's rename semantics.
+Also exercise the GPUI uploader over loopback, including cancellation, failed
+writes, a destination created mid-transfer and cleanup of staged files.
 
 ## G: visible glass vs a transparent or opaque window
 
