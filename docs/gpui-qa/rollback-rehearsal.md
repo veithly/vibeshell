@@ -70,11 +70,14 @@ including cancel/close and preference apply/undo.
    ignoring access times. Compare Windows ACLs separately; file read-only
    flags are not ACLs. Relaunch A using only its own old profile. Check saved
    IDs, route, credential usability, known-key and changed-key outcomes,
-   layouts, recording playback, and plugin/policy state. Do not copy B's
-   database or keys back. Then relaunch B separately to verify that its own
-   prior edits and settings were not removed by the rollback. A can
-   legitimately touch its own database after reopening, so compare logical
-   state then, not a permanent hash freeze.
+   layouts, the recording list and the matching raw-log file hashes, and
+   plugin/policy state. Tauri stored raw output, not timed playback.
+   GPUI's read-only final-screen preview covers only supported recordings
+   in its own profile and does not reconstruct original timing or import
+   historical logs. Do not copy B's database or keys back. Then relaunch B
+   separately to verify that its own prior edits and settings were not
+   removed by the rollback. A can legitimately touch its own database after
+   reopening, so compare logical state then, not a permanent hash freeze.
 5. Record which cases actually ran and what remained untouched. Do not mark
    install, upgrade, file associations, signed update, OS key storage,
    production IPC/MCP ownership or system-level rollback as covered by this
