@@ -63,3 +63,6 @@ pub use files::{Sftp, SftpCommand, SftpEntry, SftpResponse};
 
 #[cfg(test)]
 mod loopback;
+
+mod plugin_panel;
+pub use plugin_panel::{PluginChange, PluginReview};
