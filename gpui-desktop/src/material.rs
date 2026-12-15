@@ -14,13 +14,26 @@ pub fn supported() -> bool {
         // older Windows builds where that effect can stall live movement.
         static AVAILABLE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         *AVAILABLE.get_or_init(|| {
-            windows_version::OsVersion::current().build >= 22621 && !windows_version::is_server()
+            windows_supports_blur(
+                windows_version::OsVersion::current().build,
+                windows_version::is_server(),
+                std::env::var("GPUI_DISABLE_DIRECT_COMPOSITION")
+                    .ok()
+                    .as_deref(),
+            )
         })
     }
     #[cfg(not(windows))]
     {
         cfg!(target_os = "macos")
     }
+}
+
+// With DirectComposition disabled GPUI uses DXGI_ALPHA_MODE_IGNORE, so
+// a translucent mask would be drawn over the swapchain's clear color.
+#[cfg(any(windows, test))]
+fn windows_supports_blur(build: u32, server: bool, disable_composition: Option<&str>) -> bool {
+    build >= 22621 && !server && !matches!(disable_composition, Some("true" | "1"))
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -122,6 +135,16 @@ pub fn observe(window: &Window, cx: &mut Context<Workspace>) {
 mod tests {
     use super::*;
     use crate::theme::palette;
+
+    #[test]
+    fn windows_needs_a_modern_composited_desktop() {
+        assert!(!windows_supports_blur(19045, false, None));
+        assert!(!windows_supports_blur(26100, true, None));
+        assert!(!windows_supports_blur(26100, false, Some("true")));
+        assert!(!windows_supports_blur(26100, false, Some("1")));
+        assert!(windows_supports_blur(22621, false, None));
+        assert!(windows_supports_blur(26100, false, Some("0")));
+    }
 
     #[test]
     fn independent_masks_follow_the_original_tints() {
