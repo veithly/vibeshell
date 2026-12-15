@@ -28,4 +28,6 @@ a linked binary, or a Linux offscreen/virtual X11 pass to mark native macOS,
 Windows, mixed-DPI or Wayland sign-off. Document what was not tested and
 keep the PR draft if a replacement gate fails.
 
-See the [test protocol](README.md) for reproducible acceptance criteria.
+See the [test protocol](README.md), [rollback rehearsal](rollback-rehearsal.md)
+and [Windows native validation plan](windows-native.md) for reproducible
+acceptance criteria. They are not evidence that the replacement gate passed.

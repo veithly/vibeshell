@@ -762,6 +762,39 @@ mod preview_path_tests {
         assert_eq!(std::fs::read(sentinel).unwrap(), b"synthetic old database");
     }
 
+    // Unlike symlinks, hard links on a local NTFS volume need no symlink
+    // privilege. Check the real preflight, even for files not opened at boot.
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn protected_preview_files_refuse_hard_links_before_database_creation() {
+        let fixture = tempfile::tempdir().unwrap();
+        let origin = fixture.path().join("legacy-key-or-settings-sentinel");
+        let preview = fixture.path().join("preview");
+        let sentinel = b"non-secret synthetic legacy bytes";
+        std::fs::write(&origin, sentinel).unwrap();
+        std::fs::create_dir_all(preview.join("file-drafts-v1")).unwrap();
+        for filename in [
+            "ssh_credentials.key",
+            "ssh_credentials.salt",
+            "ssh_fingerprints.json",
+            "gpui_dbconn.key",
+            "gpui-terminal-v1.json",
+            "gpui-terminal-v1.json.lock",
+            "file-drafts-v1/file_drafts.key",
+        ] {
+            let alias = preview.join(filename);
+            std::fs::hard_link(&origin, &alias).unwrap();
+            assert!(Backend::open_at(&preview).is_err(), "{filename}");
+            assert!(!preview.join("vibeshell.db").exists(), "{filename}");
+            assert!(std::fs::read(&origin).unwrap() == sentinel);
+            assert!(std::fs::read(&alias).unwrap() == sentinel);
+            std::fs::remove_file(alias).unwrap();
+        }
+        drop(Backend::open_at(&preview).unwrap());
+        assert!(preview.join("vibeshell.db").is_file());
+        assert!(std::fs::read(&origin).unwrap() == sentinel);
+    }
+
     #[cfg(unix)]
     #[test]
     fn data_directory_alias_into_tauri_profile_is_rejected() {
