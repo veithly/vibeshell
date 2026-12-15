@@ -1064,7 +1064,7 @@ fn jump_and_target_have_independent_identity_auth_and_teardown() {
     assert_eq!(jump_auth.load(Ordering::SeqCst), 2);
     let dispatch = |request| rt.block_on(dispatch(&backend.sessions, request)).unwrap();
     let recording = dispatch(RuntimeRequest::RecordingStart {
-        session_id: id,
+        session_id: id.clone(),
         server_id: target.id,
     });
     terminal.send(b"recording fixture".to_vec()).unwrap();
@@ -1076,7 +1076,25 @@ fn jump_and_target_have_independent_identity_auth_and_teardown() {
         .recording_get(recording.as_str().unwrap())
         .unwrap()
         .unwrap();
-    assert!(std::path::Path::new(&row.file_path).starts_with(root.path().join("recordings")));
+    // macOS tempdir paths can start at /var while the isolated profile
+    // resolves to /private/var. Verify the actual file and its exact session
+    // directory, not a lexical prefix that can reject equivalent roots.
+    let recordings = root.path().join("recordings");
+    assert!(recordings.symlink_metadata().unwrap().is_dir());
+    let canonical = recordings.canonicalize().unwrap();
+    assert_eq!(
+        canonical,
+        root.path().canonicalize().unwrap().join("recordings")
+    );
+    assert_eq!(row.session_id, id);
+    let session_dir = canonical.join(&id);
+    assert!(session_dir.symlink_metadata().unwrap().is_dir());
+    let file = std::path::Path::new(&row.file_path);
+    assert!(file.symlink_metadata().unwrap().is_file());
+    assert_eq!(
+        file.canonicalize().unwrap().parent(),
+        Some(session_dir.as_path())
+    );
     assert!(row.ended_at.is_some());
 
     // Run a local forward through the now-trusted fixture gateway. Only its
