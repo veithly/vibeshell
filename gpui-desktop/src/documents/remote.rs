@@ -3,7 +3,7 @@
 //! silently rebinds the document to another connection to the same profile.
 use super::{Document, Documents, Workspace, io, preview};
 use crate::panels::{Page, Panels};
-use gpui::{App, Context, Entity, Window};
+use gpui::{App, AppContext, Context, Entity, Window};
 use std::{
     path::PathBuf,
     sync::mpsc::{Receiver, TryRecvError},
