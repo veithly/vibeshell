@@ -54,3 +54,32 @@ operating-system picker, keychain or native display. For native testing use
 a disposable source populated with fictional servers and a separate empty
 preview profile. Check cancel, back, duplicate names, a dependent entry before
 and after its jump host, restart persistence and an unchanged source digest.
+
+## Rollback inventory (not imported)
+
+Keep Tauri and its data until all three storage locations have been accounted
+for. These are code-derived defaults, not a scan of an installed profile.
+
+- The current **desktop root** above contains `vibeshell.db` and
+  `ssh_fingerprints.json`. The desktop startup copy from the older project
+  root only fills missing files; selecting an old copy can show stale hosts.
+  GPUI uses its own `com.vibeshell.gpui` directory by default.
+- A separate **project root** may still contain the old database and
+  fingerprints. The released app also uses this root for the device key
+  pairs `ssh_credentials.{key,salt}` and `dbconn.{key,salt}`, plus
+  `recordings/<session-id>/*.log`. The recordings index and stored paths
+  are in SQLite. Do not upload key files or assume copying the database
+  alone transfers credentials or playable recordings. The normal roots
+  from `ProjectDirs::from("com", "vibeshell", "VibeShell").data_dir()` are:
+  - macOS: `~/Library/Application Support/com.vibeshell.VibeShell`
+  - Windows: `%APPDATA%\vibeshell\VibeShell\data`
+  - Linux: `$XDG_DATA_HOME/vibeshell` (normally `~/.local/share/vibeshell`).
+- The original **webview's localStorage** contains
+  `vibeshell.workspace-layout.v2`, `vibeshell.detached-layout.v2`,
+  `vibeshell.editor-buffer.v1.*` and the `vibeshell_settings` fallback.
+  Save edits before closing the desktop. The native `gpui-workspace-v1.json`
+  is separate; server IDs change, and importing profiles will not recreate
+  panes, file/plugin tabs, detached geometry, drafts or active sessions.
+
+For source verification see `src-tauri/src/{platform/app_data,storage/crypto,logging/session_logger}.rs`
+and `src/lib/{workspacePersistence,detach,fileEditBuffer}.ts`.
