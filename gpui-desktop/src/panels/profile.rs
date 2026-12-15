@@ -269,6 +269,13 @@ impl Panels {
         cx.notify();
     }
 
+    pub(crate) fn abandon_profile(&mut self) {
+        if !self.saving_profile() {
+            // Dropping these fields also invalidates outstanding picker owners.
+            self.profile = None;
+        }
+    }
+
     pub(super) fn editing_profile(&self) -> bool {
         self.profile
             .as_ref()
@@ -598,7 +605,10 @@ mod ui_tests {
 #[cfg(all(test, feature = "ui-tests"))]
 mod editor_tests {
     use super::*;
-    use crate::{Dialog, Theme, Workspace, panels};
+    use crate::{
+        Dialog, Theme, Workspace,
+        panels::{self, Page},
+    };
     use gpui::{TestAppContext, VisualTestContext, size};
     use std::time::{Duration, Instant};
     use vibeshell_native_core::Backend;
@@ -674,5 +684,76 @@ mod editor_tests {
                 .credential,
             " saved "
         );
+    }
+
+    #[gpui::test]
+    fn cancel_quit_cannot_restore_abandoned_profile_into_add(cx: &mut TestAppContext) {
+        use vibeshell_native_core::{SshFixture, Target};
+        let fixture = SshFixture::new();
+        cx.update(|cx| {
+            panels::init(cx);
+            cx.set_global(Theme("paper-white".into()));
+        });
+        let (workspace, cx) = cx.add_window_view(|w, cx| {
+            Workspace::new(
+                Ok(fixture.backend.clone()),
+                Some(cx.weak_entity()),
+                Ok(None),
+                w,
+                cx,
+            )
+        });
+        cx.simulate_resize(size(px(1280.), px(900.)));
+        cx.update(|w, cx| {
+            workspace.update(cx, |view, cx| {
+                // Suppress autosave during launch, then test main-window close.
+                view.launch(
+                    fixture.profile.name.clone(),
+                    Target::Saved(fixture.profile.id.clone()),
+                    w,
+                    cx,
+                );
+                view.owner = None;
+                assert_eq!(view.tabs.len(), 1);
+                view.show_launcher(true, w, cx);
+            })
+        });
+        cx.run_until_parked();
+        click(cx, "edit-server-0");
+        let panel = cx.read_entity(&workspace, |view, _| view.panels.clone());
+        cx.update(|w, cx| {
+            panel.update(cx, |p, cx| {
+                let form = p.profile.as_ref().unwrap();
+                assert!(form.edit.is_some());
+                for field in [&form.password, &form.passphrase] {
+                    field.update(cx, |s, cx| s.set_value("fixture-unsaved", w, cx));
+                }
+            });
+            workspace.update(cx, |view, cx| view.request_close(w, cx));
+        });
+        cx.run_until_parked();
+        cx.read_entity(&workspace, |view, _| {
+            assert_eq!(view.dialog, Some(Dialog::Quit))
+        });
+        cx.read_entity(&panel, |p, _| assert!(p.profile.is_none()));
+        cx.simulate_keystrokes("escape");
+        cx.run_until_parked();
+        cx.update(|w, cx| {
+            workspace.update(cx, |view, cx| {
+                assert!(view.dialog.is_none());
+                view.panel(Page::Connect, w, cx);
+            })
+        });
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("Save changes").is_none());
+        cx.read_entity(&panel, |p, cx| {
+            let form = p.profile.as_ref().unwrap();
+            assert!(form.edit.is_none() && form.queue.is_none() && form.key_path.is_none());
+            for field in [&form.name, &form.host, &form.password, &form.passphrase] {
+                assert!(field.read(cx).value().is_empty());
+            }
+            assert!(form.spec(cx).is_err());
+        });
+        assert_eq!(fixture.backend.profiles().unwrap().len(), 1);
     }
 }

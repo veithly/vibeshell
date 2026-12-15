@@ -433,6 +433,11 @@ impl Workspace {
         } else if self.tabs.is_empty() {
             return true;
         } else {
+            // Quit replaces (rather than suspends) the profile dialog.
+            // Cancel Quit must not resurrect its target, secrets or import queue.
+            if self.dialog == Some(Dialog::AddProfile) {
+                self.panels.update(cx, |p, _| p.abandon_profile());
+            }
             self.dialog = Some(Dialog::Quit);
             self.focus.focus(window, cx);
         }
@@ -477,6 +482,9 @@ impl Workspace {
                 .update(cx, |panel, _| panel.set_plugins(&self.backend, None));
         }
         self.dialog = Some(if page == Page::Connect {
+            // Each launcher action starts a fresh form. Edit explicitly
+            // populates the new target after this transition.
+            self.panels.update(cx, |p, _| p.abandon_profile());
             Dialog::AddProfile
         } else {
             Dialog::Settings
