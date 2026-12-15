@@ -23,15 +23,6 @@ pub(super) fn items(plugin: &str, action: &str, output: &str) -> Vec<Item> {
             })
             .collect();
     }
-    if plugin == "database-inspector"
-        && matches!(
-            action,
-            "postgres-query-csv" | "sqlite-query-csv" | "mysql-query-batch"
-        )
-        && let Some(rows) = query(output, action == "mysql-query-batch")
-    {
-        return rows;
-    }
     output
         .lines()
         .filter(|s| !s.trim().is_empty())
@@ -246,83 +237,6 @@ fn row(plugin: &str, action: &str, line: &str) -> Option<Item> {
     Some(item)
 }
 
-// SQL clients emit a header then either CSV or batch TSV. For a malformed
-// result, prefer literal text to pairing values with the wrong column.
-fn query(text: &str, batch: bool) -> Option<Vec<Item>> {
-    let sep = if batch { '\t' } else { ',' };
-    let mut chars = text.chars().peekable();
-    let mut columns: Vec<String> = Vec::new();
-    let mut items = Vec::new();
-    while chars.peek().is_some() && items.len() <= LIMIT {
-        let mut row = Vec::new();
-        loop {
-            if row.len() >= 128 {
-                return None;
-            }
-            let mut value = String::new();
-            if !batch && chars.peek() == Some(&'"') {
-                chars.next();
-                loop {
-                    let c = chars.next()?;
-                    if c == '"' {
-                        if chars.peek() != Some(&'"') {
-                            break;
-                        }
-                        chars.next();
-                    }
-                    value.push(c);
-                }
-            } else {
-                while let Some(&c) = chars.peek() {
-                    if c == sep || matches!(c, '\n' | '\r') {
-                        break;
-                    }
-                    if !batch && c == '"' {
-                        return None;
-                    }
-                    value.push(chars.next()?);
-                }
-            }
-            row.push(value);
-            match chars.next() {
-                Some(c) if c == sep => continue,
-                Some('\r') => {
-                    if chars.peek() == Some(&'\n') {
-                        chars.next();
-                    }
-                    break;
-                }
-                Some('\n') | None => break,
-                _ => return None,
-            }
-        }
-        if columns.is_empty() {
-            // A repeated header may otherwise amplify large, untrusted labels.
-            if row.iter().map(String::len).sum::<usize>() > 1024 {
-                return None;
-            }
-            columns = row;
-        } else {
-            if columns.len() != row.len() {
-                return None;
-            }
-            let labels = columns
-                .iter()
-                .zip(row)
-                .map(|(k, v)| format!("{k}: {v}"))
-                .collect::<Vec<_>>();
-            items.push(Item::new(
-                format!("Row {}", items.len() + 1),
-                labels.join(" · "),
-            ));
-        }
-    }
-    if items.is_empty() && !columns.is_empty() {
-        items.push(Item::new("Columns · no records", columns.join(" · ")));
-    }
-    Some(items)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -401,29 +315,5 @@ mod tests {
         assert!(rows[0].matches("server"));
         let text = "one record\n".repeat(LIMIT + 500);
         assert_eq!(items("system-logs", "recent", &text).len(), LIMIT + 1);
-    }
-
-    #[test]
-    fn query_results_keep_quoted_multiline_fields_and_fall_back_on_bad_rows() {
-        let rows = items(
-            "database-inspector",
-            "postgres-query-csv",
-            "id,note\r\n1,\"a,\"\"b\"\"\n文\"\r\n2,\"\"\r\n",
-        );
-        assert_eq!(rows.len(), 2);
-        assert_eq!(rows[0].detail, "id: 1 · note: a,\"b\"\n文");
-        assert_eq!(rows[1].detail, "id: 2 · note: ");
-        let rows = items(
-            "database-inspector",
-            "mysql-query-batch",
-            "key\tvalue\nalpha\t\"literal\"\n",
-        );
-        assert_eq!(rows[0].detail, "key: alpha · value: \"literal\"");
-        let bad = items(
-            "database-inspector",
-            "sqlite-query-csv",
-            "id,note\n1,\"unfinished",
-        );
-        assert_eq!(bad[1].title, "1,\"unfinished");
     }
 }

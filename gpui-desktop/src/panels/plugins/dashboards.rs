@@ -1,6 +1,7 @@
 //! The native dashboards consume reviewed built-in results. A row can open a
 //! pre-filled form, never an approval or a shell. The unmodified result stays
 //! available via the raw runner, including when an unfamiliar format arrives.
+mod grid;
 mod parse;
 
 use super::{
@@ -92,6 +93,7 @@ impl Item {
 pub(super) struct Dashboard {
     filter: Option<Entity<InputState>>,
     items: Vec<Item>,
+    grid: Option<grid::Grid>,
     page: usize,
     raw: bool,
 }
@@ -188,7 +190,12 @@ impl Dashboard {
 
     pub(super) fn load(&mut self, result: &PluginExecutionResult) {
         if self.filter.is_some() {
-            self.items = parse::items(&result.plugin_id, &result.action_id, &result.output);
+            self.grid = grid::Grid::for_result(result);
+            self.items = if self.grid.is_some() {
+                Vec::new()
+            } else {
+                parse::items(&result.plugin_id, &result.action_id, &result.output)
+            };
             if result.truncated {
                 // A truncated protocol record must not become a suggested input.
                 for item in &mut self.items {
@@ -249,6 +256,9 @@ impl Dashboard {
         if self.raw {
             return None;
         }
+        if let Some(grid) = &self.grid {
+            return Some(grid.render(filter, self.page, p, cx));
+        }
         let query = filter.read(cx).value().trim().to_lowercase();
         let matches = self
             .items
@@ -259,17 +269,7 @@ impl Dashboard {
             .collect::<Vec<_>>();
         let count = matches.len();
         let start = self.page * PAGE;
-        let mut pane = stack().child(
-            row()
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .debug_selector(|| "dashboard-filter".into())
-                        .child(input(filter, p)),
-                )
-                .child(format!("{count} / {}", self.items.len().min(LIMIT))),
-        );
+        let mut pane = stack().child(filter_bar(filter, count, self.items.len().min(LIMIT), p));
         if self.items.len() > LIMIT {
             pane = pane.child("Filtering the first 2,000 entries. Copy output for the rest.");
         }
@@ -280,23 +280,7 @@ impl Dashboard {
                 "No matching entries."
             }));
         }
-        if count > PAGE {
-            let mut nav = row().child(format!(
-                "{}–{} of {count}",
-                start + 1,
-                (start + PAGE).min(count)
-            ));
-            if start > 0 {
-                nav = nav.child(button(cx, p, "Previous", |this, _, _| {
-                    let page = &mut this.plugins.dashboard.page;
-                    *page = page.saturating_sub(1)
-                }));
-            }
-            if start + PAGE < count {
-                nav = nav.child(button(cx, p, "Next", |this, _, _| {
-                    this.plugins.dashboard.page += 1
-                }));
-            }
+        if let Some(nav) = pager(self.page, count, p, cx) {
             pane = pane.child(nav);
         }
         for (index, item) in matches.into_iter().skip(start).take(PAGE) {
@@ -340,6 +324,42 @@ impl Dashboard {
         }
         Some(pane)
     }
+}
+
+fn filter_bar(filter: &Entity<InputState>, count: usize, total: usize, p: Palette) -> Div {
+    row()
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .debug_selector(|| "dashboard-filter".into())
+                .child(input(filter, p)),
+        )
+        .child(format!("{count} / {total}"))
+}
+
+fn pager(page: usize, count: usize, p: Palette, cx: &Context<Panels>) -> Option<Div> {
+    let start = page * PAGE;
+    if count > PAGE {
+        let mut nav = row().child(format!(
+            "{}–{} of {count}",
+            start + 1,
+            (start + PAGE).min(count)
+        ));
+        if start > 0 {
+            nav = nav.child(button(cx, p, "Previous", |this, _, _| {
+                let page = &mut this.plugins.dashboard.page;
+                *page = page.saturating_sub(1)
+            }));
+        }
+        if start + PAGE < count {
+            nav = nav.child(button(cx, p, "Next", |this, _, _| {
+                this.plugins.dashboard.page += 1
+            }));
+        }
+        return Some(nav);
+    }
+    None
 }
 
 fn preview(text: &str) -> String {

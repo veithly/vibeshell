@@ -911,3 +911,90 @@ fn database_profile_password_and_removal_reviews_do_not_cross_windows(cx: &mut T
     assert!(!rows[0].has_password);
     assert_eq!(fixture.auth.load(Ordering::SeqCst), 1);
 }
+
+/// The real inspector UI consumes synthetic, already-received results.
+/// There is no SSH connection and Run once is never invoked.
+#[gpui::test]
+fn database_result_grid_filters_pages_and_discloses_invalid_output(cx: &mut TestAppContext) {
+    use std::time::Instant;
+    let tmp = tempfile::tempdir().unwrap();
+    let backend = Backend::open_at(tmp.path()).unwrap();
+    let (panel, cx) = setup(cx, &backend);
+    cx.simulate_resize(size(px(1200.), px(1050.)));
+    fill(cx, "plugin-search", "database-inspector");
+    click(cx, "plugin-card-database-inspector");
+    click(cx, "Install");
+    click(cx, "Grant and enable");
+    cx.update(|_, cx| {
+        panel.update(cx, |p, cx| {
+            p.plugins.target = Some(Target {
+                id: "no-connection".into(),
+                local: false,
+                title: "Inert result fixture".into(),
+            });
+            cx.notify();
+        });
+    });
+    cx.run_until_parked();
+    click(cx, "Open dashboard");
+    let index = cx.read_entity(&panel, |p, _| {
+        let PluginEntry::Commands { actions } = &p.plugins.record().unwrap().manifest.entry else {
+            panic!("not a command plugin")
+        };
+        actions
+            .iter()
+            .position(|a| a.id == "sqlite-query-csv")
+            .unwrap()
+    });
+    cx.update(|w, cx| {
+        panel.update(cx, move |p, cx| {
+            p.pick_action(index, w, cx);
+            cx.notify();
+        })
+    });
+    cx.run_until_parked();
+    let result = |cx: &mut VisualTestContext, text: String, truncated: bool| {
+        cx.update(|_, cx| {
+            panel.update(cx, |p, cx| {
+                p.plugins
+                    .accept_result(
+                        PluginExecutionResult {
+                            plugin_id: "database-inspector".into(),
+                            action_id: "sqlite-query-csv".into(),
+                            output: text,
+                            truncated,
+                            duration_ms: 0,
+                        },
+                        Instant::now(),
+                    )
+                    .unwrap();
+                assert!(p.plugins.prompt.is_none() && p.plugins.busy.is_none());
+                cx.notify();
+            });
+        });
+        cx.run_until_parked();
+    };
+    let rows = (1..=22)
+        .map(|i| format!("{i},fixture-{i:02}\n"))
+        .collect::<String>();
+    result(cx, format!("id,note\n{rows}"), false);
+    assert!(cx.debug_bounds("query-cell-0-1").is_some());
+    assert!(cx.debug_bounds("query-cell-1-0").is_some());
+    assert!(cx.debug_bounds("query-cell-21-0").is_none());
+    click(cx, "Next");
+    assert!(cx.debug_bounds("query-cell-21-0").is_some());
+    fill(cx, "dashboard-filter", "fixture-05");
+    assert!(cx.debug_bounds("query-cell-5-1").is_some());
+    assert!(cx.debug_bounds("query-cell-21-0").is_none());
+    click(cx, "Raw mode");
+    assert!(cx.debug_bounds("query-grid").is_none());
+    click(cx, "Show dashboard");
+    assert!(cx.debug_bounds("query-cell-5-1").is_some());
+    result(cx, "id,note\n1,\"unfinished".into(), false);
+    assert!(cx.debug_bounds("query-invalid").is_some());
+    assert!(cx.debug_bounds("query-grid").is_none());
+    result(cx, "id,note\n1,possibly partial".into(), true);
+    assert!(cx.debug_bounds("query-truncated").is_some());
+    assert!(cx.debug_bounds("query-cell-1-1").is_none());
+    assert!(cx.debug_bounds("Copy output").is_some());
+}
