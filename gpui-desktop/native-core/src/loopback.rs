@@ -252,11 +252,18 @@ impl server::Handler for Peer {
             s.eof(id)?;
             return s.close(id);
         }
-        if data != b"inert-fixture 'two words'" {
-            return s.channel_failure(id);
-        }
+        let response: &[u8] = match data {
+            b"inert-fixture 'two words'" => b"fixture-response",
+            b"ps -eo pid,ppid,user,%cpu,%mem,rss,etime,comm --sort=-%cpu" =>
+                b"    PID    PPID USER %CPU %MEM RSS ELAPSED COMMAND\n\
+                  4242 1 alice 17.4 2.1 8192 01:03 worker\n\
+                  4243 1 bob 1.5 1.3 4096 00:32 scheduler\n",
+            br#"sh -c 'tr "\0" " " < /proc/$1/cmdline; echo; printf "cwd: "; readlink /proc/$1/cwd 2>/dev/null || echo -; printf "exe: "; readlink /proc/$1/exe 2>/dev/null || echo -' vibeshell 4242"# =>
+                b"fixture-worker\ncwd: /fixture\nexe: /fixture/worker\n",
+            _ => return s.channel_failure(id),
+        };
         s.channel_success(id)?;
-        s.data(id, b"fixture-response".to_vec())?;
+        s.data(id, response.to_vec())?;
         s.exit_status_request(id, 0)?;
         s.eof(id)?;
         s.close(id)

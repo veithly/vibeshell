@@ -1,5 +1,6 @@
 //! Native marketplace + per-session action panel. All grants are explicit;
 //! browsing, installing and choosing an action never run a command.
+mod dashboards;
 mod manifests;
 mod performance;
 mod runner;
@@ -40,6 +41,7 @@ pub(super) struct Plugins {
     fields: Vec<Entity<InputState>>,
     result: Option<PluginExecutionResult>,
     snapshot: Option<performance::Snapshot>,
+    dashboard: dashboards::Dashboard,
     monitor: Option<gpui::Task<()>>,
     visibility: Option<gpui::FocusHandle>,
     busy: Option<&'static str>,
@@ -63,6 +65,7 @@ impl Plugins {
         self.cancel_review();
         self.result = None;
         self.snapshot = None;
+        self.dashboard = Default::default();
         self.notice = None;
     }
 
@@ -219,6 +222,7 @@ impl Panels {
             self.plugins.cancel_review();
             self.plugins.snapshot = None;
             self.plugins.result = None;
+            self.plugins.dashboard = Default::default();
             self.plugins.notice = Some(Err(
                 "Session closed. Reconnect before running actions.".into()
             ));
@@ -240,7 +244,12 @@ impl Panels {
         });
         let query = search.read(cx).value().trim().to_lowercase();
         let mut pane = stack()
-            .child(row().child("Search").child(input(search, p)))
+            .child(
+                row()
+                    .debug_selector(|| "plugin-search".into())
+                    .child("Search")
+                    .child(input(search, p)),
+            )
             .child(
                 row()
                     .child(
@@ -510,6 +519,17 @@ impl Panels {
         );
         if r.enabled && !can_run {
             pane = pane.child("Open Plugins from a compatible connected session to run actions.");
+        }
+        if can_run && let Some(first) = dashboards::entry(r) {
+            pane = pane.child(
+                row().child(
+                    button(cx, p, "Open dashboard", move |this, window, cx| {
+                        this.pick_action(first, window, cx)
+                    })
+                    .bg(p.accent)
+                    .text_color(p.on_accent),
+                ),
+            );
         }
         let actions = match &m.entry {
             PluginEntry::Native { .. } => vec!["Read server performance".to_string()],

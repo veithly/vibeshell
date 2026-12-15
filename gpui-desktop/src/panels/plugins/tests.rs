@@ -195,30 +195,23 @@ fn plugin_metrics_monitor_is_opt_in_and_stoppable(cx: &mut TestAppContext) {
     });
 }
 
-/// GPUI test-platform toolbar and approval clicks, real disposable SSH
-/// channel and native status parser; no shell command runs at the fixture.
-#[gpui::test]
-fn performance_over_ssh_only_reads_when_visible_and_approved(cx: &mut TestAppContext) {
-    use gpui::WindowVisibility;
-    use std::{
-        sync::atomic::Ordering,
-        time::{Duration, Instant},
-    };
-    use vibeshell_native_core::{SshFixture, Target as TerminalTarget};
-
-    #[track_caller]
-    fn wait(cx: &mut VisualTestContext, selector: &'static str) {
-        let deadline = Instant::now() + Duration::from_secs(10);
-        while cx.debug_bounds(selector).is_none() {
-            assert!(Instant::now() < deadline, "Missing {selector}");
-            std::thread::sleep(Duration::from_millis(5));
-            cx.executor().advance_clock(Duration::from_millis(40));
-            cx.run_until_parked();
-        }
+use vibeshell_native_core::{SshFixture, Target as TerminalTarget};
+#[track_caller]
+fn wait(cx: &mut VisualTestContext, selector: &'static str) {
+    use std::time::{Duration, Instant};
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while cx.debug_bounds(selector).is_none() {
+        assert!(Instant::now() < deadline, "Missing {selector}");
+        std::thread::sleep(Duration::from_millis(5));
+        cx.executor().advance_clock(Duration::from_millis(40));
+        cx.run_until_parked();
     }
+}
 
-    let fixture = SshFixture::new();
-    let count = || fixture.status_reads.load(Ordering::SeqCst);
+fn ssh_plugins<'a>(
+    cx: &'a mut TestAppContext,
+    fixture: &SshFixture,
+) -> (Entity<Panels>, &'a mut VisualTestContext) {
     cx.update(|cx| {
         panels::init(cx);
         cx.set_global(Theme("paper-white".into()));
@@ -252,6 +245,19 @@ fn performance_over_ssh_only_reads_when_visible_and_approved(cx: &mut TestAppCon
         w.current().unwrap().read(cx).panels.clone()
     });
     click(cx, "plugin-toolbar");
+    (panel, cx)
+}
+
+/// GPUI test-platform toolbar and approval clicks, real disposable SSH
+/// channel and native status parser; no shell command runs at the fixture.
+#[gpui::test]
+fn performance_over_ssh_only_reads_when_visible_and_approved(cx: &mut TestAppContext) {
+    use gpui::WindowVisibility;
+    use std::{sync::atomic::Ordering, time::Duration};
+
+    let fixture = SshFixture::new();
+    let count = || fixture.status_reads.load(Ordering::SeqCst);
+    let (panel, cx) = ssh_plugins(cx, &fixture);
     click(cx, "plugin-card-server-performance");
     click(cx, "Install");
     click(cx, "Grant and enable");
@@ -335,4 +341,60 @@ fn performance_over_ssh_only_reads_when_visible_and_approved(cx: &mut TestAppCon
     });
     assert_eq!(count(), 5);
     assert_eq!(fixture.auth.load(Ordering::SeqCst), 1);
+}
+
+#[gpui::test]
+fn process_explorer_over_ssh_filters_and_previews_details(cx: &mut TestAppContext) {
+    let fixture = SshFixture::new();
+    let (panel, cx) = ssh_plugins(cx, &fixture);
+    click(cx, "plugin-search");
+    cx.simulate_input("Process Explorer");
+    cx.run_until_parked();
+    click(cx, "plugin-card-process-explorer");
+    click(cx, "Install");
+    click(cx, "Grant and enable");
+    click(cx, "Open dashboard");
+    click(cx, "plugin-view-1");
+    click(cx, "Review action");
+    cx.read_entity(&panel, |view, _| {
+        let Some(Prompt::Review(review)) = &view.plugins.prompt else {
+            panic!("No sort review")
+        };
+        assert!(review.command().ends_with("--sort=-%mem"));
+    });
+    click(cx, "Cancel");
+    click(cx, "plugin-view-0");
+    click(cx, "Review action");
+    assert!(cx.debug_bounds("Start monitoring").is_none());
+    click(cx, "Run once");
+    wait(cx, "dashboard-row-0");
+    assert!(cx.debug_bounds("dashboard-row-1").is_some());
+    click(cx, "Raw mode");
+    assert!(cx.debug_bounds("dashboard-row-0").is_none());
+    click(cx, "Show dashboard");
+    click(cx, "dashboard-filter");
+    cx.simulate_input("alice");
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("dashboard-row-1").is_none());
+    click(cx, "plugin-row-action-0");
+    cx.read_entity(&panel, |view, cx| {
+        let s = &view.plugins;
+        assert!(s.prompt.is_none() && s.busy.is_none() && s.result.is_none());
+        assert_eq!(s.fields[0].read(cx).value().as_ref(), "4242");
+    });
+    click(cx, "Review action");
+    cx.read_entity(&panel, |view, _| {
+        let Some(Prompt::Review(review)) = &view.plugins.prompt else {
+            panic!("No process review")
+        };
+        // sh -c uses the first operand as $0, not $1.
+        assert!(review.command().ends_with(" vibeshell 4242"));
+    });
+    click(cx, "Run once");
+    wait(cx, "Copy output");
+    cx.read_entity(&panel, |view, _| {
+        let result = view.plugins.result.as_ref().unwrap();
+        assert_eq!(result.action_id, "process-detail");
+        assert!(result.output.contains("cwd: /fixture"));
+    });
 }

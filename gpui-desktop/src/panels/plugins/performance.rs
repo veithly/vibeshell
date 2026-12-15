@@ -190,6 +190,7 @@ impl Plugins {
         } else {
             None
         };
+        self.dashboard.load(&value);
         self.result = Some(value);
         Ok(())
     }
@@ -377,7 +378,7 @@ impl Snapshot {
     }
 }
 
-fn meter(usage: f64, p: Palette) -> Div {
+pub(super) fn meter(usage: f64, p: Palette) -> Div {
     let color = if usage >= 90. {
         p.red
     } else if usage >= 75. {

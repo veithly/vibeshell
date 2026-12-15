@@ -69,6 +69,7 @@ impl Panels {
                     .collect()
             }
         };
+        s.dashboard = super::dashboards::Dashboard::new(record, window, cx);
         s.snapshot = None;
         s.action = Some(index);
         s.fields = fields;
@@ -272,6 +273,9 @@ impl Panels {
                         }),
                 );
         }
+        if let Some(bar) = s.dashboard.controls(r, index, p, cx) {
+            pane = pane.child(bar);
+        }
         if let Some(action) = action {
             pane = pane.child(self.action_inputs(action, p, cx));
         }
@@ -312,6 +316,8 @@ impl Panels {
             let data = &result.output;
             if let Some(snapshot) = &s.snapshot {
                 pane = pane.child(snapshot.render(p));
+            } else if let Some(dashboard) = s.dashboard.render(p, cx) {
+                pane = pane.child(dashboard);
             } else if let Some(action) = action.filter(|a| a.output.kind == PluginOutputKind::Table)
             {
                 pane = pane.child(table(action, data, p));
