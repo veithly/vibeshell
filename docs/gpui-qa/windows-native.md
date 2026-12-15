@@ -27,11 +27,17 @@ cargo test --locked --manifest-path $m -p vibeshell-native-core --lib loopback::
 if ($LASTEXITCODE) { throw 'Windows fixture transport tests failed' }
 cargo test --locked --manifest-path $m -p vibeshell-gpui --features ui-tests
 if ($LASTEXITCODE) { throw 'Windows GPUI tests failed' }
-cargo test --locked --manifest-path $m -p vibeshell-native-core --test bridge_cli
-if ($LASTEXITCODE) { throw 'Windows companion process tests failed' }
+$bridge = & cargo test --locked --color never --manifest-path $m -p vibeshell-native-core --features loopback-fixture --test bridge_cli 2>&1
+$bridgeExit = $LASTEXITCODE
+$bridge | Out-Host
+if ($bridgeExit -ne 0 -or -not ($bridge -match '^test result: ok\. 3 passed; 0 failed; 0 ignored;')) {
+    throw 'Expected all 3 Windows companion process tests to pass'
+}
 ```
 
-Confirm the Windows-only lexical prefix case actually ran. Explicit UNC,
+For each targeted run, confirm a nonzero test count; Cargo can exit successfully
+when a filter or disabled feature selects no tests. Confirm the Windows-only
+lexical prefix case actually ran. Explicit UNC,
 verbatim UNC, device names and drive-relative paths must be rejected before
 the scanner calls the filesystem. Use only the lexical test for network
 prefixes, never contact a share to validate rejection. The tests also check
