@@ -709,6 +709,7 @@ impl Workspace {
                                 && s.dialog.is_none()
                                 && !s.dock.active()
                             {
+                                s.cancel_pending_insertion(cx);
                                 s.active = Some(id);
                                 s.changed(cx);
                             }
@@ -914,6 +915,7 @@ impl Workspace {
                         }
                     }
                 }
+                s.cancel_pending_insertion(cx);
                 s.detached.remove(&id);
                 session.update(cx, |s, cx| s.hide_recordings_for_handoff(cx));
                 session.update(cx, |s, cx| s.stop_agent_for_handoff(cx));

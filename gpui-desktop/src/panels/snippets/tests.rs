@@ -195,6 +195,14 @@ fn reviewed_insert_requires_the_same_live_tab_and_current_record(cx: &mut TestAp
     });
     click(cx, "toolbar-Snippets");
     click(cx, "snippet-review-0");
+    session.update(cx, |s, cx| s.stop_agent_for_handoff(cx));
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("Insert text").is_none());
+    cx.read_entity(&panel, |p, _| {
+        assert!(p.snippets.review.is_none() && p.snippets.target.is_none())
+    });
+    click(cx, "toolbar-Snippets");
+    click(cx, "snippet-review-0");
     cx.read_entity(&session, |s, _| s.disconnect_for_test());
     wait(cx, |cx| cx.read_entity(&session, |s, _| s.ended));
     cx.read_entity(&panel, |p, _| {

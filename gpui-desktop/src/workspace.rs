@@ -518,7 +518,7 @@ impl Workspace {
         window.remove_window();
     }
 
-    fn cancel_pending_insertion(&self, cx: &mut Context<Self>) {
+    pub(crate) fn cancel_pending_insertion(&self, cx: &mut Context<Self>) {
         if let Some(session) = self.current() {
             let panel = session.read(cx).panels.clone();
             panel.update(cx, |p, cx| p.cancel_snippet_review(cx));
