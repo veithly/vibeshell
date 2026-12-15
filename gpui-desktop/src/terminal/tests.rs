@@ -214,3 +214,37 @@ fn local_pty_roundtrip(cx: &mut TestAppContext) {
     }
     pty.close().unwrap();
 }
+
+#[gpui::test]
+fn settings_blink_timer_pauses_on_input_and_stops_in_steady_mode(cx: &mut TestAppContext) {
+    use std::time::Duration;
+    cx.update(|cx| cx.set_global(Preferences::default()));
+    let (term, _, cx) = setup(cx);
+    cx.update(|window, cx| {
+        window.activate_window();
+        term.update(cx, |_, cx| cx.notify());
+    });
+    cx.run_until_parked();
+    cx.read_entity(&term, |term, _| {
+        assert!(term.blink.is_some() && term.cursor_visible)
+    });
+    cx.executor().advance_clock(Duration::from_millis(560));
+    cx.run_until_parked();
+    cx.read_entity(&term, |term, _| assert!(!term.cursor_visible));
+    cx.simulate_input("x");
+    cx.run_until_parked();
+    cx.read_entity(&term, |term, _| assert!(term.cursor_visible));
+    cx.update(|_, cx| {
+        cx.set_global(Preferences {
+            cursor_blink: false,
+            ..Default::default()
+        });
+        term.update(cx, |_, cx| cx.notify());
+    });
+    cx.run_until_parked();
+    cx.executor().advance_clock(Duration::from_millis(560));
+    cx.run_until_parked();
+    cx.read_entity(&term, |term, _| {
+        assert!(term.blink.is_none() && term.cursor_visible)
+    });
+}
