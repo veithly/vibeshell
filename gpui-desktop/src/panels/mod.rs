@@ -1,7 +1,7 @@
 //! Native GPUI pages. The shell owns session lifecycle and persistence;
 //! fields and editor selections stay alive when switching between pages.
 mod files;
-mod paths;
+pub(crate) mod paths;
 mod plugins;
 mod profile;
 mod settings;

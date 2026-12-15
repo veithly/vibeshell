@@ -709,7 +709,29 @@ impl Panels {
                     .text_color(p.accent),
                 )
                 .when(!entry.is_dir, |bar| {
-                    bar.child(button(cx, p, "Download", |this, _, cx| this.download(cx)))
+                    bar.child(button(cx, p, "Open in tab", |this, w, cx| {
+                        let (Some(entry), Some(queue)) =
+                            (this.files.selected(), this.files.session.clone())
+                        else {
+                            return;
+                        };
+                        if !this.files.ready() || entry.is_dir {
+                            return;
+                        }
+                        let session_id = this.files.id.clone();
+                        let path = entry.path.clone();
+                        let panel = cx.entity();
+                        w.defer(cx, move |window, cx| {
+                            if let Some(workspace) = window.root::<crate::Workspace>().flatten() {
+                                workspace.update(cx, |s, cx| {
+                                    s.open_panel_document(
+                                        panel, session_id, path, queue, window, cx,
+                                    )
+                                });
+                            }
+                        });
+                    }))
+                    .child(button(cx, p, "Download", |this, _, cx| this.download(cx)))
                 })
                 .child(button(cx, p, "Rename", |this, w, cx| {
                     if let Some(entry) = this.files.selected().cloned() {

@@ -76,9 +76,9 @@ pub(super) fn size_label(bytes: u64) -> String {
     format!("{size:.1} EiB")
 }
 
-pub(super) const MAX_EDIT_BYTES: usize = 1024 * 1024;
+pub(crate) const MAX_EDIT_BYTES: usize = 1024 * 1024;
 
-pub(super) fn text(bytes: Vec<u8>) -> Result<String, String> {
+pub(crate) fn text(bytes: Vec<u8>) -> Result<String, String> {
     if bytes.len() > MAX_EDIT_BYTES {
         return Err("This file exceeds the 1 MiB editor limit. Download it instead.".into());
     }

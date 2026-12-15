@@ -8,7 +8,7 @@ use tempfile::NamedTempFile;
 
 const TEXT_LIMIT: usize = 4 * 1024 * 1024;
 pub(super) const MAX_TABS: usize = 128;
-const BATCH_LIMIT: usize = 32 * 1024 * 1024;
+pub(super) const BATCH_LIMIT: usize = 32 * 1024 * 1024;
 const LARGE: &str = "Text exceeds the 4 MiB editor limit.";
 const INVALID: &str = "Only UTF-8 text without NUL bytes can be edited.";
 const CONFLICT: &str =

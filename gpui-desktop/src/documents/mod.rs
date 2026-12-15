@@ -1,6 +1,8 @@
 //! Standalone, main-window document tabs. They share the tab rail and
 //! keyboard navigation with sessions, not their transports or snapshot.
 mod io;
+mod remote;
+use remote::Remote;
 
 use std::{
     ffi::OsString,
@@ -26,6 +28,8 @@ pub(super) struct Documents {
 struct Document {
     id: PageId,
     path: PathBuf,
+    remote: Option<Remote>,
+    confirm_remote: bool,
     editor: Entity<EditorState>,
     original: String,
     dirty: bool,
@@ -150,7 +154,10 @@ impl Workspace {
                     let Ok((open, used)) = this.read_with(cx, |s, _| {
                         let tabs = &s.documents.tabs;
                         (
-                            tabs.iter().map(|t| t.path.clone()).collect(),
+                            tabs.iter()
+                                .filter(|t| t.remote.is_none())
+                                .map(|t| t.path.clone())
+                                .collect(),
                             tabs.iter().map(|t| t.original.len()).sum(),
                         )
                     }) else {
@@ -178,44 +185,24 @@ impl Workspace {
     }
 
     fn open_documents(&mut self, batch: io::Batch, window: &mut Window, cx: &mut Context<Self>) {
-        let wrap = cx.global::<Preferences>().wrap;
         let mut selected = None;
         for (path, text) in batch.files {
-            if let Some(tab) = self.documents.tabs.iter().find(|t| t.path == path) {
+            if let Some(tab) = self
+                .documents
+                .tabs
+                .iter()
+                .find(|t| t.remote.is_none() && t.path == path)
+            {
                 selected = Some(tab.id);
                 continue;
             }
             // A duplicate may have closed during asynchronous loading.
             let Some(original) = text else { continue };
-            let id = self.allocate_page();
-            let editor = cx.new(|cx| {
-                EditorState::new(window, cx)
-                    .default_value(original.clone())
-                    .line_number(true)
-                    .soft_wrap(wrap)
-                    .folding(false)
-                    .autocorrect(false)
-            });
-            cx.subscribe(&editor, move |this, editor, event: &InputEvent, cx| {
-                if matches!(event, InputEvent::Change)
-                    && let Some(doc) = this.documents.tabs.iter_mut().find(|d| d.id == id)
-                {
-                    doc.dirty = editor.read(cx).value().as_ref() != doc.original;
-                    doc.discard = false;
-                    cx.notify();
-                }
-            })
-            .detach();
-            self.documents.tabs.push(Document {
-                id,
-                path,
-                original,
-                editor,
-                dirty: false,
-                saving: false,
-                discard: false,
-                error: None,
-            });
+            if self.documents.tabs.len() >= io::MAX_TABS {
+                self.notice = Some("Close some files before opening another document.".into());
+                break;
+            }
+            let id = self.insert_document(path, original, None, window, cx);
             selected = Some(id);
         }
         // Do not move focus out of a dialog that opened during a long read.
@@ -230,7 +217,55 @@ impl Workspace {
         cx.notify();
     }
 
+    fn insert_document(
+        &mut self,
+        path: PathBuf,
+        original: String,
+        remote: Option<Remote>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> PageId {
+        let wrap = cx.global::<Preferences>().wrap;
+        let id = self.allocate_page();
+        let editor = cx.new(|cx| {
+            EditorState::new(window, cx)
+                .default_value(original.clone())
+                .line_number(true)
+                .soft_wrap(wrap)
+                .folding(false)
+                .autocorrect(false)
+        });
+        cx.subscribe(&editor, move |this, editor, event: &InputEvent, cx| {
+            if matches!(event, InputEvent::Change)
+                && let Some(doc) = this.documents.tabs.iter_mut().find(|d| d.id == id)
+            {
+                doc.dirty = editor.read(cx).value().as_ref() != doc.original;
+                doc.discard = false;
+                doc.confirm_remote = false;
+                cx.notify();
+            }
+        })
+        .detach();
+        self.documents.tabs.push(Document {
+            id,
+            path,
+            remote,
+            confirm_remote: false,
+            original,
+            editor,
+            dirty: false,
+            saving: false,
+            discard: false,
+            error: None,
+        });
+        id
+    }
+
     pub(super) fn save_document(&mut self, cx: &mut Context<Self>) {
+        self.save_reviewed(false, cx)
+    }
+
+    fn save_reviewed(&mut self, confirmed: bool, cx: &mut Context<Self>) {
         let Some(tab) = self
             .documents
             .tabs
@@ -243,6 +278,13 @@ impl Workspace {
             return;
         }
         tab.discard = false;
+        if tab.remote.is_some() && !(confirmed && tab.confirm_remote) {
+            tab.confirm_remote = true;
+            cx.notify();
+            return;
+        }
+        tab.confirm_remote = false;
+        let remote = tab.remote.clone();
         tab.saving = true;
         tab.error = None;
         let id = tab.id;
@@ -250,9 +292,15 @@ impl Workspace {
         let expected = tab.original.clone();
         let edited = tab.editor.read(cx).value().to_string();
         cx.spawn(async move |this, cx| {
-            let (result, edited) = cx
-                .background_spawn(async move { (io::save(&path, &expected, &edited), edited) })
-                .await;
+            let (result, edited) = if let Some(remote) = remote {
+                (
+                    remote::save(remote, &expected, &edited, &this, cx).await,
+                    edited,
+                )
+            } else {
+                cx.background_spawn(async move { (io::save(&path, &expected, &edited), edited) })
+                    .await
+            };
             let _ = this.update(cx, |this, cx| {
                 if let Some(doc) = this.documents.tabs.iter_mut().find(|d| d.id == id) {
                     doc.saving = false;
@@ -289,6 +337,7 @@ impl Workspace {
             return;
         }
         if tab.dirty && !(discard && tab.discard && self.active == Some(id)) {
+            tab.confirm_remote = false;
             tab.discard = true;
             self.activate(id, window, cx);
             return;
@@ -315,12 +364,19 @@ impl Workspace {
             .iter()
             .find(|d| d.id == id)
             .expect("tab from document list");
-        let title = doc
-            .path
-            .file_name()
-            .unwrap_or_default()
-            .to_string_lossy()
-            .into_owned();
+        let title = if let Some(remote) = &doc.remote {
+            format!(
+                "{} · {}",
+                remote.title,
+                remote.path.rsplit('/').next().unwrap_or_default()
+            )
+        } else {
+            doc.path
+                .file_name()
+                .unwrap_or_default()
+                .to_string_lossy()
+                .into_owned()
+        };
         div()
             .id(("document-tab", id))
             .debug_selector(move || format!("document-tab-{id}"))
@@ -365,11 +421,12 @@ impl Workspace {
             .find(|d| Some(d.id) == self.active)?;
         let id = doc.id;
         let mut header = div().flex().items_center().gap_2().p_2().flex_none().child(
-            div()
-                .flex_1()
-                .min_w_0()
-                .truncate()
-                .child(doc.path.display().to_string()),
+            div().flex_1().min_w_0().truncate().child(
+                doc.remote
+                    .as_ref()
+                    .map(Remote::label)
+                    .unwrap_or_else(|| doc.path.display().to_string()),
+            ),
         );
         if doc.saving {
             header = header.child("Saving…");
@@ -395,11 +452,32 @@ impl Workspace {
                         },
                     )));
             }
-            header = header.child(
-                button("Save", p, true)
-                    .debug_selector(|| "save-document".into())
-                    .on_click(cx.listener(|s, _, _, cx| s.save_document(cx))),
-            );
+            if doc.confirm_remote {
+                header = header
+                    .child(
+                        button("Confirm remote save", p, true)
+                            .debug_selector(|| "confirm-remote-save".into())
+                            .on_click(cx.listener(move |s, _, _, cx| {
+                                if s.active == Some(id) {
+                                    s.save_reviewed(true, cx)
+                                }
+                            })),
+                    )
+                    .child(
+                        button("Cancel", p, false).on_click(cx.listener(move |s, _, _, cx| {
+                            if let Some(doc) = s.documents.tabs.iter_mut().find(|t| t.id == id) {
+                                doc.confirm_remote = false;
+                                cx.notify();
+                            }
+                        })),
+                    );
+            } else {
+                header = header.child(
+                    button("Save", p, true)
+                        .debug_selector(|| "save-document".into())
+                        .on_click(cx.listener(|s, _, _, cx| s.save_document(cx))),
+                );
+            }
         } else {
             header = header.child(div().text_color(p.fg_dark).child("UTF-8"));
         }
@@ -433,3 +511,6 @@ impl Workspace {
         )
     }
 }
+
+#[cfg(all(test, feature = "ui-tests"))]
+mod tests;

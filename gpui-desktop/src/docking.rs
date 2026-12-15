@@ -769,6 +769,16 @@ impl Workspace {
         if self.owner.is_some() || self.opening.is_some() || self.dialog.is_some() {
             return;
         }
+        if self.tabs.iter().find(|t| t.id == id).is_some_and(|tab| {
+            self.documents
+                .pending_for(tab.session.read(cx).connected.as_ref())
+        }) {
+            self.notice = Some(
+                "Save or discard the edits attached to this session before detaching it.".into(),
+            );
+            cx.notify();
+            return;
+        }
         self.cancel_gesture(cx);
         self.opening = Some(id);
         let owner = cx.weak_entity();

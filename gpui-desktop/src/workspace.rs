@@ -375,7 +375,11 @@ impl Workspace {
             return;
         }
         if let Some(tab) = self.tabs.iter().find(|t| t.id == id) {
-            if tab.session.read(cx).dirty(cx) {
+            if tab.session.read(cx).dirty(cx)
+                || self
+                    .documents
+                    .pending_for(tab.session.read(cx).connected.as_ref())
+            {
                 self.notice = Some(
                     "Finish file operations and save or discard edits before closing this session."
                         .into(),
@@ -395,11 +399,13 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) {
         self.dismiss(window, cx);
-        if self
-            .tabs
-            .iter()
-            .any(|t| t.id == id && t.session.read(cx).dirty(cx))
-        {
+        if self.tabs.iter().any(|t| {
+            t.id == id
+                && (t.session.read(cx).dirty(cx)
+                    || self
+                        .documents
+                        .pending_for(t.session.read(cx).connected.as_ref()))
+        }) {
             self.ask_close(id, window, cx);
             return;
         }
@@ -425,7 +431,7 @@ impl Workspace {
             if self.dialog.is_none() {
                 self.activate(id, window, cx);
             }
-            self.notice = Some("Save or discard your local file edits before quitting.".into());
+            self.notice = Some("Save or discard your file edits before quitting.".into());
         } else if self.has_pending_changes(cx) {
             self.notice = Some(
                 "Finish file operations and save or discard pending edits before quitting.".into(),
