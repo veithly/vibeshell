@@ -61,6 +61,11 @@ fn ssh_document_tab_save_conflict_and_cancel(cx: &mut TestAppContext) {
     });
     cx.run_until_parked();
     click(cx, "trust-and-connect");
+    wait(cx, |cx| {
+        cx.read_entity(&workspace, |w, cx| {
+            w.current().unwrap().read(cx).connected.is_some()
+        })
+    });
     click(cx, "toolbar-Files");
     let tmp = tempfile::tempdir().unwrap();
     let path = tmp.path().join("draft.txt");
@@ -112,6 +117,7 @@ fn ssh_document_tab_save_conflict_and_cancel(cx: &mut TestAppContext) {
     let sent = read();
     assert!(sent.contains("first second") && sent.contains(initial));
     assert_eq!(fs::read_to_string(path).unwrap(), initial);
+    click(cx, "document-tab-2");
     cx.simulate_input("pending");
     cx.run_until_parked();
     cx.simulate_keystrokes("ctrl-tab");

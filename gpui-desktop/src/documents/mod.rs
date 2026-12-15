@@ -457,9 +457,10 @@ impl Workspace {
                     .child(
                         button("Confirm remote save", p, true)
                             .debug_selector(|| "confirm-remote-save".into())
-                            .on_click(cx.listener(move |s, _, _, cx| {
+                            .on_click(cx.listener(move |s, _, w, cx| {
                                 if s.active == Some(id) {
-                                    s.save_reviewed(true, cx)
+                                    s.save_reviewed(true, cx);
+                                    s.refocus(w, cx)
                                 }
                             })),
                     )
@@ -475,7 +476,10 @@ impl Workspace {
                 header = header.child(
                     button("Save", p, true)
                         .debug_selector(|| "save-document".into())
-                        .on_click(cx.listener(|s, _, _, cx| s.save_document(cx))),
+                        .on_click(cx.listener(|s, _, w, cx| {
+                            s.save_document(cx);
+                            s.refocus(w, cx)
+                        })),
                 );
             }
         } else {
