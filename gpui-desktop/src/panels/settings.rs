@@ -34,12 +34,15 @@ pub(crate) fn input_colors(name: &str, cx: &mut App) {
     colors.border = p.bg_hl.into();
 }
 
+mod security;
+
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
 enum Section {
     #[default]
     Appearance,
     Terminal,
     Ssh,
+    Security,
     Files,
     About,
 }
@@ -49,6 +52,7 @@ pub(super) struct SettingsState {
     section: Section,
     ssh: Option<(Entity<InputState>, Entity<InputState>)>,
     sliders: Vec<Control>,
+    hosts: security::HostKeys,
     pub(super) refresh: bool,
     confirm: bool,
     error: Option<String>,
@@ -61,6 +65,7 @@ impl SettingsState {
         self.saved = false;
         self.error = None;
         self.ssh = None;
+        self.hosts.clear();
         self.refresh = true;
     }
 }
@@ -612,6 +617,7 @@ impl Panels {
             (Section::Appearance, "Appearance"),
             (Section::Terminal, "Terminal"),
             (Section::Ssh, "SSH defaults"),
+            (Section::Security, "Security"),
             (Section::Files, "Files"),
             (Section::About, "About"),
         ] {
@@ -619,6 +625,7 @@ impl Panels {
             nav = nav.child(
                 button(cx, p, label, move |this, _, _| {
                     this.settings.section = section;
+                    this.settings.hosts.clear();
                     this.settings.confirm = false;
                     this.settings.error = None;
                     this.settings.saved = false;
@@ -631,6 +638,7 @@ impl Panels {
             Section::Appearance => self.appearance(p,cx),
             Section::Terminal => self.terminal_settings(p,cx),
             Section::Ssh => self.ssh_defaults(window,p,cx),
+            Section::Security => self.security_view(p, cx),
             Section::Files => self.file_settings(p,cx),
             Section::About => group().child(heading("VibeShell"))
                 .child(note(p,format!("GPUI desktop {} · {} / {}",env!("CARGO_PKG_VERSION"),std::env::consts::OS,std::env::consts::ARCH)))
@@ -721,6 +729,55 @@ mod tests {
             .unwrap_or_else(|| panic!("Missing control: {selector}"));
         cx.simulate_click(bounds.center(), Default::default());
         cx.run_until_parked();
+    }
+
+    #[gpui::test]
+    fn settings_review_and_forget_only_the_displayed_key(cx: &mut TestAppContext) {
+        use vibeshell_native_core::{Backend, platform, ssh::FingerprintStore};
+        let dir = std::env::temp_dir().join(format!(
+            "vibeshell-keys-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir(&dir).unwrap();
+        {
+            let backend = Backend::open_at(&dir).unwrap();
+            let store = FingerprintStore::new_at(platform::fingerprint_path(&dir)).unwrap();
+            let original = store
+                .save("fixture.invalid", 22, "test-key-a", "ssh-ed25519", None)
+                .unwrap();
+            cx.update(|cx| {
+                panels::init(cx);
+                cx.set_global(crate::Theme("paper-white".into()));
+            });
+            let (panel, cx) = cx.add_window_view(|_, cx| {
+                let mut panel = Panels::with_settings_backend(Some(&backend), cx);
+                panel.show(panels::Page::Settings, "paper-white", cx);
+                panel
+            });
+            cx.run_until_parked();
+            click(cx, "Security");
+            click(cx, "forget-host-0");
+            click(cx, "keep-host");
+            assert_eq!(backend.trusted_hosts().unwrap()[0].id, original.id);
+            click(cx, "forget-host-0");
+            // A concurrent approval replaced the displayed key. The stale
+            // confirmation must not delete the replacement.
+            let replacement = store
+                .save("fixture.invalid", 22, "test-key-b", "ssh-ed25519", None)
+                .unwrap();
+            click(cx, "forget-host-confirm");
+            assert_eq!(backend.trusted_hosts().unwrap()[0].id, replacement.id);
+            click(cx, "Security");
+            click(cx, "forget-host-0");
+            click(cx, "forget-host-confirm");
+            assert!(backend.trusted_hosts().unwrap().is_empty());
+            panel.update(cx, |panel, _| panel.settings.hosts.backend = None);
+        }
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[gpui::test]

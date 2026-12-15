@@ -21,7 +21,7 @@ impl Workspace {
         let focus = cx.focus_handle();
         focus.focus(window, cx);
         crate::material::observe(window, cx);
-        let panels = cx.new(Panels::new);
+        let panels = cx.new(|cx| Panels::with_settings_backend(backend.as_ref().ok(), cx));
         cx.observe_global::<crate::terminal::Preferences>(|_, cx| cx.notify())
             .detach();
         cx.observe_window_appearance(window, |_, window, cx| {

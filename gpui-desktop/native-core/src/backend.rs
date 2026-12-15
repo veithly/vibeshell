@@ -128,6 +128,18 @@ impl Backend {
         &self.db
     }
 
+    /// Read the same isolated trust store used by the SSH handshake.
+    pub fn trusted_hosts(&self) -> Result<Vec<crate::ssh::StoredFingerprint>, String> {
+        self.trust.reload().map_err(|e| e.to_string())?;
+        Ok(self.trust.list())
+    }
+
+    /// Never remove by host and port: another window may have reviewed a
+    /// replacement while the confirmation UI was open.
+    pub fn forget_trusted_host(&self, id: &str) -> Result<bool, String> {
+        self.trust.delete_by_id(id).map_err(|e| e.to_string())
+    }
+
     pub fn profiles(&self) -> Result<Vec<Profile>, String> {
         self.db
             .server_list(None, None)
