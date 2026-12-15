@@ -353,7 +353,7 @@ impl Database {
         group_name: Option<&str>,
         credentials: Option<&CredentialUpdate>,
     ) -> Result<()> {
-        self.insert_profile(target, group_name, credentials, false)
+        self.insert_profile(target, group_name, credentials, false, None)
     }
 
     /// Recheck the selected group's stable identity in the same transaction as
@@ -364,6 +364,7 @@ impl Database {
         group_name: Option<&str>,
         credentials: Option<&CredentialUpdate>,
         require_group: bool,
+        expected_jump: Option<&Server>,
     ) -> Result<()> {
         crate::services::server::validate_transport(target).map_err(anyhow::Error::msg)?;
         if target.is_teleport() && credentials.is_some() {
@@ -387,7 +388,34 @@ impl Database {
         let tags_json = serde_json::to_string(&server.tags)?;
         let auth_type_str = auth_type_to_string(&server.auth_type);
 
-        let tx = conn.transaction()?;
+        let tx = if expected_jump.is_some() {
+            // Acquire the writer slot before comparing and retain it through
+            // profile/credential/group insertion. Another process cannot
+            // change the referenced route between these operations.
+            conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?
+        } else {
+            conn.transaction()?
+        };
+        if let Some(jump) = expected_jump {
+            anyhow::ensure!(
+                server.jump_host_id.as_deref() == Some(jump.id.as_str()) && !server.is_teleport(),
+                "The reviewed jump host does not match the import."
+            );
+            let current = tx
+                .query_row(
+                    "SELECT * FROM servers
+                 WHERE id=?1 AND name=?2 AND host=?3 AND port=?4 AND username=?5
+                   AND connection_kind='ssh' AND teleport_proxy IS NULL AND jump_host_id IS NULL
+                   AND post_login_command IS NULL AND agent_forwarding=0",
+                    rusqlite::params![jump.id, jump.name, jump.host, jump.port, jump.username],
+                    |row| self.row_to_server(row),
+                )
+                .optional()?;
+            anyhow::ensure!(
+                current.as_ref() == Some(jump),
+                "The destination jump host changed or uses automatic actions. Recheck it before importing."
+            );
+        }
         if require_group {
             if let Some(id) = &server.group_id {
                 anyhow::ensure!(

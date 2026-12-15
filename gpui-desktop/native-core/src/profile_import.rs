@@ -271,24 +271,42 @@ impl ProfileDraft {
                 }
             }
         }
-        if let Some(jump) = &self.jump {
-            let mismatch =
-                "First save the matching direct SSH jump host with its original name and address.";
-            let candidate = backend
-                .database()
-                .server_get_by_name(&jump.name)
-                .map_err(|_| "Could not verify the jump host.")?
-                .filter(|server| {
-                    !server.is_teleport()
-                        && server.jump_host_id.is_none()
-                        && server.host == jump.host
-                        && server.port == jump.port
-                        && server.username == jump.username
-                })
-                .ok_or(mismatch)?;
-            spec.jump_host_id = Some(candidate.id);
-        }
-        backend.add_profile(spec).map(|_| ())
+        let jump = self.review_destination_jump(backend)?;
+        spec.jump_host_id = jump.as_ref().map(|server| server.id.clone());
+        crate::services::server::add_server_spec_reviewed_jump(
+            backend.database(),
+            spec,
+            jump.as_ref(),
+        )
+        .map(|_| ())
+    }
+
+    fn review_destination_jump(
+        &self,
+        backend: &Backend,
+    ) -> Result<Option<crate::storage::Server>, String> {
+        let Some(jump) = &self.jump else {
+            return Ok(None);
+        };
+        backend
+            .database()
+            .server_get_by_name(&jump.name)
+            .map_err(|_| "Could not verify the jump host.".to_owned())?
+            .filter(|server| {
+                server.connection_kind == crate::storage::ConnectionKind::Ssh
+                    && server.teleport_proxy.is_none()
+                    && server.jump_host_id.is_none()
+                    && server.post_login_command.is_none()
+                    && !server.agent_forwarding
+                    && server.name == jump.name
+                    && server.host == jump.host
+                    && server.port == jump.port
+                    && server.username == jump.username
+            })
+            .map(Some)
+            .ok_or_else(|| {
+                "First save a matching direct SSH jump host with its original name and address, without automatic actions.".to_owned()
+            })
     }
 }
 
@@ -415,6 +433,90 @@ mod tests {
             .unwrap();
         assert_ne!(jump.id, original.id);
         assert_eq!(imported.jump_host_id, Some(jump.id));
+    }
+
+    #[test]
+    fn imported_jump_stays_bound_to_the_reviewed_destination_row_through_insert() {
+        let root = tempfile::tempdir().unwrap();
+        let dest = Backend::open_at(root.path()).unwrap();
+        let other = Backend::open_at(root.path()).unwrap();
+        let mut jump = spec("Jump");
+        jump.group_name = None;
+        jump.post_login_command = None;
+        jump.agent_forwarding = false;
+        let saved = dest.add_profile(jump.clone()).unwrap();
+        let mut dependent = spec("Dependent");
+        dependent.jump_host_id = Some(saved.id.clone());
+        dependent.group_name = Some("Only created on success".into());
+        dependent.agent_forwarding = false;
+        dependent.post_login_command = None;
+        let endpoint = |s: &AddServerSpec| Endpoint {
+            name: s.name.clone(),
+            host: s.host.clone(),
+            port: s.port,
+            username: s.username.clone(),
+        };
+        let draft = ProfileDraft {
+            target: endpoint(&dependent),
+            login: Login::Password,
+            group: dependent.group_name.clone(),
+            tags: vec![],
+            jump: Some(endpoint(&jump)),
+            proxy: None,
+        };
+        let frozen = draft.review_destination_jump(&dest).unwrap().unwrap();
+        let change = |next| other.update_profile(other.edit_profile(&saved.id).unwrap(), next);
+        let insert = || {
+            crate::services::server::add_server_spec_reviewed_jump(
+                dest.database(),
+                dependent.clone(),
+                Some(&frozen),
+            )
+        };
+        // The separate SQLite writer commits exactly in the former window
+        // between resolution and insertion; not a probabilistic thread race.
+        let mut changed = jump.clone();
+        changed.host = "different.invalid".into();
+        change(changed).unwrap();
+        assert!(insert().is_err());
+        let mut hidden = jump.clone();
+        hidden.post_login_command = Some("unexpected-fixture".into());
+        hidden.agent_forwarding = true;
+        change(hidden).unwrap();
+        assert!(draft.review_destination_jump(&dest).is_err());
+        assert!(insert().is_err());
+        change(jump).unwrap();
+        // Even a restored tuple is stale until explicitly resolved again.
+        assert!(insert().is_err());
+        assert!(dest
+            .database()
+            .server_get_by_name("Dependent")
+            .unwrap()
+            .is_none());
+        assert!(dest
+            .database()
+            .credential_get("Dependent")
+            .unwrap()
+            .is_none());
+        assert!(dest.database().group_list().unwrap().is_empty());
+        assert!(dest.trusted_hosts().unwrap().is_empty());
+        draft
+            .save(
+                &dest,
+                "Dependent".into(),
+                Some("fixture-new".into()),
+                None,
+                None,
+            )
+            .unwrap();
+        assert_eq!(
+            dest.database()
+                .server_get_by_name("Dependent")
+                .unwrap()
+                .unwrap()
+                .jump_host_id,
+            Some(saved.id)
+        );
     }
 
     #[test]

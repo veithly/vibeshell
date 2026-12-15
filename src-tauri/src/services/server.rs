@@ -109,6 +109,16 @@ pub(crate) fn validate_server_fields(spec: &AddServerSpec) -> Result<(), String>
 /// `group_name` / `jump_host` are resolved by unique name when the corresponding
 /// ID is not provided (CLI convenience).
 pub fn add_server_spec(db: &Database, spec: AddServerSpec) -> Result<Server, String> {
+    add_server_spec_reviewed_jump(db, spec, None)
+}
+
+/// GPUI's closed-database importer supplies the verified destination jump.
+/// Ordinary CLI/Tauri insertions use the unchanged name/ID resolution path.
+pub(crate) fn add_server_spec_reviewed_jump(
+    db: &Database,
+    spec: AddServerSpec,
+    expected_jump: Option<&Server>,
+) -> Result<Server, String> {
     validate_server_fields(&spec)?;
     let name = spec.name.trim().to_string();
     let host = spec.host.trim().to_string();
@@ -132,7 +142,12 @@ pub fn add_server_spec(db: &Database, spec: AddServerSpec) -> Result<Server, Str
         }
     }
 
-    let jump_host_id = if spec
+    let jump_host_id = if let Some(expected) = expected_jump {
+        if spec.jump_host_id.as_deref() != Some(expected.id.as_str()) || spec.jump_host.is_some() {
+            return Err("The reviewed jump host does not match the import.".into());
+        }
+        Some(expected.id.clone())
+    } else if spec
         .jump_host_id
         .as_deref()
         .is_some_and(|id| !id.is_empty())
@@ -196,6 +211,7 @@ pub fn add_server_spec(db: &Database, spec: AddServerSpec) -> Result<Server, Str
             .filter(|s| !s.is_empty()),
         credentials.as_ref(),
         true,
+        expected_jump,
     )
     .map_err(|e| format!("Failed to add server: {e}"))?;
 

@@ -21,8 +21,10 @@ the import picker; do not link one app's files into the other.
 3. Choose **Review**. Check the host, login, port, group name, tags and, if
    present, jump or Teleport proxy. Save direct jump hosts first using their
    original names. A dependent server requires a matching direct SSH profile
-   in GPUI by name, host, username and port. Unsupported chains are skipped,
-   not converted to direct connections.
+   in GPUI by name, host, username and port, with no automatic login
+   commands, agent forwarding or nested jump. The destination is checked
+   again within the save transaction. Unsupported chains are skipped, not
+   converted to direct connections.
 4. Enter a fresh password or explicitly select a private key and, if needed,
    its passphrase. Teleport uses the existing `tsh` login on a later explicit
    connection. **Save imported server** commits only this entry, using the
