@@ -225,3 +225,6 @@ fn binary_routes_guard_edit_double_click_and_tab(cx: &mut TestAppContext) {
     });
     assert_eq!(fs::read_to_string(pdf).unwrap(), PDF);
 }
+
+#[path = "detach_tests.rs"]
+mod detach_tests;
