@@ -12,7 +12,7 @@ python3 scripts/package-gpui.py             # optimized Cargo build
 python3 scripts/package-gpui.py --debug     # quicker local iteration
 ```
 
-The script builds **only** the locked GPUI desktop, without Node, WebKit,
+By default the script builds **only** the locked GPUI desktop, without Node, WebKit,
 the Tauri bundler, CLI or updater. It checks Cargo's executable, stages a
 short allowlist including license notices, packs and re-extracts it, and
 compares file hashes and executable permissions. It checks the native app
@@ -28,6 +28,21 @@ signature after extraction on macOS. Outputs stay in a new
 - `SHA256SUMS.txt` beside the archive, and `preview.json` inside the
   extracted folder with the commit, compiler, target, profile, relative
   executable path and file hashes. Hashes detect corruption, not authorship.
+
+To also package the separate, read-only [session companion](agent-bridge.md):
+
+```sh
+python3 scripts/package-gpui.py --debug --with-session
+```
+
+This explicit option produces a distinct `-session` archive. Its `preview.json`
+identifies the additional sibling executable as `session_companion`, with a
+hash under `sha256`. The package check runs that **unpacked** helper using an
+empty temporary profile and a dummy link, over stdio only. It verifies the
+only advertised tool is `session_read`; it never requests a read or contacts
+an SSH server. This checks discovery, not end-to-end user approval. On macOS
+the helper is separately ad hoc signed. Nothing is installed or auto-started.
+Use the printed helper path explicitly, not a different CLI from PATH.
 
 For a disposable test run the **printed unpacked executable** (not Cargo)
 from a disposable account, with an absolute empty `VIBESHELL_GPUI_DATA_DIR`

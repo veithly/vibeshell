@@ -16,6 +16,7 @@ import zipfile
 ROOT = Path(__file__).resolve().parents[1]
 DESKTOP = ROOT / "gpui-desktop"
 BIN = "vibeshell-gpui"
+COMPANION = "vibeshell-session"
 DISPLAY_NAME = "VibeShell GPUI Preview"
 NOTICES = ("LICENSE", "NOTICE", "licenses/legacy-MIT.txt")
 HOSTS = {
@@ -43,25 +44,33 @@ def digest(path):
         return hashlib.file_digest(f, "sha256").hexdigest()
 
 
-def build(platform, profile):
-    # Select only the executable Cargo actually produced. Do not scan target/
+def build(platform, profile, with_session=False):
+    # Select only the executables Cargo actually produced. Do not scan target/
     # for an old build, sidecar or a test binary. Only native builds for now.
     locked = ["--manifest-path", "gpui-desktop/Cargo.toml", "--locked"]
     metadata = json.loads(output("cargo", "metadata", *locked, "--no-deps", "--format-version=1"))
-    package, = [p for p in metadata["packages"] if p["name"] == BIN]
+    desktop, = [p for p in metadata["packages"] if p["name"] == BIN]
+    targets = [(desktop, BIN)]
     flags = ["--release"] if profile == "release" else []
+    if with_session:
+        core, = [p for p in metadata["packages"] if p["name"] == "vibeshell-native-core"]
+        targets.append((core, COMPANION))
+        flags.extend(["-p", BIN, "-p", core["name"], "--bin", COMPANION])
     log = output("cargo", "build", *locked, *flags, "--bin", BIN,
                  "--message-format=json-render-diagnostics")
-    executables = [Path(m["executable"]) for m in map(json.loads, log.splitlines())
-                   if m["reason"] == "compiler-artifact" and m["package_id"] == package["id"]
-                   and m["target"]["kind"] == ["bin"] and m["target"]["name"] == BIN
-                   and m.get("executable")]
-    name = BIN + (".exe" if platform == "windows" else "")
-    expected = Path(metadata["target_directory"]) / profile / name
-    if (executables != [expected] or not expected.is_file()
-            or expected.is_symlink() or not expected.stat().st_size):
-        raise RuntimeError("Expected exactly one native GPUI executable from this build")
-    return expected, package["version"]
+    artifacts = [m for m in map(json.loads, log.splitlines())
+                 if m["reason"] == "compiler-artifact" and m.get("executable")]
+    binaries = {}
+    for package, binary in targets:
+        paths = [Path(m["executable"]) for m in artifacts if m["package_id"] == package["id"]
+                 and m["target"]["kind"] == ["bin"] and m["target"]["name"] == binary]
+        name = binary + (".exe" if platform == "windows" else "")
+        expected = Path(metadata["target_directory"]) / profile / name
+        if (paths != [expected] or not expected.is_file()
+                or expected.is_symlink() or not expected.stat().st_size):
+            raise RuntimeError(f"Expected exactly one native GPUI build of {binary}")
+        binaries[binary] = expected
+    return binaries, desktop["version"]
 
 
 def stage(folder, executable, platform, version):
@@ -98,12 +107,50 @@ def stage(folder, executable, platform, version):
     return entry.relative_to(folder)
 
 
+def stage_companion(folder, binary, platform):
+    # A sibling of the app, never an embedded service or an installed CLI.
+    helper = folder / binary.name
+    shutil.copyfile(binary, helper)
+    if platform != "windows":
+        helper.chmod(0o755)
+    if platform == "macos":
+        sp.run(["codesign", "--force", "--sign", "-", "--timestamp=none", helper], check=True)
+    return helper.relative_to(folder)
+
+
+def verify_companion(helper, platform):
+    """Inspect the extracted helper's tool list; never pair or send a tool call."""
+    if not helper.is_file() or (platform != "windows" and not os.access(helper, os.X_OK)):
+        raise RuntimeError("Missing executable preview companion")
+    if platform == "macos":
+        sp.run(["codesign", "--verify", "--strict", helper], check=True)
+    requests = [
+        {"jsonrpc": "2.0", "id": 1, "method": "initialize",
+         "params": {"protocolVersion": "2024-11-05", "capabilities": {},
+                    "clientInfo": {"name": "package-check", "version": "1"}}},
+        {"jsonrpc": "2.0", "method": "notifications/initialized"},
+        {"jsonrpc": "2.0", "id": 2, "method": "tools/list"},
+    ]
+    with tempfile.TemporaryDirectory() as profile:
+        result = sp.run([helper, "mcp", "00000000-0000-4000-8000-000000000000"],
+                        env={**os.environ, "VIBESHELL_GPUI_DATA_DIR": str(Path(profile).resolve())},
+                        input="".join(json.dumps(r) + "\n" for r in requests),
+                        capture_output=True, text=True, encoding="utf-8", timeout=15, check=True)
+        if any(Path(profile).iterdir()):
+            raise RuntimeError("Companion discovery modified the empty preview profile")
+    init, listing = map(json.loads, result.stdout.splitlines())
+    tools = listing["result"]["tools"]
+    if (init["id"] != 1 or init["result"]["serverInfo"]["name"] != "vibeshell-gpui-session"
+            or listing["id"] != 2 or [tool["name"] for tool in tools] != ["session_read"]):
+        raise RuntimeError("Unexpected preview companion or tool list")
+
+
 def inventory(folder):
     return {p.relative_to(folder).as_posix(): digest(p)
             for p in sorted(folder.rglob("*")) if p.is_file()}
 
 
-def archive_and_verify(folder, destination, platform, entry):
+def archive_and_verify(folder, destination, platform, entry, companion=None):
     """Unpack our own archive and validate the actual client, not target/debug."""
     expected = inventory(folder)
     if platform == "windows":
@@ -132,6 +179,8 @@ def archive_and_verify(folder, destination, platform, entry):
     if platform == "macos":
         sp.run(["codesign", "--verify", "--strict", unpacked / (DISPLAY_NAME + ".app")],
                check=True)
+    if companion is not None:
+        verify_companion(unpacked / companion, platform)
     (destination / "SHA256SUMS.txt").write_text(
         f"{digest(archive)}  {archive.name}\n", encoding="ascii")
     return archive, unpacked / entry
@@ -142,6 +191,8 @@ def main():
     parser.add_argument("--debug", action="store_true", help="use Cargo's faster dev profile")
     parser.add_argument("--smoke-x11", action="store_true",
                         help="test the unpacked Linux binary inside a fresh Xvfb display")
+    parser.add_argument("--with-session", action="store_true",
+                        help="include and check the optional read-only session companion")
     args = parser.parse_args()
     revision = clean_revision()
     rustc = output("rustc", "-vV").splitlines()
@@ -152,25 +203,34 @@ def main():
     if args.smoke_x11 and platform != "linux":
         parser.error("X11 smoke requires Linux")
     profile = "debug" if args.debug else "release"
-    exe, version = build(platform, profile)
+    binaries, version = build(platform, profile, args.with_session)
     name = f"VibeShell-GPUI-Preview-{platform}-{arch}-{profile}-{revision[:12]}"
+    if args.with_session:
+        name += "-session"
     base = DESKTOP / "target/preview"
     base.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(dir=base) as work:
         folder = Path(work) / name
         folder.mkdir()
-        entry = stage(folder, exe, platform, version)
+        entry = stage(folder, binaries[BIN], platform, version)
+        companion = None
+        if args.with_session:
+            companion = stage_companion(folder, binaries[COMPANION], platform)
         manifest = {"channel": "local-preview", "commit": revision,
                     "version": version, "rustc": rustc[0], "target": host,
                     "profile": profile, "entry": entry.as_posix(),
                     "sha256": inventory(folder)}
+        if companion is not None:
+            manifest["session_companion"] = companion.as_posix()
         (folder / "preview.json").write_text(
             json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
         if clean_revision() != revision:
             raise RuntimeError("Checkout changed during build; refusing to package")
         destination = Path(tempfile.mkdtemp(prefix="run-", dir=base))
-        archive, client = archive_and_verify(folder, destination, platform, entry)
+        archive, client = archive_and_verify(folder, destination, platform, entry, companion)
     print(f"Local preview: {archive}\nUnpacked executable: {client}", flush=True)
+    if companion is not None:
+        print(f"Checked companion: {destination / name / companion}", flush=True)
     if args.smoke_x11:
         sp.run([ROOT / "docs/gpui-qa/x11-smoke.sh", client], cwd=ROOT, check=True)
 
