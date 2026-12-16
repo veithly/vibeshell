@@ -94,6 +94,38 @@ Do not disable X authentication or expose a display to the network. Xvfb
 does not validate real touch, glass, native Wayland, another desktop's window
 manager, multi-monitor handoff or physical mouse-release behavior.
 
+## Native Wayland preflight (Linux)
+
+Only inside a designated disposable, non-root **local** Wayland session,
+use the preinstalled system [wayland-info](https://wayland.freedesktop.org/extras.html)
+and Python 3.9+. Supply the known fixture socket, **not** a value copied
+blindly from the environment. Example path only:
+
+```sh
+python3 docs/gpui-qa/test_wayland_preflight.py -v
+env -u DISPLAY python3 docs/gpui-qa/wayland_preflight.py \
+  --disposable-socket /run/user/1001/wayland-1
+```
+
+The tests use simulated socket metadata and registry, without connecting.
+The second command checks a private runtime directory, socket identity,
+advertised GPUI 0.3.0 protocol versions, one pointer/keyboard seat and
+output count. It starts **only** the registry utility. Exit 2 = **Blocked**;
+do not override an inherited socket, remote session or headless marker.
+Exit 0 = prerequisites only, **not** proof of isolation, an unlocked seat,
+actual app backend, IME behavior or a working GPU. No detector catches
+every remote session. Keep `DISPLAY` unset for the candidate process too,
+verify the native Wayland surface in the compositor and check the target
+window, focus, bounds and scale before any input.
+
+Run [the desktop probes](desktop-ab.md) separately: blank-caption move with
+an actual pointer press, tab tear-out, toolbar Return, then native close.
+Linux shipping builds do not enable automatic mouse redocking, even when
+a synthetic UI test does. During visible Pinyin composition, transfer
+focus away and back, compare cancellation vs auto-commit with Tauri, then
+confirm fresh `你X` arrives exactly once with no stale preedit. Report each
+result separately. An advertised text-input manager alone proves none of these.
+
 ## Physical desktop sign-off
 
 Use throwaway OS users/VMs with no saved keys, session sockets, credentials,
