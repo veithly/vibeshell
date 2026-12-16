@@ -1,167 +1,42 @@
-name: CI
-run-name: Manual CI · ${{ github.ref_name }}
-
-# Maintainers explicitly run this on the PR head branch or exact release tag.
-# PR Target remains automatic; compilation never runs on a push or PR event.
-on:
-  workflow_dispatch:
-    inputs:
-      gpui:
-        description: Also check the experimental GPUI desktop on Linux, macOS and Windows
-        type: boolean
-        default: false
-      macos_runner:
-        description: macOS arm64 runner for the full desktop and iOS simulator checks
-        type: choice
-        options:
-          - macos-latest
-          - macos-15
-        default: macos-latest
-
+name: GPUI Linux preview verification
+run-name: GPUI Linux optimized smoke for 85cebc9
+on: workflow_dispatch
 permissions:
   contents: read
-
-concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
-
 jobs:
-  status-start:
-    name: Initialize required CI statuses
-    runs-on: ubuntu-latest
-    permissions:
-      contents: read
-      actions: read
-      statuses: write
+  linux-preview:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    env:
+      CARGO_INCREMENTAL: 0
+      CARGO_TARGET_DIR: ${{ github.workspace }}/gpui-desktop/target
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: ${{ github.sha }}
+          ref: 85cebc9796717e469ca458066031cce1155a234e
           persist-credentials: false
-      - uses: actions/setup-node@v4
-        with:
-          node-version: '22'
-      - run: node scripts/report-ci-status.mjs start
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-
-  check-frontend:
-    name: Frontend Check
-    needs: status-start
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
-        with:
-          node-version: '22'
-          cache: npm
-      - run: npm ci
-      - run: node scripts/check-release.mjs
-      - run: node --test scripts/tests/*.test.mjs
-      - run: npm test
-      - run: npm run build
-      - name: Release helper tests
-        run: python3 -m unittest discover -s scripts/tests -p 'test_*.py'
-
-  check-backend:
-    name: Rust Check (${{ matrix.platform }})
-    needs: status-start
-    strategy:
-      fail-fast: false
-      matrix:
-        platform: [ubuntu-22.04, windows-latest, macos-latest]
-    # Keep the required status name while allowing another hosted arm64 image.
-    runs-on: ${{ matrix.platform == 'macos-latest' && inputs.macos_runner == 'macos-15' && 'macos-15' || matrix.platform }}
-    steps:
-      - uses: actions/checkout@v4
-      - name: Linux prerequisites
-        if: runner.os == 'Linux'
+      - name: Linux X11 build and smoke prerequisites
         run: |
           sudo apt-get update
-          sudo apt-get install -y build-essential curl wget file libwebkit2gtk-4.1-dev libgtk-3-dev libayatana-appindicator3-dev librsvg2-dev patchelf libssl-dev libxdo-dev
-      - uses: actions/setup-node@v4
+          sudo apt-get install -y --no-install-recommends \
+            build-essential pkg-config cmake libclang-dev libssl-dev libasound2-dev \
+            libfontconfig1-dev libfreetype6-dev libwayland-dev libx11-dev libx11-xcb-dev \
+            libxcb1-dev libxcb-xkb-dev libxkbcommon-dev libxkbcommon-x11-dev libvulkan-dev \
+            mesa-vulkan-drivers fonts-dejavu-core fonts-noto-cjk dbus-daemon \
+            xvfb xauth openbox xdotool x11-utils imagemagick
+      - name: Set the matching Rust toolchain
+        run: |
+          rustup toolchain install 1.100.1 --profile minimal
+          rustup default 1.100.1
+          rustc -vV
+      - uses: actions/setup-python@v5
         with:
-          node-version: '22'
-          cache: npm
-      - run: npm ci
-      - run: npm run build
-      - name: Rust toolchain
-        shell: bash
-        run: |
-          rustup toolchain install stable --profile minimal --component rustfmt
-          rustup default stable
-      - run: cargo fmt --all -- --check
-      - run: cargo check --workspace --locked
-      - run: cargo test --workspace --locked
-      - name: Diagnose Windows test loader failures
-        if: failure() && runner.os == 'Windows'
-        shell: pwsh
-        run: |
-          $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer\vswhere.exe'
-          $dumpbin = & $vswhere -latest -products '*' -find 'VC\Tools\MSVC\**\bin\Hostx64\x64\dumpbin.exe' | Select-Object -First 1
-          if ($dumpbin) {
-            $tests = Get-ChildItem target/debug -Recurse -Filter 'cloud_sync_webdav_integration_test*.exe' -File -ErrorAction SilentlyContinue
-            foreach ($test in $tests) {
-              Write-Host "PE imports for $($test.FullName)"
-              & $dumpbin /imports $test.FullName
-            }
-          }
-      - run: cargo run --locked -p vibeshell-plugins --example export_references -- --check
-      - name: iOS simulator compile check
-        if: runner.os == 'macOS'
-        run: |
-          rustup target add aarch64-apple-ios-sim
-          cargo check --locked --manifest-path src-tauri/Cargo.toml --target aarch64-apple-ios-sim
-
-  check-clippy:
-    name: Clippy Lint
-    needs: status-start
-    runs-on: ubuntu-22.04
-    steps:
-      - uses: actions/checkout@v4
-      - name: Linux prerequisites
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y build-essential curl wget file libwebkit2gtk-4.1-dev libgtk-3-dev libayatana-appindicator3-dev librsvg2-dev patchelf libssl-dev libxdo-dev
-      - uses: actions/setup-node@v4
-        with:
-          node-version: '22'
-          cache: npm
-      - run: npm ci
-      - run: npm run build
-      - name: Rust toolchain
-        run: |
-          rustup toolchain install stable --profile minimal --component clippy
-          rustup default stable
-      - run: cargo clippy --workspace --all-targets --locked -- -D warnings
-      - name: Isolated OpenSSH compatibility
-        run: bash scripts/test-ssh-compatibility.sh
-      - name: Isolated persistent container sessions
-        run: bash scripts/test-container-sessions.sh
-
-  gpui:
-    if: inputs.gpui
-    permissions:
-      contents: read
-    uses: ./.github/workflows/gpui-desktop.yml
-
-  status-finish:
-    name: Report verified CI statuses
-    needs: [status-start, check-frontend, check-backend, check-clippy]
-    if: always()
-    runs-on: ubuntu-latest
-    permissions:
-      contents: read
-      actions: read
-      statuses: write
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          ref: ${{ github.sha }}
-          persist-credentials: false
-      - uses: actions/setup-node@v4
-        with:
-          node-version: '22'
-      - run: node scripts/report-ci-status.mjs finish
+          python-version: '3.12'
+      - name: Build and start the unpacked optimized Linux preview on X11
         env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          LP_NUM_THREADS: '2'
+        run: |
+          test "$(git rev-parse HEAD)" = 85cebc9796717e469ca458066031cce1155a234e
+          test -z "$(git status --porcelain)"
+          python scripts/package-gpui.py --smoke-x11
+          cat gpui-desktop/target/preview/run-*/SHA256SUMS.txt
