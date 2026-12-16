@@ -143,3 +143,21 @@ never replace the original Tauri store with GPUI's database or key files.
 
 For source verification see `src-tauri/src/{platform/app_data,storage/crypto,logging/session_logger}.rs`
 and `src/lib/{workspacePersistence,detach,fileEditBuffer}.ts`.
+
+## Groups-only import
+
+In the GPUI **SSH launcher → Groups**, choose **Import Tauri groups…**
+and explicitly select an ordinary local closed copy of the old database.
+Review each name, immediate parent and color, then apply or cancel without
+writing. Import covers at most 128 groups in one transaction, assigning new
+local IDs and preserving hierarchy. A duplicate or conflicting name, invalid
+row, missing parent or cycle prevents the entire batch; nothing is merged into
+an existing group. It does not import or move SSH profiles or credentials,
+start a connection, or enable or run cloud sync. The saved entries are
+normal local groups. Import server profiles separately.
+
+Use disposable source/destination profiles. Check no writes before Apply,
+source bytes unchanged, a late duplicate leaves the destination unchanged,
+and a failure during the second local commit step rolls back the earlier
+group and its local sync entry. See also the programmatic source restrictions
+and Windows VFS limitations above.

@@ -223,7 +223,8 @@ mod import_tests {
     #[test]
     fn group_import_rolls_back_earlier_insert_and_outbox_when_child_fails() {
         let root = tempfile::tempdir().unwrap();
-        let db = Database::new_isolated_at(root.path().join("dest.db")).unwrap();
+        let db =
+            Database::new_isolated_at(root.path().canonicalize().unwrap().join("dest.db")).unwrap();
         // Synthetic destination failure after both group rows have been
         // attempted and after the parent's journal entry was inserted.
         db.conn

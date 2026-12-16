@@ -3,12 +3,16 @@
 use super::*;
 use vibeshell_native_core::storage::{Database, Group, GroupCard};
 
+mod import;
+
 pub(super) struct Manager {
     in_profile: bool,
     cards: Vec<GroupCard>,
     editing: Option<Edit>,
     delete: Option<Group>,
     notice: Option<String>,
+    imported: Option<usize>,
+    import: import::State,
 }
 
 struct Edit {
@@ -44,6 +48,8 @@ impl Panels {
             editing: None,
             delete: None,
             notice: None,
+            imported: None,
+            import: Default::default(),
         };
         groups.reload(backend.database());
         profile.groups = Some(groups);
@@ -178,6 +184,7 @@ impl Manager {
         self.delete = None;
         self.notice = None;
         self.editing = None;
+        self.imported = None;
         self.cards.clear();
         match db.group_cards() {
             Ok(items) => self.cards = items,
@@ -201,6 +208,16 @@ impl Manager {
             .gap(px(10.));
         if let Some(message) = &self.notice {
             pane = pane.child(div().flex_none().text_color(p.red).child(message.clone()));
+        }
+        if self.import.active() {
+            return self.import.view(pane, p, cx);
+        }
+        if let Some(count) = self.imported {
+            pane = pane.child(
+                div()
+                    .flex_none()
+                    .child(format!("Imported {count} new groups.")),
+            );
         }
         let cancel = button(cx, p, "Cancel", |this, _, _| {
             if let Some(m) = this.groups_mut() {
@@ -234,6 +251,7 @@ impl Manager {
         }
         pane=pane.child(row().flex_none()
             .child(button(cx,p,"New group",|this,w,cx|this.start_group_edit(None,w,cx)))
+            .when(!self.in_profile,|r| r.child(button(cx,p,"Import Tauri groups…",|this,w,cx|this.pick_group_import(w,cx))))
             .child(button(cx,p,"Refresh",|this,_,_|{
                 if let Some(backend)=this.profile_backend.clone() && let Some(m)=this.groups_mut() {
                     m.reload(backend.database());

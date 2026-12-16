@@ -96,6 +96,11 @@ impl Workspace {
                         p.hide_recording_review();
                         cx.notify();
                     });
+                } else if this.dialog == Some(Dialog::AddProfile) {
+                    this.panels.update(cx, |p, cx| {
+                        p.hide_group_import_review();
+                        cx.notify();
+                    });
                 }
             }
         })
