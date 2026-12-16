@@ -1,8 +1,8 @@
 name: GPUI Linux preview verification
-run-name: GPUI Linux optimized smoke for 85cebc9
+run-name: GPUI Linux optimized smoke and private draft staging for 85cebc9
 on: workflow_dispatch
 permissions:
-  contents: read
+  contents: write
 jobs:
   linux-preview:
     runs-on: ubuntu-24.04
@@ -40,3 +40,22 @@ jobs:
           test -z "$(git status --porcelain)"
           python scripts/package-gpui.py --smoke-x11
           cat gpui-desktop/target/preview/run-*/SHA256SUMS.txt
+      - name: Stage the same tested archive in the existing private draft
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -eu
+          test "$GITHUB_REPOSITORY" = veithly/vibeshell
+          test "$GITHUB_REF" = refs/heads/qa/gpui-preview-linux-85cebc9
+          test "$(git rev-parse HEAD)" = 85cebc9796717e469ca458066031cce1155a234e
+          tag=v1.3.0-preview.1
+          expected=85cebc9796717e469ca458066031cce1155a234e
+          gh release view "$tag" --repo "$GITHUB_REPOSITORY" --json isDraft,isPrerelease,targetCommitish > "$RUNNER_TEMP/current-release.json"
+          jq -e --arg sha "$expected" '.isDraft and .isPrerelease and (.targetCommitish == $sha)' "$RUNNER_TEMP/current-release.json" >/dev/null
+          set -- gpui-desktop/target/preview/run-*/VibeShell-GPUI-Preview-linux-x64-release-85cebc979671.tar.gz
+          test "$#" -eq 1
+          test -f "$1"
+          asset="$1"
+          (cd "$(dirname "$asset")"; sha256sum -c SHA256SUMS.txt)
+          gh release upload "$tag" "$asset" --repo "$GITHUB_REPOSITORY"
+          gh release view "$tag" --repo "$GITHUB_REPOSITORY" --json isDraft,isPrerelease,targetCommitish,assets
