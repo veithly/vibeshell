@@ -118,7 +118,7 @@ fn apply_appearance(appearance: gpui::WindowAppearance, cx: &mut App) {
 }
 
 fn main() {
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", all(windows, feature = "windows-pdf")))]
     documents::pdf_worker::run_if_requested();
     application().run(|cx: &mut App| {
         panels::init(cx);

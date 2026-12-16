@@ -23,8 +23,17 @@ impl Workspace {
             pdf_worker::PAGE_BUDGET + pdf_worker::FIXTURE.len()
         );
         let pixels = pdf.image.as_bytes(0).unwrap();
-        assert_eq!(pixels.len(), 1280 * 800 * 4);
-        let center = &pixels[(400 * 1280 + 640) * 4..][..4];
+        let size = pdf.image.size(0);
+        let (width, height) = (
+            u32::from(size.width) as usize,
+            u32::from(size.height) as usize,
+        );
+        #[cfg(target_os = "macos")]
+        assert_eq!((width, height), (1280, 800));
+        #[cfg(windows)]
+        assert!((640..=1280).contains(&width) && (400..=1280).contains(&height));
+        assert_eq!(pixels.len(), width * height * 4);
+        let center = &pixels[(height / 2 * width + width / 2) * 4..][..4];
         if index == 1 {
             assert!(
                 center[2] > 220 && center[1] < 30 && center[0] < 30,
@@ -37,7 +46,7 @@ impl Workspace {
             );
         }
         // The dark heading belongs above, not beneath the colored rectangle.
-        let top = &pixels[..160 * 1280 * 4];
+        let top = &pixels[..height / 5 * width * 4];
         assert!(
             top.chunks_exact(4)
                 .filter(|p| p[..3].iter().all(|&v| v < 100))
@@ -98,6 +107,7 @@ fn pdf_open_navigate_close_and_reopen(cx: &mut gpui::TestAppContext) {
     assert_eq!(fs::read_to_string(path).unwrap(), pdf_worker::FIXTURE);
 }
 
+#[cfg(target_os = "macos")]
 #[test]
 #[ignore = "requires a Mac with a Metal device"]
 fn pdf_pages_paint_in_metal() {

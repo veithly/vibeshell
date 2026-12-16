@@ -10,7 +10,7 @@ pub(crate) enum FileKind {
     Tar,
     TarGz,
     Wave,
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", all(windows, feature = "windows-pdf")))]
     Pdf,
     Unsupported,
 }
@@ -36,9 +36,9 @@ impl FileKind {
             "tgz" => Self::TarGz,
             "gz" if name.ends_with(".tar.gz") => Self::TarGz,
             "wav" | "wave" => Self::Wave,
-            #[cfg(target_os = "macos")]
+            #[cfg(any(target_os = "macos", all(windows, feature = "windows-pdf")))]
             "pdf" => Self::Pdf,
-            #[cfg(not(target_os = "macos"))]
+            #[cfg(not(any(target_os = "macos", all(windows, feature = "windows-pdf"))))]
             "pdf" => Self::Unsupported,
             // Binary media and containers recognized by the old workspace,
             // including formats without a GPUI decoder. Never edit as source.
@@ -58,9 +58,9 @@ mod tests {
 
     #[test]
     fn binary_routes_are_case_insensitive_and_leaf_only() {
-        #[cfg(target_os = "macos")]
+        #[cfg(any(target_os = "macos", all(windows, feature = "windows-pdf")))]
         let pdf = FileKind::Pdf;
-        #[cfg(not(target_os = "macos"))]
+        #[cfg(not(any(target_os = "macos", all(windows, feature = "windows-pdf"))))]
         let pdf = FileKind::Unsupported;
         assert_eq!(FileKind::for_remote("/fixture/a.PDF\\"), FileKind::Text);
         assert_eq!(FileKind::for_remote("/fixture/a\\b.PDF"), pdf);

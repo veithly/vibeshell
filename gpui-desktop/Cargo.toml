@@ -25,11 +25,18 @@ image = { version = "=0.25.10", default-features = false, features = ["png", "jp
 flate2 = { version = "=1.1.11", default-features = false, features = ["rust_backend"] }
 
 [features]
+# Preview until Windows native desk and packaged QA are complete.
+windows-pdf = ["dep:windows"]
 ui-tests = ["gpui/test-support", "gpui_platform/test-support", "vibeshell-native-core/loopback-fixture"]
 
 [target.'cfg(windows)'.dependencies]
 # Already locked through GPUI. Avoid legacy acrylic during Win10 titlebar drags.
 windows-version = "=0.1.7"
+windows = { version = "=0.62.2", optional = true, features = [
+    "Data_Pdf", "Foundation", "Graphics_Imaging", "Storage_Streams", "UI",
+    "Win32_Foundation", "Win32_Security", "Win32_System_JobObjects",
+    "Win32_System_SystemInformation", "Win32_System_Threading", "Win32_System_WinRT",
+] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 # Already locked through GPUI. Quartz rasterizes one page per bounded worker.

@@ -1,7 +1,7 @@
 //! Read-only binary previews and text documents. The only input is the approved byte sequence;
 //! never resolve a URL or path mentioned in a document or archive entry.
 mod archive;
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", all(windows, feature = "windows-pdf")))]
 mod pdf;
 mod raster;
 mod raster_animation;
@@ -40,7 +40,7 @@ pub(super) enum Preview {
     Raster(Raster),
     Archive(Archive),
     Wave(wave::Wave),
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", all(windows, feature = "windows-pdf")))]
     Pdf(pdf::Pdf),
 }
 
@@ -71,7 +71,7 @@ pub(super) fn decode(path: &Path, kind: FileKind, bytes: Vec<u8>) -> Result<Load
         FileKind::Tar => Preview::Archive(archive::tar(&bytes)?),
         FileKind::TarGz => Preview::Archive(archive::tgz(&bytes)?),
         FileKind::Wave => Preview::Wave(wave::Wave::decode(&bytes)?),
-        #[cfg(target_os = "macos")]
+        #[cfg(any(target_os = "macos", all(windows, feature = "windows-pdf")))]
         FileKind::Pdf => Preview::Pdf(pdf::Pdf::decode(bytes)?),
         FileKind::Unsupported => return Err(FileKind::NO_VIEWER.into()),
         FileKind::Text => return Ok(text(path, super::io::utf8(bytes)?)),
@@ -88,7 +88,7 @@ impl Preview {
             Self::Raster(raster) => raster.memory(),
             Self::Archive(archive) => archive.memory,
             Self::Wave(wave) => wave.memory(),
-            #[cfg(target_os = "macos")]
+            #[cfg(any(target_os = "macos", all(windows, feature = "windows-pdf")))]
             Self::Pdf(pdf) => pdf.memory(),
             _ => 0,
         }
@@ -105,7 +105,7 @@ impl Preview {
     pub(super) fn release(self, window: &mut Window, cx: &mut Context<Workspace>) {
         let image = match self {
             Self::Raster(raster) => raster.image,
-            #[cfg(target_os = "macos")]
+            #[cfg(any(target_os = "macos", all(windows, feature = "windows-pdf")))]
             Self::Pdf(pdf) => pdf.image,
             _ => return,
         };
@@ -337,7 +337,7 @@ pub(super) fn content(doc: &Document, p: Palette, cx: &Context<Workspace>) -> Di
         Preview::Archive(archive) => directory(doc, archive, p, cx),
         Preview::Raster(raster) => div().flex_1().min_h_0().child(raster.view(doc.id, p, cx)),
         Preview::Wave(wave) => wave.view(doc.id, p, cx),
-        #[cfg(target_os = "macos")]
+        #[cfg(any(target_os = "macos", all(windows, feature = "windows-pdf")))]
         Preview::Pdf(pdf) => pdf.view(doc.id, p, cx),
     }
 }

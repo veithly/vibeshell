@@ -189,7 +189,7 @@ impl Workspace {
             self.activate(tab.id, window, cx);
             return;
         }
-        #[cfg(target_os = "macos")]
+        #[cfg(any(target_os = "macos", all(windows, feature = "windows-pdf")))]
         if kind == FileKind::Pdf
             && !(1..=crate::panels::paths::MAX_EDIT_BYTES as u64).contains(&entry.size)
         {
@@ -210,7 +210,7 @@ impl Workspace {
             // Only decode the bytes returned by this session. The remote path
             // supplies a display name/extension; it is never opened locally.
             let result = match response(rx, None, cx).await {
-                #[cfg(target_os = "macos")]
+                #[cfg(any(target_os = "macos", all(windows, feature = "windows-pdf")))]
                 Ok(Response::Data(bytes))
                     if kind == FileKind::Pdf && bytes.len() as u64 != entry.size =>
                 {

@@ -15,7 +15,8 @@ at most four attempts per open. Files on SSH stays at 1 MiB: the original
 session must still be live at insertion and the read must match the
 advertised size. That check detects short reads, not same-size edits.
 After opening, navigation uses the in-memory snapshot, never a new read.
-Close and reopen to refresh. Other operating systems still reject PDFs.
+Close and reopen to refresh. Default Windows and Linux builds still reject
+PDFs; the gated Windows prototype is described below.
 
 The macOS client re-executes itself before profile or window initialization
 to draw one page with Quartz over a private socketpair. The renderer never
@@ -129,3 +130,28 @@ decode of each MP4 completed, and the measured channels at the sampled
 markers were approximately RGB (253,0,0) then (0,254,254), with the expected
 dominant tone. These checks validate the fixtures, not either app's UI or
 native codec support. No VibeShell interactive preview results are asserted.
+
+## Opt-in Windows WinRT prototype
+
+Build with `cargo build --locked --manifest-path gpui-desktop/Cargo.toml --features windows-pdf`.
+The feature is off in default and portable builds. It uses the same immutable
+byte and page-count limits as macOS, with an in-memory WinRT decoder.
+The worker receives only the Windows system directory obtained from the OS,
+needed for WinRT activation. It requests a 640-DIP edge and rejects over
+1280 actual pixels in either direction, including high-DPI output above that
+limit. DIPs do not always match pixels.
+An unnamed Job enforces one child, a process commit limit of 512 MiB, and
+kill-on-close. The child is assigned before the PDF bytes leave the parent;
+failure to create or assign the Job refuses to render. The parent kills the
+Job at the existing six-second deadline. These limits are defense in depth,
+not an AppContainer or permission sandbox.
+
+For synthetic GPUI events and the separate WinRT worker protocol, use:
+
+```sh
+cargo test --locked --manifest-path gpui-desktop/Cargo.toml --features ui-tests,windows-pdf --bin vibeshell-gpui -- pdf binary_routes
+```
+
+Verify the non-test opt-in binary separately before any release. Do not pass the
+worker flag to a default Windows executable: that build does not include the
+worker. Linux still rejects PDF preview. No video or audio playback is added.

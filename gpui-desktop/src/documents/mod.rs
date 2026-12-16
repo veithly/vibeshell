@@ -3,7 +3,7 @@
 mod draft;
 mod io;
 mod kind;
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", all(windows, feature = "windows-pdf")))]
 pub(super) mod pdf_worker;
 mod preview;
 mod recovery;

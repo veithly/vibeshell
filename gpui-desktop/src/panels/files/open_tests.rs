@@ -5,11 +5,11 @@ use gpui::{MouseButton, MouseDownEvent, MouseUpEvent, TestAppContext, VisualTest
 use std::{fs, time::Instant};
 use vibeshell_native_core::{SshFixture, Target};
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", all(windows, feature = "windows-pdf")))]
 use crate::documents::pdf_worker::FIXTURE as PDF;
 
 // One blank page with a real xref table; entirely ASCII (no NUL bytes).
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(any(target_os = "macos", all(windows, feature = "windows-pdf"))))]
 const PDF: &str = concat!(
     "%PDF-1.4\n1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n",
     "2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj\n",
@@ -129,7 +129,7 @@ fn binary_routes_guard_edit_double_click_and_tab(cx: &mut TestAppContext) {
         cx.read_entity(&panel, |p, _| p.files.ready() && p.files.entries.len() == 3)
     });
 
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(not(any(target_os = "macos", all(windows, feature = "windows-pdf"))))]
     {
         // Both actions fail immediately, before a read, editor, picker or tab.
         let rejected = |cx: &mut VisualTestContext| {
@@ -148,9 +148,9 @@ fn binary_routes_guard_edit_double_click_and_tab(cx: &mut TestAppContext) {
         click(cx, "Open in tab");
         rejected(cx);
     }
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", all(windows, feature = "windows-pdf")))]
     let original_counts = fixture.sftp_counts();
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", all(windows, feature = "windows-pdf")))]
     for double in [true, false] {
         if double {
             double_click(cx, "files-row-0");
@@ -171,7 +171,7 @@ fn binary_routes_guard_edit_double_click_and_tab(cx: &mut TestAppContext) {
         cx.run_until_parked();
         cx.read_entity(&workspace, |w, _| assert_eq!(w.page_ids().count(), 1));
     }
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", all(windows, feature = "windows-pdf")))]
     {
         // Reject truncated or stale listing data before the PDF decoder.
         cx.update(|_, cx| panel.update(cx, |p, _| p.files.entries[0].size += 1));

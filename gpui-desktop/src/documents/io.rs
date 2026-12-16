@@ -67,7 +67,7 @@ pub(super) fn load(paths: Vec<PathBuf>, mut open: Vec<PathBuf>, used: usize) -> 
     let mut skipped = paths.len().saturating_sub(MAX_TABS);
     let mut bytes = used;
     let mut error = None;
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", all(windows, feature = "windows-pdf")))]
     let mut pdf_attempts = 0;
     for requested in paths.into_iter().take(MAX_TABS) {
         let result = canonical(&requested).and_then(|path| {
@@ -88,7 +88,7 @@ pub(super) fn load(paths: Vec<PathBuf>, mut open: Vec<PathBuf>, used: usize) -> 
                 return Err("Close some documents first (128 tabs, 32 MiB total).".into());
             }
             let limit = preview::INPUT_LIMIT;
-            #[cfg(target_os = "macos")]
+            #[cfg(any(target_os = "macos", all(windows, feature = "windows-pdf")))]
             let limit = if kind == FileKind::Pdf {
                 // Limit worker starts even for batches of malformed inputs.
                 if pdf_attempts >= 4 {
@@ -209,7 +209,7 @@ mod tests {
         }
     }
 
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", all(windows, feature = "windows-pdf")))]
     #[test]
     fn pdf_limits_include_source_and_future_page_sizes() {
         use crate::documents::pdf_worker::{FIXTURE, INPUT_LIMIT, PAGE_BUDGET};
