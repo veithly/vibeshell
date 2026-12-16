@@ -2,14 +2,30 @@
 //! Unlike the legacy ungroup-and-delete API, empty-only deletion cannot
 //! detach even a profile or nested group added while confirmation is open.
 use super::{sync, Database, Group, SyncEntityKind};
-use anyhow::{ensure, Result};
-use rusqlite::{params, Connection, OptionalExtension};
+use anyhow::{ensure, Context, Result};
+use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 use std::collections::HashSet;
 
 pub struct GroupCard {
     pub group: Group,
     pub members: usize,
     pub children: usize,
+}
+
+pub const MAX_GROUP_IMPORT_ROWS: usize = 128;
+
+/// A reviewed insertion. Parents refer only to preceding rows in the batch,
+/// never to source database IDs or an existing local group.
+pub struct GroupImportRow {
+    pub name: String,
+    pub parent: Option<usize>,
+    pub color: String,
+}
+
+pub fn valid_group_import_color(color: &str) -> bool {
+    color
+        .strip_prefix('#')
+        .is_some_and(|rgb| rgb.len() == 6 && rgb.bytes().all(|b| b.is_ascii_hexdigit()))
 }
 
 fn reviewed(conn: &Connection, previous: &Group) -> Result<()> {
@@ -52,6 +68,70 @@ impl Database {
         Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
     }
 
+    /// Insert new groups and their local sync records together. This method
+    /// has no network I/O and never changes existing groups or profiles.
+    pub fn import_reviewed_groups(&self, drafts: &[GroupImportRow]) -> Result<usize> {
+        let no_changes = "Could not save the imported groups. No groups were added.";
+        ensure!(
+            (1..=MAX_GROUP_IMPORT_ROWS).contains(&drafts.len()),
+            "No groups to import or too many groups. No groups were added."
+        );
+        let mut seen = HashSet::new();
+        for (index, draft) in drafts.iter().enumerate() {
+            ensure!(
+                !draft.name.is_empty()
+                    && draft.name == draft.name.trim()
+                    && draft.name.chars().count() <= 128
+                    && !draft.name.chars().any(char::is_control)
+                    && seen.insert(&draft.name)
+                    && valid_group_import_color(&draft.color)
+                    && draft.parent.is_none_or(|parent| parent < index),
+                "The group review is invalid. No groups were added."
+            );
+        }
+
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .context(no_changes)?;
+        {
+            let mut existing = tx
+                .prepare("SELECT 1 FROM groups WHERE name=?1")
+                .context(no_changes)?;
+            for draft in drafts {
+                ensure!(
+                    !existing.exists([&draft.name]).context(no_changes)?,
+                    "A group named “{}” already exists. Nothing was imported.",
+                    draft.name
+                );
+            }
+        }
+
+        let mut ids: Vec<String> = Vec::with_capacity(drafts.len());
+        for draft in drafts {
+            let group = Group {
+                id: uuid::Uuid::new_v4().to_string(),
+                name: draft.name.clone(),
+                parent_id: draft.parent.map(|index| ids[index].clone()),
+                color: draft.color.clone(),
+            };
+            ensure!(
+                tx.execute(
+                    "INSERT INTO groups (id,name,parent_id,color) VALUES (?1,?2,?3,?4)",
+                    params![group.id, group.name, group.parent_id, group.color]
+                )
+                .context(no_changes)?
+                    == 1,
+                "{no_changes}"
+            );
+            sync::record_group_upsert(&tx, &group).context(no_changes)?;
+            ids.push(group.id);
+        }
+        tx.commit()
+            .context("Could not confirm the import. Refresh the group list before retrying.")?;
+        Ok(ids.len())
+    }
+
     pub fn save_group_reviewed(
         &self,
         previous: Option<&Group>,
@@ -68,12 +148,7 @@ impl Database {
             "" => "#808080", // Same stored default as the legacy profile importer.
             c => c,
         };
-        ensure!(
-            color.len() == 7
-                && color.starts_with('#')
-                && color[1..].bytes().all(|b| b.is_ascii_hexdigit()),
-            "Color must use #RRGGBB."
-        );
+        ensure!(valid_group_import_color(color), "Color must use #RRGGBB.");
         let next = Group {
             id: previous
                 .map(|g| g.id.clone())
@@ -138,5 +213,50 @@ impl Database {
         sync::record_local_delete(&tx, SyncEntityKind::Group, &previous.id)?;
         tx.commit()?;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod import_tests {
+    use super::*;
+
+    #[test]
+    fn group_import_rolls_back_earlier_insert_and_outbox_when_child_fails() {
+        let root = tempfile::tempdir().unwrap();
+        let db = Database::new_isolated_at(root.path().join("dest.db")).unwrap();
+        // Synthetic destination failure after both group rows have been
+        // attempted and after the parent's journal entry was inserted.
+        db.conn
+            .lock()
+            .unwrap()
+            .execute_batch(
+                "CREATE TRIGGER abort_child_group_sync BEFORE INSERT ON sync_outbox
+             WHEN json_extract(NEW.payload,'$.name')='Synthetic child'
+             BEGIN SELECT RAISE(ABORT, 'synthetic fixture'); END;",
+            )
+            .unwrap();
+        let rows = [
+            GroupImportRow {
+                name: "Synthetic parent".into(),
+                parent: None,
+                color: "#123456".into(),
+            },
+            GroupImportRow {
+                name: "Synthetic child".into(),
+                parent: Some(0),
+                color: "#112233".into(),
+            },
+        ];
+        assert!(db.import_reviewed_groups(&rows).is_err());
+        assert!(db.group_list().unwrap().is_empty());
+        let conn = db.conn.lock().unwrap();
+        for table in ["sync_outbox", "sync_entity_state"] {
+            assert_eq!(
+                conn.query_row(&format!("SELECT count(*) FROM {table}"), [], |row| row
+                    .get::<_, u32>(0))
+                    .unwrap(),
+                0
+            );
+        }
     }
 }

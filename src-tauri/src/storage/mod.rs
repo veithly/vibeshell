@@ -7,7 +7,7 @@ pub mod sync_crypto;
 
 pub use crypto::Crypto;
 pub use database::{Database, Group};
-pub use group_editor::GroupCard;
+pub use group_editor::{valid_group_import_color, GroupCard, GroupImportRow, MAX_GROUP_IMPORT_ROWS};
 pub use models::*;
 pub use sync::{
     CloudSyncStorage, ConflictResolution, PendingSyncBatch, PendingSyncUpload, RemoteApplyReport,

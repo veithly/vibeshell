@@ -2,6 +2,8 @@
 //! Database::new_at here: even opening that store normally runs migrations and
 //! accesses the original device key. There is deliberately no "discover" path.
 mod cli_preview;
+mod groups;
+pub use groups::GroupImport;
 #[cfg(test)]
 mod rollback_acceptance;
 pub use cli_preview::ProfileExport;
