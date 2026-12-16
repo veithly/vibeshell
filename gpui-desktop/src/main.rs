@@ -118,6 +118,8 @@ fn apply_appearance(appearance: gpui::WindowAppearance, cx: &mut App) {
 }
 
 fn main() {
+    #[cfg(target_os = "macos")]
+    documents::pdf_worker::run_if_requested();
     application().run(|cx: &mut App| {
         panels::init(cx);
         cx.on_window_closed(|cx, _| {

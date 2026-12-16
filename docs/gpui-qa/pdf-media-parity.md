@@ -1,12 +1,42 @@
 # PDF and MP4 preview acceptance
 
-This is a test gate, not a claim that GPUI has PDF or video playback.
+This is a test gate. macOS now has bounded PDF page previews; this is not
+a claim of video playback or cross-platform, signed-build parity.
 A is the Tauri baseline `0e013b27ed0da8108734660279c6385fcb804996`;
 B is the exact GPUI candidate. The source comparison below applies to
 published draft `63294a9c30b95d087c1fde5673a231286ee0694b`. Record the actual
 app binary, OS/compositor and commit for every interactive test.
 
-## Three separate questions
+## Current macOS PDF slice
+
+Open a local PDF with Cmd+O or from Files. The read-only tab shows one
+page and Previous/Next page actions. Local intake is 8 MiB per PDF and
+at most four attempts per open. Files on SSH stays at 1 MiB: the original
+session must still be live at insertion and the read must match the
+advertised size. That check detects short reads, not same-size edits.
+After opening, navigation uses the in-memory snapshot, never a new read.
+Close and reopen to refresh. Other operating systems still reject PDFs.
+
+The macOS client re-executes itself before profile or window initialization
+to draw one page with Quartz over a private socketpair. The renderer never
+receives a filename, credentials or a URL. The parent bounds the request
+to six seconds; malformed input, locked files, more than 512 pages or
+invalid geometry fail closed. The raster fits a 1280 px square. Reserve the
+worst-case 6.25 MiB per tab plus original bytes against the 32 MiB retained
+budget, replacing and releasing the image on navigation. A worker process
+and these limits are not an OS sandbox or a hard cap on Quartz scratch
+memory. No script, hyperlink, annotation or embedded-file actions are exposed.
+
+From the repository root, use these checks on a Mac. The first covers the
+GPUI picker and disposable SSH Files routes with synthetic pointer events.
+The second samples actual offscreen Metal frames, not a physical UI.
+
+```sh
+cargo test --locked --manifest-path gpui-desktop/Cargo.toml --features ui-tests --bin vibeshell-gpui -- pdf binary_routes
+cargo test --locked --manifest-path gpui-desktop/Cargo.toml --features ui-tests --bin vibeshell-gpui -- pdf_pages_paint_in_metal --ignored --nocapture
+```
+
+## Three separate questions (historical baseline)
 
 | Gate | Tauri A, from source | GPUI B, from source at 63294a9 |
 | --- | --- | --- |

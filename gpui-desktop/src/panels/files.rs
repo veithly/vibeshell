@@ -257,7 +257,7 @@ impl Panels {
         }
         let generation = self.files.generation;
         let session_id = self.files.id.clone();
-        let path = entry.path.clone();
+        let entry = entry.clone();
         let panel = cx.entity();
         window.defer(cx, move |window, cx| {
             // Refresh clears selection without necessarily changing sessions.
@@ -267,13 +267,15 @@ impl Panels {
                 || files.document.is_some()
                 || files.generation != generation
                 || files.id != session_id
-                || files.selected().is_none_or(|e| e.is_dir || e.path != path)
+                || files
+                    .selected()
+                    .is_none_or(|e| e.is_dir || e.path != entry.path)
             {
                 return;
             }
             if let Some(workspace) = window.root::<crate::Workspace>().flatten() {
                 workspace.update(cx, |s, cx| {
-                    s.open_panel_document(panel, session_id, path, queue, window, cx)
+                    s.open_panel_document(panel, session_id, entry, queue, window, cx)
                 });
             }
         });

@@ -3,6 +3,8 @@
 mod draft;
 mod io;
 mod kind;
+#[cfg(target_os = "macos")]
+pub(super) mod pdf_worker;
 mod preview;
 mod recovery;
 mod remote;
@@ -269,7 +271,11 @@ impl Workspace {
             }
             // A duplicate may have closed during asynchronous loading.
             let Some(loaded) = text else { continue };
-            if self.documents.tabs.len() >= io::MAX_TABS {
+            // Other tabs can grow while a background decoder is running.
+            let used: usize = self.documents.tabs.iter().map(Document::retained).sum();
+            if self.documents.tabs.len() >= io::MAX_TABS
+                || used + loaded.text.len() + loaded.preview.memory() > io::BATCH_LIMIT
+            {
                 self.notice = Some("Close some files before opening another document.".into());
                 break;
             }

@@ -10,6 +10,8 @@ pub(crate) enum FileKind {
     Tar,
     TarGz,
     Wave,
+    #[cfg(target_os = "macos")]
+    Pdf,
     Unsupported,
 }
 
@@ -34,11 +36,15 @@ impl FileKind {
             "tgz" => Self::TarGz,
             "gz" if name.ends_with(".tar.gz") => Self::TarGz,
             "wav" | "wave" => Self::Wave,
+            #[cfg(target_os = "macos")]
+            "pdf" => Self::Pdf,
+            #[cfg(not(target_os = "macos"))]
+            "pdf" => Self::Unsupported,
             // Binary media and containers recognized by the old workspace,
             // including formats without a GPUI decoder. Never edit as source.
-            "pdf" | "mp3" | "mp4" | "mov" | "mkv" | "ogg" | "webm" | "m4a" | "flac" | "avi"
-            | "aac" | "3gp" | "m4v" | "oga" | "ogv" | "opus" | "avif" | "ico" | "tbz2" | "txz"
-            | "gz" | "bz2" | "xz" | "7z" | "rar" => Self::Unsupported,
+            "mp3" | "mp4" | "mov" | "mkv" | "ogg" | "webm" | "m4a" | "flac" | "avi" | "aac"
+            | "3gp" | "m4v" | "oga" | "ogv" | "opus" | "avif" | "ico" | "tbz2" | "txz" | "gz"
+            | "bz2" | "xz" | "7z" | "rar" => Self::Unsupported,
             // SVG stays editable source. Unknown extensions must still pass
             // the usual size, NUL and UTF-8 checks.
             _ => Self::Text,
@@ -52,11 +58,12 @@ mod tests {
 
     #[test]
     fn binary_routes_are_case_insensitive_and_leaf_only() {
+        #[cfg(target_os = "macos")]
+        let pdf = FileKind::Pdf;
+        #[cfg(not(target_os = "macos"))]
+        let pdf = FileKind::Unsupported;
         assert_eq!(FileKind::for_remote("/fixture/a.PDF\\"), FileKind::Text);
-        assert_eq!(
-            FileKind::for_remote("/fixture/a\\b.PDF"),
-            FileKind::Unsupported
-        );
+        assert_eq!(FileKind::for_remote("/fixture/a\\b.PDF"), pdf);
         for (kind, names) in [
             (
                 FileKind::Raster,
@@ -65,12 +72,11 @@ mod tests {
             (FileKind::Zip, &["a.ZIP"]),
             (FileKind::Tar, &["a.Tar"]),
             (FileKind::TarGz, &["a.tGz", "a.TAR.gZ"]),
+            (pdf, &[".PDF", "a.pDf"]),
             (FileKind::Wave, &["a.WAV", "a.wave"]),
             (
                 FileKind::Unsupported,
-                &[
-                    ".PDF", "a.Mp4", "a.AVIF", "a.Opus", "a.GZ", "a.tar.xz", "a.7Z",
-                ],
+                &["a.Mp4", "a.AVIF", "a.Opus", "a.GZ", "a.tar.xz", "a.7Z"],
             ),
             (
                 FileKind::Text,

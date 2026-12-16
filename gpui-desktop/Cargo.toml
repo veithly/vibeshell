@@ -30,3 +30,11 @@ ui-tests = ["gpui/test-support", "gpui_platform/test-support", "vibeshell-native
 [target.'cfg(windows)'.dependencies]
 # Already locked through GPUI. Avoid legacy acrylic during Win10 titlebar drags.
 windows-version = "=0.1.7"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+# Already locked through GPUI. Quartz rasterizes one page per bounded worker.
+objc2-core-foundation = { version = "=0.3.2", default-features = false, features = ["std", "CFData", "CFCGTypes"] }
+objc2-core-graphics = { version = "=0.3.2", default-features = false, features = [
+    "std", "CGBitmapContext", "CGColorSpace", "CGContext", "CGDataProvider",
+    "CGImage", "CGPDFDocument", "CGPDFPage",
+] }

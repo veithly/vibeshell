@@ -5,7 +5,11 @@ use gpui::{MouseButton, MouseDownEvent, MouseUpEvent, TestAppContext, VisualTest
 use std::{fs, time::Instant};
 use vibeshell_native_core::{SshFixture, Target};
 
+#[cfg(target_os = "macos")]
+use crate::documents::pdf_worker::FIXTURE as PDF;
+
 // One blank page with a real xref table; entirely ASCII (no NUL bytes).
+#[cfg(not(target_os = "macos"))]
 const PDF: &str = concat!(
     "%PDF-1.4\n1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n",
     "2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj\n",
@@ -125,23 +129,68 @@ fn binary_routes_guard_edit_double_click_and_tab(cx: &mut TestAppContext) {
         cx.read_entity(&panel, |p, _| p.files.ready() && p.files.entries.len() == 3)
     });
 
-    // Both actions fail immediately, before a read, editor, picker or tab.
-    let rejected = |cx: &mut VisualTestContext| {
-        assert!(cx.debug_bounds("Edit").is_none());
-        assert!(cx.debug_bounds("Download").is_some());
-        assert!(!cx.did_prompt_for_paths());
-        cx.read_entity(&panel, |p, _| {
-            assert!(p.files.ready() && p.files.document.is_none());
-            assert!(matches!(&p.files.notice, Some(Err(e)) if e == FileKind::NO_VIEWER));
+    #[cfg(not(target_os = "macos"))]
+    {
+        // Both actions fail immediately, before a read, editor, picker or tab.
+        let rejected = |cx: &mut VisualTestContext| {
+            assert!(cx.debug_bounds("Edit").is_none());
+            assert!(cx.debug_bounds("Download").is_some());
+            assert!(!cx.did_prompt_for_paths());
+            cx.read_entity(&panel, |p, _| {
+                assert!(p.files.ready() && p.files.document.is_none());
+                assert!(matches!(&p.files.notice, Some(Err(e)) if e == FileKind::NO_VIEWER));
+            });
+            cx.read_entity(&workspace, |w, _| assert_eq!(w.page_ids().count(), 1));
+        };
+        double_click(cx, "files-row-0");
+        rejected(cx);
+        click(cx, "files-row-0"); // clear the previous notice
+        click(cx, "Open in tab");
+        rejected(cx);
+    }
+    #[cfg(target_os = "macos")]
+    let original_counts = fixture.sftp_counts();
+    #[cfg(target_os = "macos")]
+    for double in [true, false] {
+        if double {
+            double_click(cx, "files-row-0");
+        } else {
+            click(cx, "files-row-0");
+            assert!(cx.debug_bounds("Edit").is_none());
+            click(cx, "Open in tab");
+        }
+        wait(cx, |cx| cx.debug_bounds("pdf-pixels").is_some());
+        cx.read_entity(&workspace, |w, _| w.assert_pdf_fixture(1, true));
+        click(cx, "pdf-next");
+        wait(cx, |cx| cx.debug_bounds("pdf-prev").is_some());
+        cx.read_entity(&workspace, |w, _| w.assert_pdf_fixture(2, true));
+        click(cx, "pdf-prev");
+        wait(cx, |cx| cx.debug_bounds("pdf-next").is_some());
+        cx.read_entity(&workspace, |w, _| w.assert_pdf_fixture(1, true));
+        cx.simulate_keystrokes("ctrl-s ctrl-w");
+        cx.run_until_parked();
+        cx.read_entity(&workspace, |w, _| assert_eq!(w.page_ids().count(), 1));
+    }
+    #[cfg(target_os = "macos")]
+    {
+        // Reject truncated or stale listing data before the PDF decoder.
+        cx.update(|_, cx| panel.update(cx, |p, _| p.files.entries[0].size += 1));
+        double_click(cx, "files-row-0");
+        wait(cx, |cx| {
+            cx.read_entity(&workspace, |w, _| {
+                w.notice
+                    .as_ref()
+                    .is_some_and(|n| n.contains("Remote PDF size changed"))
+            })
         });
         cx.read_entity(&workspace, |w, _| assert_eq!(w.page_ids().count(), 1));
-    };
-    double_click(cx, "files-row-0");
-    rejected(cx);
-    click(cx, "files-row-0"); // clear the previous notice
-    click(cx, "Open in tab");
-    rejected(cx);
-
+        // Dismiss the notice covering the bottom action row.
+        cx.simulate_click(gpui::point(px(600.), px(765.)), Default::default());
+        cx.run_until_parked();
+        cx.read_entity(&workspace, |w, _| assert!(w.notice.is_none()));
+        assert_eq!(fixture.sftp_counts(), original_counts);
+        assert_eq!(fixture.auth.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
     click(cx, "files-row-1");
     click(cx, "Edit");
     click(cx, "Back to files");

@@ -134,7 +134,7 @@ impl Workspace {
         &mut self,
         panel: Entity<Panels>,
         session_id: String,
-        path: String,
+        entry: vibeshell_native_core::SftpEntry,
         queue: Sftp,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -158,6 +158,7 @@ impl Workspace {
         {
             return;
         }
+        let path = entry.path;
         let Target::Saved(profile) = &session.target else {
             if queue.is_local() {
                 self.load_documents(Some(vec![PathBuf::from(path)]), window, cx);
@@ -188,6 +189,14 @@ impl Workspace {
             self.activate(tab.id, window, cx);
             return;
         }
+        #[cfg(target_os = "macos")]
+        if kind == FileKind::Pdf
+            && !(1..=crate::panels::paths::MAX_EDIT_BYTES as u64).contains(&entry.size)
+        {
+            self.notice = Some("Remote PDF size unavailable or outside the 1 MiB limit.".into());
+            cx.notify();
+            return;
+        }
         let rx = match remote.queue.request(Command::Read(remote.path.clone())) {
             Ok(rx) => rx,
             Err(message) => {
@@ -201,6 +210,12 @@ impl Workspace {
             // Only decode the bytes returned by this session. The remote path
             // supplies a display name/extension; it is never opened locally.
             let result = match response(rx, None, cx).await {
+                #[cfg(target_os = "macos")]
+                Ok(Response::Data(bytes))
+                    if kind == FileKind::Pdf && bytes.len() as u64 != entry.size =>
+                {
+                    Err("Remote PDF size changed. Refresh Files and try again.".into())
+                }
                 Ok(Response::Data(bytes))
                     if bytes.len() <= crate::panels::paths::MAX_EDIT_BYTES =>
                 {

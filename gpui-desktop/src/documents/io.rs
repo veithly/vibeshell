@@ -67,6 +67,8 @@ pub(super) fn load(paths: Vec<PathBuf>, mut open: Vec<PathBuf>, used: usize) -> 
     let mut skipped = paths.len().saturating_sub(MAX_TABS);
     let mut bytes = used;
     let mut error = None;
+    #[cfg(target_os = "macos")]
+    let mut pdf_attempts = 0;
     for requested in paths.into_iter().take(MAX_TABS) {
         let result = canonical(&requested).and_then(|path| {
             let requested_kind = FileKind::for_path(&requested);
@@ -85,7 +87,22 @@ pub(super) fn load(paths: Vec<PathBuf>, mut open: Vec<PathBuf>, used: usize) -> 
             if open.len() >= MAX_TABS || bytes >= BATCH_LIMIT {
                 return Err("Close some documents first (128 tabs, 32 MiB total).".into());
             }
-            let loaded = preview::from_bytes(&path, read_bytes(&path, preview::INPUT_LIMIT)?)?;
+            let limit = preview::INPUT_LIMIT;
+            #[cfg(target_os = "macos")]
+            let limit = if kind == FileKind::Pdf {
+                // Limit worker starts even for batches of malformed inputs.
+                if pdf_attempts >= 4 {
+                    return Err("Open at most four PDFs at a time.".into());
+                }
+                if bytes + super::pdf_worker::PAGE_BUDGET > BATCH_LIMIT {
+                    return Err("Close some files to make room for a PDF page.".into());
+                }
+                pdf_attempts += 1;
+                super::pdf_worker::INPUT_LIMIT
+            } else {
+                limit
+            };
+            let loaded = preview::from_bytes(&path, read_bytes(&path, limit)?)?;
             let size = loaded.text.len() + loaded.preview.memory();
             if bytes + size > BATCH_LIMIT {
                 return Err("Close some documents first (32 MiB total).".into());
@@ -190,6 +207,24 @@ mod tests {
             std::os::unix::fs::symlink(&svg, &alias).unwrap();
             assert!(load(vec![alias], vec![], 0).files.is_empty());
         }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn pdf_limits_include_source_and_future_page_sizes() {
+        use crate::documents::pdf_worker::{FIXTURE, INPUT_LIMIT, PAGE_BUDGET};
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("large.pdf");
+        File::create(&path)
+            .unwrap()
+            .set_len(INPUT_LIMIT as u64 + 1)
+            .unwrap();
+        let batch = load(vec![path.clone()], vec![], 0);
+        assert!(batch.files.is_empty() && batch.error.unwrap().contains("size limit"));
+        fs::write(&path, FIXTURE).unwrap();
+        let used = BATCH_LIMIT - PAGE_BUDGET - FIXTURE.len();
+        assert_eq!(load(vec![path.clone()], vec![], used).files.len(), 1);
+        assert!(load(vec![path], vec![], used + 1).files.is_empty());
     }
 
     #[test]
