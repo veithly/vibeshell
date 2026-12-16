@@ -48,6 +48,7 @@
         "args": [
           "-c",
           "tr \"\\0\" \" \" < /proc/$1/cmdline; echo; printf \"cwd: \"; readlink /proc/$1/cwd 2>/dev/null || echo -; printf \"exe: \"; readlink /proc/$1/exe 2>/dev/null || echo -",
+          "vibeshell",
           "{{input.pid}}"
         ],
         "inputs": [

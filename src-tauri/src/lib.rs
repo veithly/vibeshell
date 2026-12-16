@@ -15,6 +15,7 @@ pub mod platform;
 pub mod plugins;
 pub mod remote_tools;
 pub mod replay;
+pub mod services;
 pub mod session;
 pub mod sftp;
 pub mod ssh;

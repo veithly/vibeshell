@@ -30,7 +30,28 @@ pub struct SessionInfo {
     pub clients: usize,
 }
 
+/// Non-secret routing identity from the profile actually used by a connected
+/// session, not a mutable profile lookup when a document is later recovered.
+/// Never part of SessionInfo, IPC, or workspace autosave.
+#[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct DocumentEndpoint {
+    pub profile_id: String,
+    pub host: String,
+    pub port: u16,
+    pub username: String,
+    pub jump_host_id: Option<String>,
+    pub teleport_proxy: Option<String>,
+}
+
 pub struct Session {
+    pub(crate) document_endpoint: Option<DocumentEndpoint>,
+    // GPUI pins the exact reviewed direct/jump route once authenticated.
+    #[allow(
+        dead_code,
+        reason = "Only GPUI reads this shared field to reconcile SFTP saves"
+    )]
+    pub(crate) document_route_revision: std::sync::OnceLock<[u8; 32]>,
     pub container: Option<super::container::ContainerContext>,
     teleport_target: Mutex<Option<crate::teleport::TeleportTarget>>,
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
@@ -73,6 +94,8 @@ impl Session {
         output_tx: broadcast::Sender<Vec<u8>>,
     ) -> Self {
         Self {
+            document_endpoint: None,
+            document_route_revision: std::sync::OnceLock::new(),
             container: None,
             teleport_target: Mutex::new(None),
             #[cfg(not(any(target_os = "android", target_os = "ios")))]
@@ -91,6 +114,36 @@ impl Session {
             client_count: Arc::new(RwLock::new(0)),
             last_activity: Arc::new(RwLock::new(Instant::now())),
         }
+    }
+
+    pub(super) fn for_profile(
+        server: &crate::storage::Server,
+        input_tx: mpsc::Sender<Vec<u8>>,
+        output_tx: broadcast::Sender<Vec<u8>>,
+    ) -> Self {
+        let mut session = Self::new(server.id.clone(), server.name.clone(), input_tx, output_tx);
+        if !server.id.is_empty()
+            && !server.host.is_empty()
+            && !server.username.is_empty()
+            && (!server.is_teleport()
+                || server
+                    .teleport_proxy
+                    .as_ref()
+                    .is_some_and(|p| !p.is_empty()))
+        {
+            session.document_endpoint = Some(DocumentEndpoint {
+                profile_id: server.id.clone(),
+                host: server.host.clone(),
+                port: server.port,
+                username: server.username.clone(),
+                jump_host_id: server.jump_host_id.clone(),
+                teleport_proxy: server
+                    .is_teleport()
+                    .then(|| server.teleport_proxy.clone())
+                    .flatten(),
+            });
+        }
+        session
     }
 
     pub fn subscribe_cli_typing(&self) -> broadcast::Receiver<String> {

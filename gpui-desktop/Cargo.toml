@@ -1,0 +1,47 @@
+[workspace]
+resolver = "2"
+
+[package]
+name = "vibeshell-gpui"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.100"
+license = "GPL-3.0-only"
+publish = false
+description = "VibeShell native desktop workspace"
+
+[dependencies]
+gpui = "=0.3.0"
+gpui_platform = { version = "=0.3.0", features = ["font-kit", "wayland", "x11"] }
+vt100 = "=0.16.2"
+gpui-base = "=1.0.0"
+vibeshell-native-core = { path = "native-core" }
+directories = "5"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tempfile = "3.24"
+# Already in the render stack. Explicit list limits the formats used for previews.
+image = { version = "=0.25.10", default-features = false, features = ["png", "jpeg", "gif", "webp", "bmp"] }
+flate2 = { version = "=1.1.11", default-features = false, features = ["rust_backend"] }
+
+[features]
+# Preview until Windows native desk and packaged QA are complete.
+windows-pdf = ["dep:windows"]
+ui-tests = ["gpui/test-support", "gpui_platform/test-support", "vibeshell-native-core/loopback-fixture"]
+
+[target.'cfg(windows)'.dependencies]
+# Already locked through GPUI. Avoid legacy acrylic during Win10 titlebar drags.
+windows-version = "=0.1.7"
+windows = { version = "=0.62.2", optional = true, features = [
+    "Data_Pdf", "Foundation", "Graphics_Imaging", "Storage_Streams", "UI",
+    "Win32_Foundation", "Win32_Security", "Win32_System_JobObjects",
+    "Win32_System_SystemInformation", "Win32_System_Threading", "Win32_System_WinRT",
+] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+# Already locked through GPUI. Quartz rasterizes one page per bounded worker.
+objc2-core-foundation = { version = "=0.3.2", default-features = false, features = ["std", "CFData", "CFCGTypes"] }
+objc2-core-graphics = { version = "=0.3.2", default-features = false, features = [
+    "std", "CGBitmapContext", "CGColorSpace", "CGContext", "CGDataProvider",
+    "CGImage", "CGPDFDocument", "CGPDFPage",
+] }

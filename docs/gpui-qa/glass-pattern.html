@@ -1,0 +1,15 @@
+<!doctype html>
+<meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'">
+<title>QA only: stationary split, reversing every ten seconds</title>
+<style>
+  /* Put the foreground QA window over the middle of this local page. */
+  html {
+    height: 100%;
+    background: linear-gradient(to right, rgb(32 32 32) 50%, rgb(224 224 224) 50%);
+    animation: reverse-edge 20s steps(1, end) infinite;
+  }
+  @keyframes reverse-edge {
+    50% { background: linear-gradient(to right, rgb(224 224 224) 50%, rgb(32 32 32) 50%); }
+  }
+</style>

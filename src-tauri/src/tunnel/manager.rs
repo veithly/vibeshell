@@ -73,7 +73,21 @@ impl TunnelManager {
         &self,
         session_id: &str,
         ssh_client: SshClient,
+        config: TunnelConfig,
+    ) -> Result<TunnelInfo> {
+        self.create_tunnel_with_route(session_id, ssh_client, config, None)
+            .await
+    }
+
+    /// The native desktop uses isolated profiles. Its task-local network route
+    /// does not propagate into spawned reverse-forward workers. Traditional
+    /// callers keep the process-wide per-connection route lookup.
+    pub(crate) async fn create_tunnel_with_route(
+        &self,
+        session_id: &str,
+        ssh_client: SshClient,
         mut config: TunnelConfig,
+        route: Option<crate::network::Route>,
     ) -> Result<TunnelInfo> {
         let _creation = self.creation_lock.lock().await;
         ensure!(ssh_client.is_connected().await, "SSH session not connected");
@@ -135,7 +149,7 @@ impl TunnelManager {
                 TunnelStatsInner::Remote(s) => {
                     remote_forward::run_remote_forward(
                         ssh_handle,
-                        (c.local_host, c.local_port),
+                        (c.local_host, c.local_port, route),
                         (
                             c.remote_host.unwrap_or_else(|| "127.0.0.1".into()),
                             c.remote_port.unwrap_or(0),

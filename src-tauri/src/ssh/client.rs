@@ -9,6 +9,23 @@ use tokio::sync::{mpsc, Mutex};
 
 use super::fingerprint::{evaluate_host_key, HostKeyCheck, HostKeyRejection};
 
+/// Typed failure used by native approval UIs. Preserve the legacy wire error
+/// text but never parse that text, or server-controlled errors, as a challenge.
+#[derive(Debug)]
+pub struct HostKeyError {
+    pub host: String,
+    pub port: u16,
+    pub rejection: HostKeyRejection,
+}
+
+impl std::fmt::Display for HostKeyError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.rejection.error_message(&self.host, self.port))
+    }
+}
+
+impl std::error::Error for HostKeyError {}
+
 /// Captured server key information from the SSH handshake
 #[derive(Debug, Clone)]
 pub struct ServerKeyInfo {
@@ -354,7 +371,12 @@ impl SshClient {
             .as_ref()
             .map(|check| (check.host(), check.port()))
             .unwrap_or((host, port));
-        anyhow!(rejection.error_message(host, port))
+        HostKeyError {
+            host: host.to_owned(),
+            port,
+            rejection: rejection.clone(),
+        }
+        .into()
     }
 
     /// Peek (without consuming) the recorded host-key rejection.
@@ -784,9 +806,9 @@ impl SshClient {
         Ok(())
     }
 
-    /// Open an SFTP subsystem session on a new channel.
-    /// Returns an `SftpSession` that can be used for file operations.
-    pub async fn open_sftp_session(&self) -> Result<SftpSession> {
+    /// One subsystem channel on this existing authenticated transport. Both
+    /// the high-level wrapper and extension-aware save share this handshake.
+    pub(crate) async fn open_sftp_channel(&self) -> Result<Channel<client::Msg>> {
         info!("[SSH] Opening SFTP subsystem channel...");
 
         let mut channel = self
@@ -802,6 +824,13 @@ impl SshClient {
         info!("[SSH] SFTP subsystem requested, initializing session...");
 
         Self::channel_accepted(&mut channel, "SFTP subsystem").await?;
+        Ok(channel)
+    }
+
+    /// Open an SFTP subsystem session on a new channel.
+    /// Returns an `SftpSession` that can be used for file operations.
+    pub async fn open_sftp_session(&self) -> Result<SftpSession> {
+        let channel = self.open_sftp_channel().await?;
         let sftp = tokio::time::timeout(
             Duration::from_secs(15),
             SftpSession::new(channel.into_stream()),

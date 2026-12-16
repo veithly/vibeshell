@@ -7,6 +7,41 @@ use ring::rand::{SecureRandom, SystemRandom};
 const NONCE_LEN: usize = 12;
 const KEY_LEN: usize = 32;
 
+/// Most callers keep the existing device-global key. Experimental clients
+/// using a separate database can opt into a distinct, lazy, per-profile key.
+/// A failure to load an isolated key must never fall back to the default key.
+#[derive(Clone, Default)]
+pub(crate) struct CredentialScope(Option<std::sync::Arc<ProfileKey>>);
+
+struct ProfileKey {
+    root: std::path::PathBuf,
+    key: std::sync::OnceLock<Crypto>,
+}
+
+impl CredentialScope {
+    pub fn isolated(root: std::path::PathBuf) -> Self {
+        Self(Some(std::sync::Arc::new(ProfileKey {
+            root,
+            key: Default::default(),
+        })))
+    }
+
+    pub fn get(&self) -> Result<&Crypto> {
+        let Some(profile) = &self.0 else {
+            return Crypto::device();
+        };
+        if let Some(key) = profile.key.get() {
+            return Ok(key);
+        }
+        let key = Crypto::from_key_files(&profile.root, "ssh_credentials")?;
+        let _ = profile.key.set(key);
+        profile
+            .key
+            .get()
+            .context("Profile crypto failed to initialize")
+    }
+}
+
 pub struct Crypto {
     key: LessSafeKey,
 }
@@ -115,6 +150,11 @@ impl Crypto {
             .ok_or_else(|| anyhow!("Device crypto failed to initialize"))
     }
 
+    /// Local GPUI draft recovery uses separate keys, never SSH credentials.
+    pub fn for_document_drafts(directory: &std::path::Path) -> Result<Self> {
+        Self::from_key_files(directory, "file_drafts")
+    }
+
     /// Shared loader; SSH and database passwords retain independent legacy keys.
     pub(crate) fn from_device_key_files(prefix: &str) -> Result<Self> {
         let dirs = directories::ProjectDirs::from("com", "vibeshell", "VibeShell")
@@ -123,6 +163,14 @@ impl Crypto {
     }
 
     fn from_key_files(app_dir: &std::path::Path, prefix: &str) -> Result<Self> {
+        Self::from_profile_key_files(app_dir, prefix, true)
+    }
+
+    pub(crate) fn from_profile_key_files(
+        app_dir: &std::path::Path,
+        prefix: &str,
+        allow_create: bool,
+    ) -> Result<Self> {
         use std::fs::OpenOptions;
         use std::io::{ErrorKind, Write};
 
@@ -146,7 +194,8 @@ impl Crypto {
         ) {
             (Ok(key), Ok(salt)) => (key, salt),
             (Err(key_error), Err(salt_error))
-                if key_error.kind() == ErrorKind::NotFound
+                if allow_create
+                    && key_error.kind() == ErrorKind::NotFound
                     && salt_error.kind() == ErrorKind::NotFound =>
             {
                 let mut bytes = [0u8; KEY_LEN];

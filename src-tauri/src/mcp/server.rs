@@ -620,7 +620,7 @@ async fn execute_tool(state: &McpState, name: &str, args: &Value) -> Result<Stri
                 };
                 let mut arguments = args.clone();
                 arguments[field] = json!(session.id);
-                match crate::commands::session::ipc_send(crate::ipc::IpcMessage::McpSessionCall {
+                match crate::services::session::ipc_send(crate::ipc::IpcMessage::McpSessionCall {
                     tool: name.into(),
                     arguments: arguments.into(),
                 })
@@ -906,7 +906,7 @@ fn owner_tool(name: &str) -> bool {
 }
 
 async fn owner_sessions() -> Result<Vec<crate::ipc::IpcSessionInfo>, String> {
-    match crate::commands::session::ipc_send(crate::ipc::IpcMessage::ListSessions).await? {
+    match crate::services::session::ipc_send(crate::ipc::IpcMessage::ListSessions).await? {
         crate::ipc::IpcMessage::SessionList { sessions } => Ok(sessions),
         crate::ipc::IpcMessage::Error { message } => Err(message),
         _ => Err("Cannot list sessions from their owner".into()),

@@ -10,6 +10,14 @@ use crate::ssh::{FingerprintStore, HostKeyCheck, PtyConfig, SshClient};
 use crate::storage::{Database, Server};
 use crate::teleport::TeleportTarget;
 
+/// Restoring a layout is not consent to run a saved command. This is a
+/// per-connection choice, never a persisted edit to the server profile.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PostLogin {
+    RunConfigured,
+    Skip,
+}
+
 /// Credentials for SSH authentication
 #[derive(Debug, Clone)]
 pub enum SshCredential {
@@ -305,6 +313,16 @@ impl SessionManager {
         server_name: &str,
         pty: Option<PtyConfig>,
     ) -> Result<Arc<Session>> {
+        self.create_saved_with_policy(server_name, pty, PostLogin::RunConfigured)
+            .await
+    }
+
+    pub async fn create_saved_with_policy(
+        &self,
+        server_name: &str,
+        pty: Option<PtyConfig>,
+        post_login: PostLogin,
+    ) -> Result<Arc<Session>> {
         let credential = if self.is_teleport_server(server_name)? {
             SshCredential::Password(String::new())
         } else {
@@ -312,7 +330,7 @@ impl SessionManager {
                 .ok_or_else(|| anyhow!("No saved credentials for server '{server_name}'. Save credentials in VibeShell before connecting"))?;
             SshCredential::from_stored(stored)?
         };
-        self.create_with_credentials(server_name, credential, pty)
+        self.connect_with_policy(server_name, credential, pty, post_login)
             .await
     }
 
@@ -643,6 +661,22 @@ impl SessionManager {
         credential: SshCredential,
         pty_config: Option<PtyConfig>,
     ) -> Result<Arc<Session>> {
+        self.connect_with_policy(
+            server_name,
+            credential,
+            pty_config,
+            PostLogin::RunConfigured,
+        )
+        .await
+    }
+
+    async fn connect_with_policy(
+        &self,
+        server_name: &str,
+        credential: SshCredential,
+        pty_config: Option<PtyConfig>,
+        post_login: PostLogin,
+    ) -> Result<Arc<Session>> {
         info!(
             "[SessionManager] Creating session for server '{}'",
             server_name
@@ -655,6 +689,56 @@ impl SessionManager {
                 error!("[SessionManager] Server not found: {}", server_name);
                 anyhow!("Server not found: {}", server_name)
             })?;
+        let jump = if let Some(jump_id) = server
+            .jump_host_id
+            .as_ref()
+            .filter(|_| !server.is_teleport())
+        {
+            let jump_server = self.database.server_get(jump_id)?.ok_or_else(|| {
+                error!("[SessionManager] Jump host server not found: {}", jump_id);
+                anyhow!("Jump host server not found: {}", jump_id)
+            })?;
+            if jump_server.is_teleport() {
+                anyhow::bail!("A Teleport profile cannot be used as a raw SSH jump host");
+            }
+
+            // Get saved credentials for jump host
+            let jump_cred = self
+                .database
+                .credential_get(&jump_server.name)?
+                .ok_or_else(|| {
+                    error!(
+                        "[SessionManager] No saved credentials for jump host '{}'",
+                        jump_server.name
+                    );
+                    anyhow!(
+                        "No saved credentials for jump host '{}'. Please save credentials first.",
+                        jump_server.name
+                    )
+                })?;
+
+            Some((jump_server, jump_cred))
+        } else {
+            None
+        };
+        self.connect_resolved(server, credential, jump, pty_config, post_login)
+            .await
+    }
+
+    /// Connect only the resolved records. In particular, do not re-resolve a
+    /// reviewed profile by a mutable name after its credentials are loaded.
+    pub(crate) async fn connect_resolved(
+        &self,
+        mut server: Server,
+        credential: SshCredential,
+        jump: Option<(Server, crate::storage::database::Credential)>,
+        pty_config: Option<PtyConfig>,
+        post_login: PostLogin,
+    ) -> Result<Arc<Session>> {
+        // Apply before branching into Teleport or SSH (including ProxyJump).
+        if post_login == PostLogin::Skip {
+            server.post_login_command = None;
+        }
 
         info!(
             "[SessionManager] Found server: {}@{}:{}",
@@ -673,50 +757,23 @@ impl SessionManager {
         let (ssh_output_tx, mut ssh_output_rx) = tokio::sync::mpsc::channel::<Vec<u8>>(256);
 
         // Create the session
-        let session = Arc::new(Session::new(
-            server.id.clone(),
-            server.name.clone(),
-            input_tx,
-            output_tx.clone(),
-        ));
+        let session = Arc::new(Session::for_profile(&server, input_tx, output_tx.clone()));
 
         info!("[SessionManager] Session created with ID: {}", session.id);
 
         // === Jump Host Support ===
-        // If server has a jump_host_id, we connect through the jump host first
-        if let Some(ref jump_id) = server.jump_host_id {
-            info!(
-                "[SessionManager] Server has jump host configured: {}",
-                jump_id
-            );
-
-            let jump_server = self.database.server_get(jump_id)?.ok_or_else(|| {
-                error!("[SessionManager] Jump host server not found: {}", jump_id);
-                anyhow!("Jump host server not found: {}", jump_id)
-            })?;
+        anyhow::ensure!(
+            server.jump_host_id.as_deref() == jump.as_ref().map(|(s, _)| s.id.as_str()),
+            "Missing or mismatched SSH jump host"
+        );
+        if let Some((jump_server, jump_cred)) = jump {
             if jump_server.is_teleport() {
                 anyhow::bail!("A Teleport profile cannot be used as a raw SSH jump host");
             }
-
             info!(
                 "[SessionManager] Jump host: {}@{}:{}",
                 jump_server.username, jump_server.host, jump_server.port
             );
-
-            // Get saved credentials for jump host
-            let jump_cred = self
-                .database
-                .credential_get(&jump_server.name)?
-                .ok_or_else(|| {
-                    error!(
-                        "[SessionManager] No saved credentials for jump host '{}'",
-                        jump_server.name
-                    );
-                    anyhow!(
-                        "No saved credentials for jump host '{}'. Please save credentials first.",
-                        jump_server.name
-                    )
-                })?;
 
             // Create a separate SSH client for the jump host (with a dummy output channel)
             let (jump_output_tx, _jump_output_rx) = tokio::sync::mpsc::channel::<Vec<u8>>(16);
@@ -985,12 +1042,7 @@ impl SessionManager {
     ) -> Result<Arc<Session>> {
         let (input_tx, mut input_rx) = tokio::sync::mpsc::channel::<Vec<u8>>(256);
         let (output_tx, _) = tokio::sync::broadcast::channel::<Vec<u8>>(256);
-        let session = Arc::new(Session::new(
-            server.id.clone(),
-            server.name.clone(),
-            input_tx,
-            output_tx,
-        ));
+        let session = Arc::new(Session::for_profile(&server, input_tx, output_tx));
 
         self.attach_teleport(&session, &server, pty_config).await?;
 
@@ -1037,7 +1089,7 @@ impl SessionManager {
         #[cfg(not(any(target_os = "android", target_os = "ios")))]
         {
             let target = TeleportTarget::from_server(server)?;
-            crate::commands::server::validate_transport(server).map_err(|e| anyhow!(e))?;
+            crate::services::server::validate_transport(server).map_err(|e| anyhow!(e))?;
             let cols = pty_config.as_ref().map(|config| config.cols).unwrap_or(80);
             let rows = pty_config.as_ref().map(|config| config.rows).unwrap_or(24);
             let (output_tx, mut output_rx) = tokio::sync::mpsc::channel::<Vec<u8>>(256);

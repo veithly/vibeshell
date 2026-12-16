@@ -1,0 +1,34 @@
+{
+  "schemaVersion": 1,
+  "id": "qa.echo",
+  "name": "QA Echo",
+  "description": "Synthetic SSH-only typed inputs. Use only on a disposable loopback fixture.",
+  "version": "1.0.0",
+  "author": "VibeShell QA",
+  "category": "testing",
+  "icon": "terminal",
+  "sessionTypes": ["ssh"],
+  "permissions": ["remote_exec"],
+  "entry": {
+    "type": "commands",
+    "actions": [
+      {
+        "id": "echo",
+        "name": "Echo typed fields",
+        "description": "Format four inert fields in a single row without changing state.",
+        "program": "printf",
+        "args": ["%s\\t%s\\t%s\\t%s\\n", "{{input.tag}}", "{{input.count}}", "{{input.flag}}", "{{input.role}}"],
+        "inputs": [
+          { "id": "tag", "label": "Tag", "kind": "text", "required": true },
+          { "id": "count", "label": "Count", "kind": "integer", "required": true },
+          { "id": "flag", "label": "Flag", "kind": "boolean", "required": true },
+          { "id": "role", "label": "Role", "kind": "select", "options": ["alpha", "beta"], "required": true }
+        ],
+        "requiresConfirmation": true,
+        "elevate": false,
+        "allowSudo": false,
+        "output": { "kind": "table", "columns": ["Tag", "Count", "Flag", "Role"], "delimiter": "\t" }
+      }
+    ]
+  }
+}

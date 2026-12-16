@@ -5,9 +5,10 @@
 //! SSH sessions use the real SFTP protocol via russh-sftp.
 //! Local shell sessions use direct filesystem operations.
 
+pub use crate::services::sftp::{SftpEntry, SftpFileContent};
 use log::{debug, info};
 use russh_sftp::client::SftpSession;
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 use std::collections::HashMap;
 use std::io::Read as _;
 use std::path::{Path, PathBuf};
@@ -117,22 +118,6 @@ pub struct SftpReadFileRequest {
     pub as_binary: Option<bool>,
 }
 
-/// Response for file content read
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct SftpFileContent {
-    /// File content (plain text or base64 encoded for binary)
-    pub content: String,
-    /// Whether the content is base64 encoded
-    pub is_binary: bool,
-    /// File size in bytes
-    pub size: u64,
-    /// Whether the content was truncated due to size limit
-    pub truncated: bool,
-    /// MIME type hint based on extension
-    pub mime_type: String,
-}
-
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SftpWriteFileRequest {
@@ -227,18 +212,6 @@ fn ensure_native_path_transfer_supported() -> Result<(), String> {
     } else {
         Ok(())
     }
-}
-
-/// SFTP entry returned to the frontend
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct SftpEntry {
-    pub name: String,
-    pub path: String,
-    pub is_directory: bool,
-    pub size: u64,
-    pub modified_at: i64,
-    pub permissions: String,
 }
 
 // ==================== Helper Functions ====================

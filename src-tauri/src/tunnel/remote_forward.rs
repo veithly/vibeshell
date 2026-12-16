@@ -37,7 +37,7 @@ impl Drop for Registration {
 
 pub(crate) async fn run_remote_forward(
     ssh_handle: Arc<tokio::sync::Mutex<Option<client::Handle<ClientHandler>>>>,
-    (local_host, local_port): (String, u16),
+    (local_host, local_port, profile_route): (String, u16, Option<crate::network::Route>),
     (remote_host, remote_port): (String, u16),
     stats: Arc<RemoteForwardStats>,
     mut shutdown_rx: watch::Receiver<bool>,
@@ -88,11 +88,15 @@ pub(crate) async fn run_remote_forward(
             channel = incoming.recv(), if connections.len() < 256 => {
                 let Some(channel) = channel else { break };
                 let host = local_host.clone();
+                let profile_route = profile_route.clone();
                 let stats = stats.clone();
                 connections.spawn(async move {
                     let _active = ActiveConnection::new(&stats.active_connections);
                     let result = async {
-                        let route = crate::network::Route::current()?;
+                        let route = match profile_route {
+                            Some(route) => route,
+                            None => crate::network::Route::current()?,
+                        };
                         let tcp = tokio::time::timeout(Duration::from_secs(15),
                             crate::network::connect(&route, host.as_str(), local_port))
                             .await.context("Local forward destination timed out")??;

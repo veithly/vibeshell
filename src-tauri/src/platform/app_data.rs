@@ -113,11 +113,9 @@ mod tests {
 
     #[test]
     fn bundle_identifier_matches_tauri_configuration() {
-        let manifest_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-        let raw = fs::read_to_string(manifest_dir.join("tauri.conf.json"))
-            .expect("tauri.conf.json must exist next to the crate manifest");
+        let raw = include_str!("../../tauri.conf.json");
         let config: serde_json::Value =
-            serde_json::from_str(&raw).expect("tauri.conf.json must be valid JSON");
+            serde_json::from_str(raw).expect("tauri.conf.json must be valid JSON");
 
         assert_eq!(
             APP_BUNDLE_IDENTIFIER,

@@ -5,6 +5,7 @@ use std::path::PathBuf;
 use std::sync::Mutex;
 use uuid::Uuid;
 
+use super::crypto::CredentialScope;
 use super::sync::{self, SyncEntityKind};
 use crate::storage::models::{
     AuthType, CommandHistoryEntry, CommandSnippet, ConnectionKind, DatabaseConnection,
@@ -13,6 +14,7 @@ use crate::storage::models::{
 
 pub struct Database {
     pub(super) conn: Mutex<Connection>,
+    pub(crate) credentials: CredentialScope,
 }
 
 fn row_to_database_connection(row: &rusqlite::Row<'_>) -> rusqlite::Result<DatabaseConnection> {
@@ -52,16 +54,46 @@ impl Database {
     }
 
     pub fn new_at(path: impl AsRef<std::path::Path>) -> Result<Self> {
-        let db_path = path.as_ref();
+        Self::open(path.as_ref(), CredentialScope::default(), false)
+    }
 
+    /// New application profile: SSH credentials, proxy secrets and encrypted
+    /// activity records stay with this database, not the legacy device key.
+    pub fn new_isolated_at(path: impl AsRef<std::path::Path>) -> Result<Self> {
+        let db_path = path.as_ref();
+        anyhow::ensure!(
+            db_path.is_absolute(),
+            "An absolute profile path is required"
+        );
+        let root = db_path
+            .parent()
+            .ok_or_else(|| anyhow::anyhow!("Missing profile directory"))?;
+        Self::open(db_path, CredentialScope::isolated(root.to_owned()), true)
+    }
+
+    fn open(
+        db_path: &std::path::Path,
+        credentials: CredentialScope,
+        isolated: bool,
+    ) -> Result<Self> {
         // Ensure parent directory exists
         if let Some(parent) = db_path.parent() {
             std::fs::create_dir_all(parent)?;
         }
 
-        let conn = Connection::open(db_path)?;
+        let conn = if isolated {
+            // Ask supporting VFSes to refuse links at open too. The Windows
+            // VFS does not guarantee this, so keep the entry checks.
+            Connection::open_with_flags(
+                db_path,
+                rusqlite::OpenFlags::default() | rusqlite::OpenFlags::SQLITE_OPEN_NOFOLLOW,
+            )?
+        } else {
+            Connection::open(db_path)?
+        };
         let db = Self {
             conn: Mutex::new(conn),
+            credentials,
         };
         db.init_schema()?;
         Ok(db)
@@ -207,10 +239,10 @@ impl Database {
             let _ = conn.execute(sql, []);
         }
 
-        migrate_session_history(&mut conn)?;
+        migrate_session_history(&self.credentials, &mut conn)?;
         sync::initialize(&mut conn)?;
 
-        migrate_plaintext_credentials(&conn)?;
+        migrate_plaintext_credentials(&self.credentials, &conn)?;
 
         Ok(())
     }
@@ -268,6 +300,38 @@ impl Database {
         }
     }
 
+    /// Inspect a target and its optional jump in a single database snapshot.
+    /// A host-key acceptance additionally reserves the writer slot until the
+    /// reviewed key is persisted, so another window cannot change the route
+    /// between the final identity check and trust. No network I/O in inspect.
+    #[allow(
+        dead_code,
+        reason = "Only GPUI calls this shared helper to review SSH routes"
+    )]
+    pub(crate) fn with_server_route<T>(
+        &self,
+        id: &str,
+        behavior: rusqlite::TransactionBehavior,
+        inspect: impl FnOnce(Server, Option<Server>, &Connection) -> Result<T>,
+    ) -> Result<T> {
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction_with_behavior(behavior)?;
+        let load = |id: &str| -> Result<Server> {
+            tx.query_row("SELECT * FROM servers WHERE id = ?1", [id], |row| {
+                self.row_to_server(row)
+            })
+            .optional()?
+            .ok_or_else(|| {
+                anyhow::anyhow!("Profile or jump host removed. Reopen the SSH launcher.")
+            })
+        };
+        let server = load(id)?;
+        let jump = server.jump_host_id.as_deref().map(load).transpose()?;
+        let value = inspect(server, jump, &tx)?;
+        tx.commit()?;
+        Ok(value)
+    }
+
     /// Get a server by its name
     pub fn server_get_by_name(&self, name: &str) -> Result<Option<Server>> {
         let conn = self.conn.lock().unwrap();
@@ -294,7 +358,20 @@ impl Database {
         group_name: Option<&str>,
         credentials: Option<&CredentialUpdate>,
     ) -> Result<()> {
-        crate::commands::server::validate_transport(target).map_err(anyhow::Error::msg)?;
+        self.insert_profile(target, group_name, credentials, false, None)
+    }
+
+    /// Recheck the selected group's stable identity in the same transaction as
+    /// a user-facing profile insertion. Legacy raw imports can stage references.
+    pub(crate) fn insert_profile(
+        &self,
+        target: &mut Server,
+        group_name: Option<&str>,
+        credentials: Option<&CredentialUpdate>,
+        require_group: bool,
+        expected_jump: Option<&Server>,
+    ) -> Result<()> {
+        crate::services::server::validate_transport(target).map_err(anyhow::Error::msg)?;
         if target.is_teleport() && credentials.is_some() {
             anyhow::bail!("Teleport credentials are managed by tsh login");
         }
@@ -316,7 +393,43 @@ impl Database {
         let tags_json = serde_json::to_string(&server.tags)?;
         let auth_type_str = auth_type_to_string(&server.auth_type);
 
-        let tx = conn.transaction()?;
+        let tx = if expected_jump.is_some() {
+            // Acquire the writer slot before comparing and retain it through
+            // profile/credential/group insertion. Another process cannot
+            // change the referenced route between these operations.
+            conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?
+        } else {
+            conn.transaction()?
+        };
+        if let Some(jump) = expected_jump {
+            anyhow::ensure!(
+                server.jump_host_id.as_deref() == Some(jump.id.as_str()) && !server.is_teleport(),
+                "The reviewed jump host does not match the import."
+            );
+            let current = tx
+                .query_row(
+                    "SELECT * FROM servers
+                 WHERE id=?1 AND name=?2 AND host=?3 AND port=?4 AND username=?5
+                   AND connection_kind='ssh' AND teleport_proxy IS NULL AND jump_host_id IS NULL
+                   AND post_login_command IS NULL AND agent_forwarding=0",
+                    rusqlite::params![jump.id, jump.name, jump.host, jump.port, jump.username],
+                    |row| self.row_to_server(row),
+                )
+                .optional()?;
+            anyhow::ensure!(
+                current.as_ref() == Some(jump),
+                "The destination jump host changed or uses automatic actions. Recheck it before importing."
+            );
+        }
+        if require_group {
+            if let Some(id) = &server.group_id {
+                anyhow::ensure!(
+                    tx.prepare("SELECT 1 FROM groups WHERE id=?1")?
+                        .exists([id])?,
+                    "Selected group no longer exists. Choose it again."
+                );
+            }
+        }
         if let Some(name) = group_name {
             let existing: Option<String> = tx
                 .query_row("SELECT id FROM groups WHERE name = ?1", [name], |row| {
@@ -352,11 +465,13 @@ impl Database {
                     .map_err(|_| anyhow::anyhow!("Private key or passphrase is invalid"))?;
             }
             let id = Uuid::new_v4().to_string();
-            let encrypted = encrypt_credential_value(secret)?;
+            let encrypted = encrypt_credential_value(&self.credentials, secret)?;
             let encrypted_phrase = if auth_type_str == "password" {
                 None
             } else {
-                phrase.map(encrypt_credential_value).transpose()?
+                phrase
+                    .map(|value| encrypt_credential_value(&self.credentials, value))
+                    .transpose()?
             };
             let key_path = if auth_type_str == "password" {
                 None
@@ -415,17 +530,63 @@ impl Database {
         server: &Server,
         update: Option<&CredentialUpdate>,
     ) -> Result<()> {
-        crate::commands::server::validate_transport(server).map_err(anyhow::Error::msg)?;
+        self.server_update_reviewed(server, update, None)
+    }
+
+    /// An editor can stay open while another window changes the same record.
+    /// Compare all reviewed fields under the write transaction, not just a
+    /// second-resolution timestamp, before moving any stored credential.
+    pub fn server_update_reviewed(
+        &self,
+        server: &Server,
+        update: Option<&CredentialUpdate>,
+        reviewed: Option<&Server>,
+    ) -> Result<()> {
+        crate::services::server::validate_transport(server).map_err(anyhow::Error::msg)?;
         if server.is_teleport() && update.is_some() {
             anyhow::bail!("Teleport credentials are managed by tsh login");
         }
         let mut conn = self.conn.lock().unwrap();
 
-        let now = Utc::now().timestamp();
+        let mut now = Utc::now().timestamp();
         let tags_json = serde_json::to_string(&server.tags)?;
         let auth_type_str = auth_type_to_string(&server.auth_type);
 
         let tx = conn.transaction()?;
+        if let Some(expected) = reviewed {
+            let actual = tx
+                .query_row("SELECT * FROM servers WHERE id = ?1", [&server.id], |row| {
+                    self.row_to_server(row)
+                })
+                .optional()?;
+            if actual.as_ref() != Some(expected) {
+                anyhow::bail!("Profile changed since opening. Close and reopen the editor.");
+            }
+            // Also distinguish two credential-only edits in the same second.
+            now = now.max(expected.updated_at.saturating_add(1));
+            let exists = |sql: &str, arg: [&String; 1]| tx.prepare(sql)?.exists(arg);
+            if let Some(group) = &server.group_id {
+                if !exists("SELECT 1 FROM groups WHERE id = ?1", [group])? {
+                    anyhow::bail!("Group no longer exists");
+                }
+            }
+            if let Some(jump) = &server.jump_host_id {
+                if jump == &server.id || !exists(
+                    "SELECT 1 FROM servers WHERE id = ?1 AND connection_kind='ssh' AND jump_host_id IS NULL",
+                    [jump],
+                )? || exists("SELECT 1 FROM servers WHERE jump_host_id=?1", [&server.id])? {
+                    anyhow::bail!("Choose a different direct SSH jump host; nested jumps are not supported");
+                }
+            }
+            if server.name != expected.name
+                && exists(
+                    "SELECT 1 FROM server_credentials WHERE server_name=?1",
+                    [&server.name],
+                )?
+            {
+                anyhow::bail!("Another credential already uses that name.");
+            }
+        }
         let (old_name, old_auth, old_transport): (String, String, String) = tx.query_row(
             "SELECT name, auth_type, connection_kind FROM servers WHERE id = ?1",
             [&server.id],
@@ -459,12 +620,12 @@ impl Database {
             };
             let secret = match &update.credential {
                 Some(value) => value.clone(),
-                None => decrypt_credential_value(&old_secret)?,
+                None => decrypt_credential_value(&self.credentials, &old_secret)?,
             };
             let phrase = match &update.passphrase {
                 Some(value) => Some(value.clone()),
                 None => old_phrase
-                    .map(|value| decrypt_credential_value(&value))
+                    .map(|value| decrypt_credential_value(&self.credentials, &value))
                     .transpose()?,
             }
             .filter(|value| !value.is_empty());
@@ -487,13 +648,13 @@ impl Database {
                         .map_err(|_| anyhow::anyhow!("Private key or passphrase is invalid; existing credentials were not changed"))?;
                 }
             }
-            let encrypted = encrypt_credential_value(&secret)?;
+            let encrypted = encrypt_credential_value(&self.credentials, &secret)?;
             let encrypted_phrase = if auth_type_str == "password" {
                 None
             } else {
                 phrase
                     .as_deref()
-                    .map(encrypt_credential_value)
+                    .map(|value| encrypt_credential_value(&self.credentials, value))
                     .transpose()?
             };
             let key_path = if auth_type_str == "password" {
@@ -707,11 +868,11 @@ const CREDENTIAL_ENC_PREFIX: &str = "enc:v1:";
 
 /// Encrypt a credential field for storage. Empty values are stored as-is so
 /// `None`/empty passphrase semantics are preserved.
-fn encrypt_credential_value(value: &str) -> Result<String> {
+fn encrypt_credential_value(scope: &CredentialScope, value: &str) -> Result<String> {
     if value.is_empty() {
         return Ok(String::new());
     }
-    let crypto = crate::storage::crypto::Crypto::device()?;
+    let crypto = scope.get()?;
     Ok(format!(
         "{}{}",
         CREDENTIAL_ENC_PREFIX,
@@ -722,11 +883,11 @@ fn encrypt_credential_value(value: &str) -> Result<String> {
 /// Decrypt a stored credential field. Legacy plaintext values (no version
 /// marker) pass through unchanged. Decryption failure is an error, never a
 /// panic.
-fn decrypt_credential_value(stored: &str) -> Result<String> {
+fn decrypt_credential_value(scope: &CredentialScope, stored: &str) -> Result<String> {
     let Some(encoded) = stored.strip_prefix(CREDENTIAL_ENC_PREFIX) else {
         return Ok(stored.to_string());
     };
-    let crypto = crate::storage::crypto::Crypto::device()?;
+    let crypto = scope.get()?;
     let plaintext = crypto.decrypt_base64(encoded).map_err(|error| {
         log::error!("Failed to decrypt a stored credential: {}", error);
         anyhow::anyhow!("Stored credential could not be decrypted on this device")
@@ -739,7 +900,7 @@ fn decrypt_credential_value(stored: &str) -> Result<String> {
 /// as plaintext. Idempotent — encrypted values carry `CREDENTIAL_ENC_PREFIX`.
 /// Best-effort: if the device key cannot be used, plaintext rows are left in
 /// place (they remain readable) rather than blocking database startup.
-fn migrate_plaintext_credentials(conn: &Connection) -> Result<()> {
+fn migrate_plaintext_credentials(scope: &CredentialScope, conn: &Connection) -> Result<()> {
     conn.execute(
         r#"CREATE TABLE IF NOT EXISTS server_credentials (
                 id TEXT PRIMARY KEY,
@@ -779,7 +940,7 @@ fn migrate_plaintext_credentials(conn: &Connection) -> Result<()> {
         return Ok(());
     }
 
-    if let Err(error) = crate::storage::crypto::Crypto::device() {
+    if let Err(error) = scope.get() {
         log::error!(
             "[Storage] Skipping credential encryption migration (device key unavailable): {}",
             error
@@ -795,7 +956,7 @@ fn migrate_plaintext_credentials(conn: &Connection) -> Result<()> {
             if value.starts_with(CREDENTIAL_ENC_PREFIX) {
                 Ok(value.to_string())
             } else {
-                encrypt_credential_value(value)
+                encrypt_credential_value(scope, value)
             }
         };
         let encrypted: Result<(String, Option<String>)> = (|| {
@@ -835,7 +996,7 @@ pub struct StoredAgentActivity {
     pub event: crate::mcp::server::AgentActivityEvent,
 }
 
-fn migrate_session_history(conn: &mut Connection) -> Result<()> {
+fn migrate_session_history(scope: &CredentialScope, conn: &mut Connection) -> Result<()> {
     use crate::mcp::server::{AgentActivityEvent, AgentActivityStatus};
     let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
     let exists: bool = tx.query_row(
@@ -860,7 +1021,10 @@ fn migrate_session_history(conn: &mut Connection) -> Result<()> {
             };
             tx.execute(
                 "INSERT INTO agent_activity(payload, origin) VALUES (?1,'user')",
-                [encrypt_credential_value(&serde_json::to_string(&event)?)?],
+                [encrypt_credential_value(
+                    scope,
+                    &serde_json::to_string(&event)?,
+                )?],
             )?;
         }
         // Older IPC records did not distinguish desktop forwarding from CLI.
@@ -873,7 +1037,7 @@ fn migrate_session_history(conn: &mut Connection) -> Result<()> {
             let payload: String = row.get(1)?;
             // Leave an unreadable legacy row untouched; a stale key or corrupt
             // audit entry must not prevent the user from opening their servers.
-            let Some(event) = decrypt_credential_value(&payload)
+            let Some(event) = decrypt_credential_value(scope, &payload)
                 .ok()
                 .and_then(|plain| serde_json::from_str::<AgentActivityEvent>(&plain).ok())
             else {
@@ -942,7 +1106,7 @@ impl Database {
         if event.summary.len() > 256 * 1024 {
             anyhow::bail!("Agent command exceeds the 256 KiB audit limit");
         }
-        let payload = encrypt_credential_value(&serde_json::to_string(event)?)?;
+        let payload = encrypt_credential_value(&self.credentials, &serde_json::to_string(event)?)?;
         self.conn.lock().unwrap().execute(
             "INSERT INTO agent_activity (payload, origin) VALUES (?1, ?2)",
             rusqlite::params![payload, origin],
@@ -997,7 +1161,10 @@ impl Database {
                 Ok(StoredAgentActivity {
                     sequence,
                     origin,
-                    event: serde_json::from_str(&decrypt_credential_value(&payload)?)?,
+                    event: serde_json::from_str(&decrypt_credential_value(
+                        &self.credentials,
+                        &payload,
+                    )?)?,
                 })
             })
             .collect()
@@ -1043,8 +1210,10 @@ impl Database {
         // Secrets are encrypted at rest with the device-local key; the
         // `enc:v1:` prefix keeps ciphertext distinguishable from legacy
         // plaintext rows.
-        let stored_credential = encrypt_credential_value(credential)?;
-        let stored_passphrase = passphrase.map(encrypt_credential_value).transpose()?;
+        let stored_credential = encrypt_credential_value(&self.credentials, credential)?;
+        let stored_passphrase = passphrase
+            .map(|value| encrypt_credential_value(&self.credentials, value))
+            .transpose()?;
 
         if let Some(id) = existing {
             // Update existing
@@ -1091,6 +1260,14 @@ impl Database {
             [],
         )?;
 
+        self.credential_get_on(&conn, server_name)
+    }
+
+    pub(crate) fn credential_get_on(
+        &self,
+        conn: &Connection,
+        server_name: &str,
+    ) -> Result<Option<Credential>> {
         let result = conn.query_row(
             "SELECT id, server_name, auth_type, credential, passphrase, key_path, created_at FROM server_credentials WHERE server_name = ?1",
             [server_name],
@@ -1111,9 +1288,9 @@ impl Database {
             Ok((id, server_name, auth_type, credential, passphrase, key_path, created_at)) => {
                 // Decryption failure is surfaced as an error, never a panic.
                 // Legacy plaintext values pass through unchanged.
-                let credential = decrypt_credential_value(&credential)?;
+                let credential = decrypt_credential_value(&self.credentials, &credential)?;
                 let passphrase = passphrase
-                    .map(|value| decrypt_credential_value(&value))
+                    .map(|value| decrypt_credential_value(&self.credentials, &value))
                     .transpose()?;
                 Ok(Some(Credential {
                     id,
@@ -1378,13 +1555,56 @@ impl Database {
         Ok(())
     }
 
+    /// Compare the entire editor snapshot, not just a second-resolution timestamp.
+    /// Also reject deletes and updates after sync or another window changed it.
+    fn check_snippet(tx: &rusqlite::Transaction<'_>, reviewed: &CommandSnippet) -> Result<()> {
+        let matches = tx.query_row(
+            "SELECT name, command, category, description, tags, created_at, updated_at FROM command_snippets WHERE id=?1",
+            [&reviewed.id],
+            |r| {
+                let tags: String = r.get(4)?;
+                Ok(r.get::<_,String>(0)? == reviewed.name &&
+                    r.get::<_,String>(1)? == reviewed.command &&
+                    r.get::<_,String>(2)? == reviewed.category &&
+                    r.get::<_,String>(3)? == reviewed.description &&
+                    serde_json::from_str::<Vec<String>>(&tags).ok().as_ref() == Some(&reviewed.tags) &&
+                    r.get::<_,i64>(5)? == reviewed.created_at &&
+                    r.get::<_,i64>(6)? == reviewed.updated_at)
+            }
+        ).optional()?;
+        if matches != Some(true) {
+            anyhow::bail!("Snippet changed or removed. Refresh and review it again.");
+        }
+        Ok(())
+    }
+
+    pub fn snippet_is_current(&self, reviewed: &CommandSnippet) -> Result<()> {
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction()?;
+        Self::check_snippet(&tx, reviewed)?;
+        tx.commit()?;
+        Ok(())
+    }
+
     /// Update a command snippet
     pub fn snippet_update(&self, snippet: &CommandSnippet) -> Result<()> {
+        self.snippet_update_reviewed(snippet, None)
+    }
+
+    pub fn snippet_update_reviewed(
+        &self,
+        snippet: &CommandSnippet,
+        reviewed: Option<&CommandSnippet>,
+    ) -> Result<()> {
         let mut conn = self.conn.lock().unwrap();
         let now = Utc::now().timestamp();
         let tags_json = serde_json::to_string(&snippet.tags)?;
 
         let tx = conn.transaction()?;
+        if let Some(previous) = reviewed {
+            anyhow::ensure!(previous.id == snippet.id, "Snippet target changed");
+            Self::check_snippet(&tx, previous)?;
+        }
         let changed = tx.execute(
             r#"UPDATE command_snippets SET
                name = ?2, command = ?3, category = ?4, description = ?5, tags = ?6, updated_at = ?7
@@ -1408,8 +1628,20 @@ impl Database {
 
     /// Delete a command snippet
     pub fn snippet_delete(&self, id: &str) -> Result<()> {
+        self.snippet_delete_reviewed(id, None)
+    }
+
+    pub fn snippet_delete_reviewed(
+        &self,
+        id: &str,
+        reviewed: Option<&CommandSnippet>,
+    ) -> Result<()> {
         let mut conn = self.conn.lock().unwrap();
         let tx = conn.transaction()?;
+        if let Some(previous) = reviewed {
+            anyhow::ensure!(previous.id == id, "Snippet target changed");
+            Self::check_snippet(&tx, previous)?;
+        }
         tx.execute("DELETE FROM command_snippets WHERE id = ?1", [id])?;
         sync::record_local_delete(&tx, SyncEntityKind::CommandSnippet, id)?;
         tx.commit()?;
@@ -1765,6 +1997,74 @@ impl Database {
         Ok(())
     }
 
+    /// Isolated desktop callers reject stale edits instead of replacing a
+    /// concurrent update or re-creating a row that another window removed.
+    pub fn database_connection_replace(
+        &self,
+        entry: &DatabaseConnection,
+        revision: Option<i64>,
+    ) -> Result<bool> {
+        let conn = self.conn.lock().unwrap();
+        let count = if let Some(revision) = revision {
+            conn.execute(
+                "UPDATE database_connections SET name=?1, engine=?2, host=?3, port=?4, \
+                 username=?5, password_encrypted=?6, default_database=?7, updated_at=?8 \
+                 WHERE id=?9 AND updated_at=?10",
+                rusqlite::params![
+                    entry.name,
+                    entry.engine,
+                    entry.host,
+                    entry.port,
+                    entry.username,
+                    entry.password_encrypted,
+                    entry.default_database,
+                    entry.updated_at,
+                    entry.id,
+                    revision
+                ],
+            )?
+        } else {
+            conn.execute(
+                "INSERT INTO database_connections (id, name, engine, host, port, username, \
+                 password_encrypted, default_database, created_at, updated_at, last_connected_at) \
+                 VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,NULL) ON CONFLICT(id) DO NOTHING",
+                rusqlite::params![
+                    entry.id,
+                    entry.name,
+                    entry.engine,
+                    entry.host,
+                    entry.port,
+                    entry.username,
+                    entry.password_encrypted,
+                    entry.default_database,
+                    entry.created_at,
+                    entry.updated_at
+                ],
+            )?
+        };
+        Ok(count == 1)
+    }
+
+    pub fn database_connection_delete_if_current(&self, id: &str, revision: i64) -> Result<bool> {
+        let conn = self.conn.lock().unwrap();
+        Ok(conn.execute(
+            "DELETE FROM database_connections WHERE id=?1 AND updated_at=?2",
+            rusqlite::params![id, revision],
+        )? == 1)
+    }
+
+    pub fn database_connection_encrypted_example(&self) -> Result<Option<String>> {
+        let conn = self.conn.lock().unwrap();
+        Ok(conn
+            .query_row(
+                "SELECT password_encrypted FROM database_connections \
+             WHERE length(password_encrypted) > 0 ORDER BY id LIMIT 1",
+                [],
+                |row| row.get(0),
+            )
+            .optional()?)
+    }
+
     pub fn database_connection_touch(&self, id: &str, connected_at: i64) -> Result<()> {
         let conn = self.conn.lock().unwrap();
         conn.execute(
@@ -1912,6 +2212,7 @@ mod tests {
         let conn = Connection::open_in_memory().unwrap();
         let db = Database {
             conn: Mutex::new(conn),
+            credentials: Default::default(),
         };
         db.init_schema().unwrap();
         db
@@ -2033,9 +2334,9 @@ mod tests {
             db.conn.lock().unwrap().execute_batch(&format!(
                 "CREATE TRIGGER injected_failure BEFORE INSERT ON {table} BEGIN SELECT RAISE(ABORT, 'injected failure'); END;"
             )).unwrap();
-            let result = crate::commands::server::add_server_spec(
+            let result = crate::services::server::add_server_spec(
                 &db,
-                crate::commands::server::AddServerSpec {
+                crate::services::server::AddServerSpec {
                     name: "new".into(),
                     host: "host.invalid".into(),
                     port: 22,
@@ -2075,9 +2376,9 @@ mod tests {
             ("sync_outbox", "INSERT"),
         ] {
             let db = test_db();
-            let server = crate::commands::server::add_server_spec(
+            let server = crate::services::server::add_server_spec(
                 &db,
-                crate::commands::server::AddServerSpec {
+                crate::services::server::AddServerSpec {
                     name: "keep".into(),
                     host: "host.invalid".into(),
                     port: 22,
@@ -2524,8 +2825,9 @@ mod tests {
     #[test]
     fn credential_migration_preserves_mixed_ciphertext_and_is_idempotent() {
         let db = test_db();
-        let encrypted_key = encrypt_credential_value("original-key").unwrap();
-        let encrypted_pass = encrypt_credential_value("original-passphrase").unwrap();
+        let encrypted_key = encrypt_credential_value(&db.credentials, "original-key").unwrap();
+        let encrypted_pass =
+            encrypt_credential_value(&db.credentials, "original-passphrase").unwrap();
         for (name, key, pass) in [
             (
                 "encrypted-key",
