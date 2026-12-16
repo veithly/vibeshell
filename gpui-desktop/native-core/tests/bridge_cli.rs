@@ -13,14 +13,7 @@ use vibeshell_native_core::{
 };
 
 fn request(f: &SshFixture, b: &Bridge, input: Option<Value>) -> Child {
-    let mut child = Command::new(env!("CARGO_BIN_EXE_vibeshell-session"))
-        .args([if input.is_some() { "mcp" } else { "read" }, b.link()])
-        .env("VIBESHELL_GPUI_DATA_DIR", f.bridge_test_profile())
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .unwrap();
+    let mut child = companion(f, b, if input.is_some() { "mcp" } else { "read" }, &[]);
     if let Some(input) = input {
         let mut pipe = child.stdin.take().unwrap();
         for call in [
@@ -33,6 +26,17 @@ fn request(f: &SshFixture, b: &Bridge, input: Option<Value>) -> Child {
         }
     }
     child
+}
+fn companion(f: &SshFixture, b: &Bridge, mode: &str, options: &[&str]) -> Child {
+    Command::new(env!("CARGO_BIN_EXE_vibeshell-session"))
+        .args([mode, b.link()])
+        .args(options)
+        .env("VIBESHELL_GPUI_DATA_DIR", f.bridge_test_profile())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap()
 }
 fn pending(b: &Bridge) -> Review {
     let start = Instant::now();
@@ -157,6 +161,94 @@ fn cli_and_mcp_read_only_the_frozen_approved_session() {
         .filter(|e| e.origin.as_deref() == Some("gpui-bridge"))
         .all(|e| !e.event.summary.contains("DO-NOT-SHARE")));
     assert_eq!(f.auth.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+fn cli_limits_source_bytes_without_bypassing_review() {
+    let f = SshFixture::new();
+    let (term, id) = connection(&f);
+    let b = f.backend.share_ssh_excerpt(&id).unwrap();
+    for (mode, options) in [
+        ("read", vec!["--max-bytes"]),
+        ("read", vec!["--max-bytes", "0"]),
+        ("read", vec!["--max-bytes", "4097"]),
+        ("read", vec!["--max-bytes", "+1"]),
+        ("read", vec!["--max-bytes", "1", "--max-bytes", "2"]),
+        ("mcp", vec!["--max-bytes", "2"]),
+    ] {
+        let result = companion(&f, &b, mode, &options)
+            .wait_with_output()
+            .unwrap();
+        assert!(!result.status.success() && result.stdout.is_empty());
+        assert!(b.pending().is_none());
+    }
+    assert!(f.backend.share_history(None).unwrap().0.is_empty());
+    // Only the in-memory echo fixture sees these synthetic bytes.
+    term.send(b"NOT-IN-EXCERPT\x1b!".to_vec()).unwrap();
+    assert!(matches!(next(&term), BackendEvent::Output(_)));
+    let cli = companion(&f, &b, "read", &["--max-bytes", "2"]);
+    let review = pending(&b);
+    assert_eq!(review.source, "cli.session_read");
+    assert_eq!(review.excerpt, "\\u{1b}!");
+    assert!(b.decide(&review.id, true));
+    let output = cli.wait_with_output().unwrap();
+    assert!(output.status.success());
+    assert_eq!(output.stdout, format!("{}\n", review.excerpt).as_bytes());
+    assert!(output.stderr.is_empty());
+
+    let full = companion(&f, &b, "read", &["--max-bytes", "4096"]);
+    let all = pending(&b);
+    assert!(all.excerpt.contains("NOT-IN-EXCERPT"));
+    assert!(b.decide(&all.id, false));
+    let output = full.wait_with_output().unwrap();
+    assert!(!output.status.success() && output.stdout.is_empty());
+
+    let denied = companion(&f, &b, "read", &["--max-bytes", "1"]);
+    let request = pending(&b);
+    assert_eq!(request.excerpt, "!");
+    assert!(!b.decide(&review.id, true));
+    assert!(b.decide(&request.id, false));
+    let output = denied.wait_with_output().unwrap();
+    assert!(!output.status.success() && output.stdout.is_empty());
+    // A split UTF-8 sequence must never expand the requested range to the left.
+    term.send("你X".as_bytes().to_vec()).unwrap();
+    assert!(matches!(next(&term), BackendEvent::Output(_)));
+    let partial = companion(&f, &b, "read", &["--max-bytes", "2"]);
+    let last = pending(&b);
+    assert_eq!(last.excerpt, "�X");
+    assert!(b.decide(&last.id, true));
+    let output = partial.wait_with_output().unwrap();
+    assert!(output.status.success());
+    assert_eq!(output.stdout, "�X\n".as_bytes());
+    assert_eq!(f.auth.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+fn reviewed_history_filters_full_session_ids_across_sparse_pages() {
+    let f = SshFixture::new();
+    let active = "abcdef01-0000-4000-8000-000000000001";
+    let other = "abcdef01-0000-4000-8000-000000000002";
+    let record = |origin: &str, tool: &str, session: &str| {
+        f.backend
+            .database()
+            .record_history_action(origin, tool, session, "PRIVATE", true)
+            .unwrap();
+    };
+    record("gpui-bridge", "cli.session_read", active);
+    record("gpui-bridge", "other", active);
+    record("other", "cli.session_read", active);
+    for _ in 0..40 {
+        record("gpui-bridge", "mcp.session_read", other);
+    }
+    let page = |before| f.backend.share_history_page(Some(active), before).unwrap();
+    let (recent, older) = page(None);
+    assert!(recent.is_empty());
+    assert_eq!(f.backend.share_history(None).unwrap().0.len(), 40);
+    let (history, more) = page(Some(older.unwrap()));
+    assert_eq!(history.len(), 1);
+    assert!(history[0].contains("abcdef01 · CLI · Approved"));
+    assert!(!history[0].contains("PRIVATE"));
+    assert!(more.is_none());
 }
 
 #[test]

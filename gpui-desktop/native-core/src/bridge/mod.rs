@@ -120,29 +120,39 @@ impl Backend {
     /// Never use other operations' summaries (which can include commands)
     /// in this view. Only display typed metadata from our own events.
     pub fn share_history(&self, before: Option<i64>) -> Result<(Vec<String>, Option<i64>), String> {
-        let rows = self
+        self.share_history_page(None, before)
+    }
+
+    /// Filter by full live session ID, never the abbreviated label. Session IDs
+    /// are inside encrypted records; page by the underlying sequence, not by
+    /// matches, so sparse pages stay bounded and can still reach older reviews.
+    pub fn share_history_page(
+        &self,
+        session_id: Option<&str>,
+        before: Option<i64>,
+    ) -> Result<(Vec<String>, Option<i64>), String> {
+        const PAGE: usize = 40;
+        let mut rows = self
             .database()
-            .agent_activity_list(None, before, 40)
+            .agent_activity_list(None, before, PAGE as u32 + 1)
             .map_err(|_| "Cannot read preview history.")?;
-        let next = if rows.len() == 40 {
-            rows.last().map(|r| r.sequence)
-        } else {
-            None
-        };
+        let next = (rows.len() > PAGE).then(|| rows[PAGE - 1].sequence);
+        rows.truncate(PAGE);
         let lines = rows
             .into_iter()
             .filter(|row| row.origin.as_deref() == Some(ORIGIN))
-            .map(|row| {
+            .filter(|row| session_id.is_none() || row.event.session_id.as_deref() == session_id)
+            .filter_map(|row| {
                 let event = row.event;
                 let label = match event.status {
                     AgentActivityStatus::Started => "Requested",
                     AgentActivityStatus::Failed => "Not shared",
                     AgentActivityStatus::Succeeded => "Approved",
                 };
-                let source = if event.tool == "cli.session_read" {
-                    "CLI"
-                } else {
-                    "MCP"
+                let source = match event.tool.as_str() {
+                    "cli.session_read" => "CLI",
+                    "mcp.session_read" => "MCP",
+                    _ => return None,
                 };
                 let when = chrono::DateTime::from_timestamp_millis(event.timestamp)
                     .map(|t| {
@@ -157,7 +167,7 @@ impl Backend {
                     .and_then(|id| Uuid::parse_str(id).ok())
                     .map(|id| id.to_string()[..8].to_owned())
                     .unwrap_or_default();
-                format!("{when}  {session} · {source} · {label}")
+                Some(format!("{when}  {session} · {source} · {label}"))
             })
             .collect();
         Ok((lines, next))

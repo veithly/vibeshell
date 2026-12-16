@@ -14,14 +14,19 @@ pub(super) struct Agent {
     poll: Option<Task<()>>,
     displayed: Option<String>,
     reviewed: Option<String>,
+    profile_history: bool,
     history: Vec<String>,
     more: Option<i64>,
 }
 
 impl Agent {
     fn refresh(&mut self, before: Option<i64>) {
-        if let Some((backend, _)) = &self.target {
-            match backend.share_history(before) {
+        // Never leave another scope's rows or cursor on screen if a refresh fails.
+        self.history.clear();
+        self.more = None;
+        if let Some((backend, id)) = &self.target {
+            let session = (!self.profile_history).then_some(id.as_str());
+            match backend.share_history_page(session, before) {
                 Ok((rows, more)) => {
                     self.history = rows;
                     self.more = more;
@@ -250,9 +255,18 @@ impl Panels {
         if let Some(notice) = &state.notice {
             content = content.child(notice.clone());
         }
+        let (scope, switch) = if state.profile_history {
+            ("Read history · this profile", "Show this session")
+        } else {
+            ("Read history · this session", "Show whole profile")
+        };
         let mut history = row()
             .flex_wrap()
-            .child("Read history · this profile")
+            .child(scope)
+            .child(button(cx, p, switch, |this, _, _| {
+                this.agent.profile_history = !this.agent.profile_history;
+                this.agent.refresh(None);
+            }))
             .child(button(cx, p, "Latest", |this, _, _| {
                 this.agent.refresh(None)
             }));
@@ -336,6 +350,49 @@ mod tests {
         });
         cx.run_until_parked();
         (workspace, cx)
+    }
+
+    #[gpui::test]
+    fn agent_toolbar_history_defaults_to_this_session_and_resets_on_close(cx: &mut TestAppContext) {
+        let fixture = SshFixture::new();
+        let (workspace, cx) = agent_workspace(cx, &fixture);
+        click(cx, "trust-and-connect");
+        fixture
+            .backend
+            .database()
+            .record_history_action(
+                "gpui-bridge",
+                "mcp.session_read",
+                "ccccdddd-0000-4000-8000-000000000002",
+                "PRIVATE",
+                true,
+            )
+            .unwrap();
+        click(cx, "toolbar-Agent review");
+        let panel = cx.read_entity(&workspace, |w, cx| {
+            w.current().unwrap().read(cx).panels.clone()
+        });
+        let current_only = |p: &Panels| {
+            assert!(!p.agent.profile_history);
+            assert!(p.agent.history.is_empty());
+            assert!(!p.has_agent_link());
+        };
+        cx.read_entity(&panel, |p, _| current_only(p));
+        click(cx, "Show whole profile");
+        cx.read_entity(&panel, |p, _| {
+            assert!(p.agent.profile_history);
+            assert_eq!(p.agent.history.len(), 1);
+            assert!(p.agent.history[0].contains("ccccdddd · MCP · Approved"));
+            assert!(!p.agent.history[0].contains("PRIVATE"));
+            assert!(!p.has_agent_link());
+        });
+        click(cx, "Show this session");
+        cx.read_entity(&panel, |p, _| current_only(p));
+        click(cx, "Show whole profile");
+        click(cx, "Close");
+        click(cx, "toolbar-Agent review");
+        cx.read_entity(&panel, |p, _| current_only(p));
+        assert_eq!(fixture.auth.load(Ordering::SeqCst), 1);
     }
 
     #[gpui::test]

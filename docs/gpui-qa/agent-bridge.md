@@ -19,7 +19,11 @@ A normal launch has no companion listener.
    Keep the panel visible. The link ID identifies a private per-session ticket;
    it is not a key. Never give another user or a service the ticket file.
 3. Use **Copy CLI command** to request an excerpt with
-   `vibeshell-session read <link-id>`. For an MCP client, use a stdio server
+   `vibeshell-session read <link-id>`. To request less, append
+   `--max-bytes 256` (decimal, 1 to 4096, default 4096). It limits the tail
+   before escaping; even a one-byte request needs a fresh review. A partial
+   UTF-8 character at the cut can appear as a replacement character.
+   For an MCP client, use a stdio server
    with the full path of this helper as `command` and
    `["mcp", "<link-id>"]` as `args`. The sole tool is `session_read`,
    with optional integer `max_bytes` from 1 to 4096, default 4096. The limit
@@ -32,8 +36,12 @@ A normal launch has no companion listener.
    close the panel to revoke pairing. Moving to another session or a modal,
    hiding the window, or moving the tab between windows also revokes it.
    A fresh link needs new client arguments.
-5. **Latest** and **Older** show review events for the current preview profile.
-   Approved records reflect the decision, not a guarantee the client received
+5. **Latest** and **Older** show review events for this session by default.
+   **Show whole profile** includes other sessions in this preview profile;
+   **Show this session** or reopening Agent review returns to the narrower view.
+   These controls never enable a link. Each page filters up to 40 activity
+   records, so an empty page can still have older reviews. Approved records
+   reflect the decision, not a guarantee the client received
    the reply. The bridge stores metadata only, not the transcript. Existing
    SSH recording preferences and client-side logs are separate.
 

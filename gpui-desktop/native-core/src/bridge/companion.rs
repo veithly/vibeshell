@@ -10,22 +10,43 @@ use std::{
 };
 
 const LIMIT: u64 = 16 * 1024;
+const USAGE: &str =
+    "usage: vibeshell-session read <link-id> [--max-bytes N] | vibeshell-session mcp <link-id>";
 const UNSHARED: &str = "Not shared. Check the active link and review the request in VibeShell.";
 
+enum Mode {
+    Read(usize),
+    Mcp,
+}
+
 pub fn run(args: &[String]) -> Result<()> {
-    let [mode, link] = args else {
-        bail!("usage: vibeshell-session <read|mcp> <link-id>")
+    let [mode, link, options @ ..] = args else {
+        bail!(USAGE)
+    };
+    // Reject malformed requests before opening a ticket or prompting the owner.
+    let mode = match (mode.as_str(), options) {
+        ("read", []) => Mode::Read(MAX_READ),
+        ("read", [flag, value]) if flag == "--max-bytes" => {
+            let n = value
+                .parse::<usize>()
+                .ok()
+                .filter(|n| (1..=MAX_READ).contains(n) && value.bytes().all(|b| b.is_ascii_digit()))
+                .ok_or_else(|| anyhow::anyhow!("Expected --max-bytes 1..={MAX_READ}"))?;
+            Mode::Read(n)
+        }
+        ("mcp", []) => Mode::Mcp,
+        _ => bail!(USAGE),
     };
     let root = Backend::data_dir().map_err(|_| anyhow::anyhow!("Preview profile unavailable"))?;
     let rt = crate::backend::runtime().map_err(|_| anyhow::anyhow!("Runtime unavailable"))?;
-    match mode.as_str() {
-        "read" => {
+    match mode {
+        Mode::Read(limit) => {
             let result = rt
-                .block_on(transport::read(&root, link, false, MAX_READ))
+                .block_on(transport::read(&root, link, false, limit))
                 .map_err(|_| anyhow::anyhow!(UNSHARED))?;
             writeln!(std::io::stdout().lock(), "{result}")?;
         }
-        "mcp" => {
+        Mode::Mcp => {
             let mut input = std::io::stdin().lock();
             let mut output = std::io::stdout().lock();
             loop {
@@ -46,7 +67,6 @@ pub fn run(args: &[String]) -> Result<()> {
                 }
             }
         }
-        _ => bail!("Use read or mcp with a preview link."),
     }
     Ok(())
 }
