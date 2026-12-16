@@ -9,6 +9,8 @@ use std::{
 };
 use uuid::Uuid;
 
+pub mod legacy;
+
 pub enum RecordingAction {
     List,
     Start,

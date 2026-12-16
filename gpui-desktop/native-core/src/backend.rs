@@ -111,7 +111,7 @@ pub enum BackendEvent {
 
 // Resolve aliases through existing directories without touching their files
 // or creating a missing tail. Keep relative/parent traversal out of overrides.
-fn canonical_with_missing_tail(path: &Path) -> std::io::Result<PathBuf> {
+pub(crate) fn canonical_with_missing_tail(path: &Path) -> std::io::Result<PathBuf> {
     match path.canonicalize() {
         Ok(canonical) => Ok(canonical),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
@@ -128,7 +128,7 @@ fn canonical_with_missing_tail(path: &Path) -> std::io::Result<PathBuf> {
     }
 }
 
-fn contains_path(ancestor: &Path, path: &Path) -> bool {
+pub(crate) fn contains_path(ancestor: &Path, path: &Path) -> bool {
     let mut rest = path.components();
     ancestor.components().all(|left| {
         rest.next().is_some_and(|right| {

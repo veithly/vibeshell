@@ -9,6 +9,8 @@ use std::{
 };
 use vibeshell_native_core::{Backend, RecordingAction as Action, RecordingPanel, TRANSCRIPT_BYTES};
 
+mod legacy;
+
 #[derive(Default)]
 pub(super) struct Recordings {
     backend: Option<Backend>,
@@ -17,6 +19,8 @@ pub(super) struct Recordings {
     review: Option<Action>,
     panel: RecordingPanel,
     busy: bool,
+    history: bool,
+    export: Option<legacy::View>,
     changing: bool,
     transcript: Option<String>,
     // A delayed file read may complete after a closed panel has been reopened.
@@ -28,6 +32,7 @@ impl Recordings {
         self.view_generation = Arc::new(());
         self.review = None;
         self.transcript = None;
+        self.export = None;
     }
 }
 
@@ -37,7 +42,7 @@ fn transcript(bytes: &[u8]) -> String {
     let mut parser = vt100::Parser::new(36, 100, 0);
     parser.process(&bytes[..bytes.len().min(TRANSCRIPT_BYTES)]);
     let mut text = parser.screen().contents();
-    text.retain(|c| !matches!(c, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}'));
+    text.retain(|c| !matches!(c, '\u{061c}' | '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}'));
     if bytes.len() > TRANSCRIPT_BYTES {
         text.push_str("\n[Preview limited to the first 256 KiB.]");
     }
@@ -56,6 +61,7 @@ impl Panels {
         if s.owner != owner {
             *s = Recordings::default();
         }
+        s.history = false;
         s.owner = owner;
         s.label = label;
         s.backend = Some(backend);
@@ -158,6 +164,9 @@ impl Panels {
         if s.busy {
             return div().p_3().child("Updating recordings…");
         }
+        if let Some(export) = &s.export {
+            return export.render(p, cx);
+        }
         if let Some(err) = &s.panel.error {
             root = root.child(div().p_2().text_color(p.red).child(err.clone()));
         }
@@ -239,6 +248,17 @@ impl Panels {
                         .child(text.clone()),
                 ),
             );
+        }
+        if s.history {
+            root = root.child(div().p_2().child(button(
+                cx,
+                p,
+                "Browse exported recordings",
+                |this, _, _| {
+                    this.recordings.hide();
+                    this.recordings.export = Some(legacy::View::Instructions);
+                },
+            )));
         }
         if s.panel.items.is_empty() {
             return div().size_full().child(

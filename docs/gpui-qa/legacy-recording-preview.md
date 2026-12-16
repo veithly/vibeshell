@@ -1,10 +1,33 @@
 # Preview recordings from a closed legacy export
 
-Design and acceptance criteria, **not an implemented feature**. The first
-slice is read-only **Browse exported recordings**, not Import. It requires
-no SSH session, never opens the original Tauri profile or its database,
-and does not add records to GPUI. Neither arbitrary recording paths nor the
-GPUI-owned recording validator become more permissive.
+## Browse a private export
+
+1. Stop Tauri and any recorder, and make an ordinary private **local copy**
+   of the closed `recordings` folder. Do not use a live profile, a sync or
+   network folder, or a folder being modified. Keep its name `recordings`.
+2. In the GPUI workspace without a selected terminal, choose **Recordings →
+   Browse exported recordings → Choose recordings copy**. Select that folder
+   itself. The desktop lists file metadata, newest UTC filename first.
+   Session panels intentionally offer only ordinary capture/history.
+3. Choose **Review copy** to compute the whole-file SHA-256 and see the final
+   100 × 36 screen of the first 256 KiB. The screen is inert; this is not
+   timed playback. **Back to export** discards the preview. **Close export**,
+   dismissal and hiding the window discard the folder selection and preview.
+   If the copy changes or review fails, make a fresh selection.
+
+No SSH connection, legacy database, legacy key or migration is needed
+to read the copy. The browser neither imports a row nor writes, renames
+or deletes a log. Do not use it as a backup or proof of authenticity.
+
+The browser counts all entries (up to 64 at the root and 256 total inside
+canonical session directories), refusing an over-budget selection rather than
+silently truncating it. Files over 2 MiB are listed without Review. No
+recursive descent, live profile directories, symlinks, junctions, hard-linked
+files, or network/device paths. On macOS use a local mount with ordinary
+non-aliased components; on Linux use a supported local filesystem (ext,
+XFS, Btrfs, tmpfs, overlay or ZFS); on Windows use an ordinary fixed-drive
+path. These checks are not a guarantee against hostile concurrent directory
+or mount changes. Use only a trusted closed copy.
 
 ## What a legacy export contains
 
@@ -31,7 +54,7 @@ rows and inconsistencies rather than inferring a match. Do not fall back to
 live DB, discover another root, resolve legacy paths, or claim old trust,
 settings or credentials came along. Keep this out of v1.
 
-## Thin implementation boundary
+## Implementation and acceptance boundary
 
 - Teach the user to stop Tauri and any recording daemon, then make a private,
   ordinary copy on local storage and select the copied `recordings`
@@ -43,11 +66,11 @@ settings or credentials came along. Keep this out of v1.
   alone is not evidence that it is local; use a proven disposable local
   volume in acceptance, not a mapped share or network mount.
 - Walk **exactly two levels**, with independent entry-count budgets
-  (e.g. ≤64 root entries and ≤256 second-level entries across the scan).
+  (≤64 root entries and ≤256 second-level entries across the scan).
   Count unrelated/skipped names too; stop at budget with an explicit limit
-  warning instead of reading the rest. A first slice can refuse an oversize
-  selection and let users pick a smaller copy, rather than show a platform-
-  dependent subset. Ignore all other entries. A session directory must
+  warning instead of reading the rest. Refuse an oversize selection and let
+  users pick a smaller copy, rather than show a platform-dependent subset.
+  Ignore all other entries. A session directory must
   round-trip as the original canonical lowercase hyphenated UUID; the file
   must round-trip as the exact ASCII filename shape and a valid UTC
   calendar value. Join only these vetted single components. Never parse
@@ -79,10 +102,10 @@ settings or credentials came along. Keep this out of v1.
   not authenticity, server ownership, completion, or the absence of
   later changes. Show logical UTC start, size, digest and explicit
   **Legacy copy · read-only · original timing unavailable**.
-- Prefer a sibling helper such as
+- The scanner lives in
   `gpui-desktop/native-core/src/recordings/legacy.rs` for the typed relative
-  folder + Scan/Review receipt, and a small view in
-  `gpui-desktop/src/panels/recordings.rs` reusing the existing inert
+  folder + Scan/Review receipt. The UI in
+  `gpui-desktop/src/panels/recordings/legacy.rs` reuses the existing inert
   vt100 viewer and `view_generation` guards, with no changes to capture,
   modern Review/Delete, database, trust, replay or profiles. Work off the
   GPUI thread. Cancel, hide, change page/owner, switch away and back,
@@ -92,6 +115,17 @@ settings or credentials came along. Keep this out of v1.
   upload them in the test evidence.
 
 ## Fixtures and pass criteria
+
+From `gpui-desktop/`, run the Rust scanner and GPUI test-platform checks:
+
+```sh
+cargo test --locked -p vibeshell-native-core --lib recordings::
+cargo test --locked -p vibeshell-gpui --features ui-tests --bin vibeshell-gpui panels::recordings::
+```
+
+These tests do not exercise a physical OS picker. The synthetic Python
+acceptance below separately models legacy database ambiguity; the production
+browser intentionally **does not project or associate any database rows**.
 
 Create all fixtures inside disposable local temp directories; do not call
 an installed legacy app or seed with user logs. With existing rustfmt,

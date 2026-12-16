@@ -93,6 +93,7 @@ impl Workspace {
                 if this.dialog == Some(Dialog::Settings) {
                     this.panels.update(cx, |p, cx| {
                         p.hide_preference_review();
+                        p.hide_recording_review();
                         cx.notify();
                     });
                 }
@@ -597,9 +598,8 @@ impl Workspace {
         if page == Page::Recordings
             && let Ok(backend) = &self.backend
         {
-            self.panels.update(cx, |p, cx| {
-                p.set_recordings(backend.clone(), None, "Local recording history".into(), cx)
-            });
+            self.panels
+                .update(cx, |p, cx| p.set_recording_history(backend.clone(), cx));
         }
         if page == Page::Plugins {
             self.panels

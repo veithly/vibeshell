@@ -60,6 +60,7 @@ pub use backend::{Backend, BackendEvent, Profile, Target, Terminal};
 mod files;
 mod local_files;
 mod recordings;
+pub use recordings::legacy as legacy_recordings;
 mod tunnel_panel;
 pub use files::{Sftp, SftpCommand, SftpEntry, SftpResponse, Transfer};
 pub use recordings::{RecordingAction, RecordingPanel, TRANSCRIPT_BYTES};

@@ -8166,6 +8166,7 @@ dependencies = [
  "rusqlite",
  "russh",
  "russh-sftp",
+ "rustix",
  "serde",
  "serde_json",
  "serde_yaml",

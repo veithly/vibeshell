@@ -154,3 +154,99 @@ fn explicit_recording_and_review_on_existing_ssh_channel(cx: &mut TestAppContext
     assert!(!std::path::Path::new(&log.file_path).exists());
     assert_eq!(fixture.auth.load(Ordering::SeqCst), 1);
 }
+
+#[gpui::test]
+fn browse_export_from_global_history_without_connecting(cx: &mut TestAppContext) {
+    use super::legacy::View;
+    use std::fs;
+    let temp = tempfile::tempdir().unwrap();
+    let base = temp.path().to_owned();
+    #[cfg(unix)]
+    let base = base.canonicalize().unwrap();
+    let root = base.join("recordings");
+    let folder = root.join("09afbb21-eddd-4d91-817e-30ac445dddee");
+    fs::create_dir_all(&folder).unwrap();
+    let file = folder.join("2024-02-29_23-59-59.log");
+    let raw = "\x1b[31mreview\x1b[0m\r\n你\u{202e}\x1b]52;c;QUJD\x07\x1b[6n";
+    fs::write(&file, raw).unwrap();
+    let backend = Backend::open_at(&base.join("native")).unwrap();
+    let modern = base.join("native/recordings");
+    assert!(backend.browse_recording_export(&modern).is_err());
+    cx.update(|cx| {
+        panels::init(cx);
+        cx.set_global(Theme("paper-white".into()));
+    });
+    let (workspace, cx) = cx.add_window_view(|w, cx| {
+        Workspace::new(Ok(backend.clone()), Some(cx.weak_entity()), Ok(None), w, cx)
+    });
+    cx.simulate_resize(size(px(1200.), px(850.)));
+    cx.run_until_parked();
+    let panel = cx.read_entity(&workspace, |w, _| w.panels.clone());
+    click(cx, "toolbar-Recordings");
+    click(cx, "Browse exported recordings");
+    click(cx, "Choose recordings copy");
+    assert!(cx.did_prompt_for_paths());
+    cx.simulate_path_prompt_response(|spec| {
+        assert!(!spec.files && !spec.multiple && spec.directories);
+        None
+    });
+    cx.run_until_parked();
+    cx.read_entity(&panel, |p, _| {
+        assert!(matches!(p.recordings.export, Some(View::Instructions)))
+    });
+    click(cx, "Choose recordings copy");
+    cx.simulate_keystrokes("escape");
+    cx.simulate_path_prompt_response(|_| Some(vec![root.clone()]));
+    cx.run_until_parked();
+    cx.read_entity(&panel, |p, _| assert!(p.recordings.export.is_none()));
+    click(cx, "toolbar-Recordings");
+    click(cx, "Browse exported recordings");
+    click(cx, "Choose recordings copy");
+    cx.simulate_path_prompt_response(|_| Some(vec![root.clone()]));
+    cx.run_until_parked();
+    click(cx, "legacy-review-0");
+    wait(cx, "Back to export");
+    cx.read_entity(&panel, |p, _| {
+        let Some(View::Summary { screen, digest, .. }) = &p.recordings.export else {
+            panic!("missing preview")
+        };
+        assert!(screen.contains("review") && screen.contains("你"));
+        assert!(!screen.contains("QUJD") && !screen.contains(['\u{202e}', '\x1b']));
+        assert_eq!(digest.len(), 64);
+    });
+    assert!(cx.debug_bounds("Delete").is_none());
+    cx.simulate_visibility_change(gpui::WindowVisibility::Hidden);
+    cx.simulate_visibility_change(gpui::WindowVisibility::Visible);
+    cx.run_until_parked();
+    cx.read_entity(&panel, |p, _| assert!(p.recordings.export.is_none()));
+    click(cx, "Browse exported recordings");
+    click(cx, "Choose recordings copy");
+    cx.simulate_path_prompt_response(|_| Some(vec![root.clone()]));
+    cx.run_until_parked();
+    click(cx, "legacy-review-0");
+    wait(cx, "Back to export");
+    click(cx, "Back to export");
+    // Dismiss during a review, before the foreground completion can run.
+    cx.update(|w, cx| {
+        panel.update(cx, |p, cx| {
+            let Some(View::List(source)) = &p.recordings.export else {
+                panic!("missing export")
+            };
+            p.review_recording_copy(&source.clone(), 0, w, cx);
+            assert!(matches!(p.recordings.export, Some(View::Waiting)));
+            p.hide_recording_review();
+            p.set_recording_history(backend.clone(), cx);
+        })
+    });
+    cx.run_until_parked();
+    wait(cx, "Browse exported recordings");
+    cx.read_entity(&panel, |p, _| assert!(p.recordings.export.is_none()));
+    assert!(backend.database().recording_list(None).unwrap().is_empty());
+    assert_eq!(fs::read(&file).unwrap(), raw.as_bytes());
+    assert_eq!(fs::read_dir(&folder).unwrap().count(), 1);
+    drop(panel);
+    drop(workspace);
+    cx.update(|window, _| window.remove_window());
+    cx.run_until_parked();
+    drop(backend);
+}
