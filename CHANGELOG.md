@@ -1,5 +1,12 @@
 # Changelog
 
+## 1.2.5 — 2026-12-18
+
+### Windows CLI reliability
+
+- Recover the pending local CLI pipe after a disconnected client without restarting the desktop or daemon.
+- Limit retries after consecutive listener failures so the background process does not spin.
+
 ## 1.2.4 — 2026-12-10
 
 ### Command approvals and SSH recovery

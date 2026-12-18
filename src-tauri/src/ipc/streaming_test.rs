@@ -1,7 +1,6 @@
 //! Isolated streaming tests: synthetic session, temporary DB, unique endpoint.
 //! No user profiles, credentials, default IPC service or SSH server are used.
 use super::*;
-use interprocess::local_socket::traits::Listener as _;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 type AttachedStream = (
@@ -42,8 +41,12 @@ impl Fixture {
 
     fn attach(&self) -> Result<AttachedStream> {
         #[cfg(windows)]
-        let name = format!("vibeshell-output-test-{}", uuid::Uuid::new_v4())
-            .to_ns_name::<GenericNamespaced>()?;
+        let pipe_name = format!("vibeshell-output-test-{}", uuid::Uuid::new_v4());
+        #[cfg(windows)]
+        let listener =
+            windows_listener_options(format!(r"\\.\pipe\{pipe_name}"))?.create_duplex::<Bytes>()?;
+        #[cfg(windows)]
+        let name = pipe_name.to_ns_name::<GenericNamespaced>()?;
         #[cfg(not(windows))]
         let name = self
             ._directory
@@ -52,18 +55,20 @@ impl Fixture {
             .to_string_lossy()
             .into_owned()
             .to_fs_name::<GenericFilePath>()?;
-        let listener = listener_options(name.clone())?.create_sync()?;
+        #[cfg(not(windows))]
+        let listener = listener_options(name.clone()).create_sync()?;
         let manager = self.manager.clone();
         let id = self.session.id.clone();
         let handle = self.runtime.handle().clone();
         let (done, completed) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
-            let result = listener
-                .accept()
-                .map_err(anyhow::Error::from)
-                .and_then(|stream| {
-                    IpcServer::handle_streaming_attach(stream, id, manager, &handle, None, true)
-                });
+            #[cfg(not(windows))]
+            let connection = listener.accept();
+            #[cfg(windows)]
+            let connection = accept_windows_pipe(&listener);
+            let result = connection.map_err(anyhow::Error::from).and_then(|stream| {
+                IpcServer::handle_streaming_attach(stream, id, manager, &handle, None, true)
+            });
             let _ = done.send(result);
         });
         let stream = interprocess::local_socket::Stream::connect(name)?;
