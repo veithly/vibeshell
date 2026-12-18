@@ -612,6 +612,15 @@ fn windows_accept_retry_delay(
 }
 
 #[cfg(windows)]
+fn accept_windows_pipe(
+    listener: &PipeListener<Bytes, Bytes>,
+) -> io::Result<interprocess::local_socket::Stream> {
+    listener
+        .accept()
+        .map(|pipe| interprocess::local_socket::Stream::NamedPipe(pipe.into()))
+}
+
+#[cfg(windows)]
 fn reset_pending_windows_pipe(listener: &PipeListener<Bytes, Bytes>) -> io::Result<()> {
     use std::os::windows::io::AsRawHandle;
     use windows_sys::Win32::{
@@ -983,9 +992,7 @@ impl IpcServer {
             #[cfg(not(windows))]
             let conn = listener.accept();
             #[cfg(windows)]
-            let conn = listener
-                .accept()
-                .map(|pipe| interprocess::local_socket::Stream::NamedPipe(pipe.into()));
+            let conn = accept_windows_pipe(&listener);
             match conn {
                 Ok(stream) => {
                     #[cfg(windows)]
@@ -3474,10 +3481,7 @@ mod tests {
         let (reset_tx, reset_rx) = mpsc::channel();
         let (done_tx, done_rx) = mpsc::channel();
         std::thread::spawn(move || {
-            let accept = || {
-                let pipe = listener.accept().unwrap();
-                interprocess::local_socket::Stream::NamedPipe(pipe.into())
-            };
+            let accept = || accept_windows_pipe(&listener).unwrap();
             let mut first = accept();
             let mut second = accept();
             // Reset only the pending instance while the other streams stay open.
