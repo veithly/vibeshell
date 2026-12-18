@@ -595,7 +595,7 @@ fn is_recoverable_listener_error(err: &io::Error) -> bool {
             | io::ErrorKind::ConnectionAborted
             | io::ErrorKind::ConnectionReset
             | io::ErrorKind::WouldBlock
-    ) || matches!(err.raw_os_error(), Some(109 | 232 | 233))
+    ) || matches!(err.raw_os_error(), Some(109 | 232 | 233 | 234))
 }
 
 #[cfg(windows)]
@@ -3445,6 +3445,23 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn test_windows_listener_keeps_accepted_streams_when_resetting_pending_pipe() {
+        use std::sync::mpsc;
+
+        // Blocking pipe I/O is confined to a test worker; timeout even if an
+        // assertion or a stuck read prevents the fixture from completing.
+        let (finished_tx, finished_rx) = mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            exercise_windows_listener_pending_reset();
+            finished_tx.send(()).unwrap();
+        });
+        finished_rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("Windows pipe reset fixture did not finish");
+        worker.join().unwrap();
+    }
+
+    #[cfg(windows)]
+    fn exercise_windows_listener_pending_reset() {
         use std::io::Read;
         use std::sync::mpsc;
 
