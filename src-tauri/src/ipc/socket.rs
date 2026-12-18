@@ -10,13 +10,15 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, UNIX_EPOCH};
 use tokio::io::AsyncReadExt;
 
-use interprocess::local_socket::traits::{ListenerExt, Stream as StreamTrait};
+#[cfg(not(windows))]
+use interprocess::local_socket::traits::Listener as ListenerTrait;
+use interprocess::local_socket::traits::Stream as StreamTrait;
 #[cfg(not(windows))]
 use interprocess::local_socket::{GenericFilePath, ListenerOptions, ToFsName};
 #[cfg(windows)]
-use interprocess::local_socket::{GenericNamespaced, ListenerOptions, ToNsName};
+use interprocess::local_socket::{GenericNamespaced, ToNsName};
 #[cfg(windows)]
-use interprocess::os::windows::local_socket::ListenerOptionsExt as _;
+use interprocess::os::windows::named_pipe::{pipe_mode::Bytes, PipeListener, PipeListenerOptions};
 #[cfg(windows)]
 use interprocess::os::windows::security_descriptor::{
     AsSecurityDescriptorMutExt as _, SecurityDescriptor,
@@ -593,12 +595,42 @@ fn is_recoverable_listener_error(err: &io::Error) -> bool {
             | io::ErrorKind::ConnectionAborted
             | io::ErrorKind::ConnectionReset
             | io::ErrorKind::WouldBlock
-    ) || matches!(err.raw_os_error(), Some(109 | 232 | 233 | 234))
+    ) || matches!(err.raw_os_error(), Some(109 | 232 | 233))
 }
 
-#[cfg(not(windows))]
-fn is_recoverable_listener_error(_err: &io::Error) -> bool {
-    false
+#[cfg(windows)]
+fn windows_accept_retry_delay(
+    err: &io::Error,
+    consecutive_recoveries: &mut usize,
+) -> Option<Duration> {
+    if !is_recoverable_listener_error(err) {
+        return None;
+    }
+    let delay = [10, 25, 50, 100, 200, 400].get(*consecutive_recoveries)?;
+    *consecutive_recoveries += 1;
+    Some(Duration::from_millis(*delay))
+}
+
+#[cfg(windows)]
+fn reset_pending_windows_pipe(listener: &PipeListener<Bytes, Bytes>) -> io::Result<()> {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::{
+        Foundation::ERROR_PIPE_NOT_CONNECTED, System::Pipes::DisconnectNamedPipe,
+    };
+
+    // SAFETY: the owned listener outlives the call. This thread is the only
+    // acceptor, and as_raw_handle returns the pending instance, not a previously
+    // accepted connection handed to another thread.
+    let disconnected = unsafe { DisconnectNamedPipe(listener.as_raw_handle()) };
+    if disconnected != 0 {
+        return Ok(());
+    }
+    let err = io::Error::last_os_error();
+    if err.raw_os_error() == Some(ERROR_PIPE_NOT_CONNECTED as i32) {
+        Ok(())
+    } else {
+        Err(err)
+    }
 }
 
 #[cfg(not(windows))]
@@ -679,26 +711,28 @@ fn cleanup_stale_socket_file(
     }
 }
 
-fn listener_options(socket_name: SocketName) -> Result<ListenerOptions<'static>> {
-    #[cfg(windows)]
-    {
-        let mut security_descriptor =
-            SecurityDescriptor::new().context("Failed to create IPC security descriptor")?;
-        unsafe {
-            security_descriptor
-                .borrow_mut()
-                .set_dacl(std::ptr::null_mut(), false)
-                .context("Failed to configure IPC security descriptor")?;
-        }
+#[cfg(not(windows))]
+fn listener_options(socket_name: SocketName) -> ListenerOptions<'static> {
+    ListenerOptions::new().name(socket_name)
+}
 
-        Ok(ListenerOptions::new()
-            .name(socket_name)
-            .security_descriptor(security_descriptor))
+#[cfg(windows)]
+fn windows_listener_options(pipe_path: String) -> Result<PipeListenerOptions<'static>> {
+    anyhow::ensure!(!pipe_path.contains('\0'), "Invalid Windows IPC pipe name");
+    let mut security_descriptor =
+        SecurityDescriptor::new().context("Failed to create IPC security descriptor")?;
+    unsafe {
+        security_descriptor
+            .borrow_mut()
+            .set_dacl(std::ptr::null_mut(), false)
+            .context("Failed to configure IPC security descriptor")?;
     }
-    #[cfg(not(windows))]
-    {
-        Ok(ListenerOptions::new().name(socket_name))
-    }
+
+    // Match the previous local-socket adapter: blocking duplex byte streams,
+    // local clients only, and the same security descriptor.
+    Ok(PipeListenerOptions::new()
+        .path(pipe_path)
+        .security_descriptor(Some(security_descriptor)))
 }
 
 /// Copy of an IPC message that is safe to include in debug logs: the secret
@@ -867,13 +901,20 @@ impl IpcServer {
     /// Start the IPC server and listen for connections.
     /// This should be run in a separate thread.
     pub fn run(&self) -> std::result::Result<(), IpcServerRunError> {
-        let socket_name = get_socket_name().map_err(IpcServerRunError::ListenerSetup)?;
-        let options = listener_options(socket_name).map_err(IpcServerRunError::ListenerSetup)?;
+        #[cfg(not(windows))]
+        let options =
+            listener_options(get_socket_name().map_err(IpcServerRunError::ListenerSetup)?);
+        #[cfg(windows)]
+        let options = windows_listener_options(Self::socket_name_display())
+            .map_err(IpcServerRunError::ListenerSetup)?;
 
         log::debug!("[IPC] Creating listener on {}", Self::socket_name_display());
 
-        // Create listener with options
-        let listener = match options.create_sync() {
+        #[cfg(not(windows))]
+        let bind = options.create_sync();
+        #[cfg(windows)]
+        let bind = options.create_duplex::<Bytes>();
+        let listener = match bind {
             Ok(l) => l,
             Err(e) => {
                 #[cfg(not(windows))]
@@ -887,8 +928,7 @@ impl IpcServer {
                         StaleSocketCleanup::Removed => {
                             let socket_name =
                                 get_socket_name().map_err(IpcServerRunError::ListenerSetup)?;
-                            let options = listener_options(socket_name)
-                                .map_err(IpcServerRunError::ListenerSetup)?;
+                            let options = listener_options(socket_name);
                             match options.create_sync() {
                                 Ok(listener) => listener,
                                 Err(retry_err) => {
@@ -937,10 +977,21 @@ impl IpcServer {
 
         log::info!("[IPC] Server listening on {}", Self::socket_name_display());
 
-        // Accept connections in a loop
-        for conn in listener.incoming() {
+        #[cfg(windows)]
+        let mut consecutive_recoveries = 0;
+        loop {
+            #[cfg(not(windows))]
+            let conn = listener.accept();
+            #[cfg(windows)]
+            let conn = listener
+                .accept()
+                .map(|pipe| interprocess::local_socket::Stream::NamedPipe(pipe.into()));
             match conn {
                 Ok(stream) => {
+                    #[cfg(windows)]
+                    {
+                        consecutive_recoveries = 0;
+                    }
                     let db = self.database.clone();
                     let sm = self.session_manager.clone();
                     let sftp_contexts = self.sftp_contexts.clone();
@@ -957,12 +1008,20 @@ impl IpcServer {
                     });
                 }
                 Err(e) => {
-                    if is_recoverable_listener_error(&e) {
+                    #[cfg(windows)]
+                    if let Some(delay) = windows_accept_retry_delay(&e, &mut consecutive_recoveries)
+                    {
+                        reset_pending_windows_pipe(&listener).map_err(|reset_err| {
+                            IpcServerRunError::Runtime(anyhow::anyhow!(
+                                "IPC could not reset its pending pipe after {e}: {reset_err}"
+                            ))
+                        })?;
                         log::warn!(
-                            "[IPC] Recoverable accept error on {}: {}",
+                            "[IPC] Recovering pending pipe on {}: {}",
                             Self::socket_name_display(),
                             e
                         );
+                        std::thread::sleep(delay);
                         continue;
                     }
 
@@ -979,8 +1038,6 @@ impl IpcServer {
                 }
             }
         }
-
-        Ok(())
     }
 
     /// Handle a single IPC connection
@@ -3368,6 +3425,84 @@ mod tests {
             true
         ));
         assert!(!is_stale_socket_bind_error(io::ErrorKind::AddrInUse, false));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn test_windows_listener_recovery_is_delayed_and_bounded() {
+        let mut consecutive = 0;
+        let err = io::Error::from_raw_os_error(232);
+        for expected_ms in [10, 25, 50, 100, 200, 400] {
+            assert_eq!(
+                windows_accept_retry_delay(&err, &mut consecutive),
+                Some(Duration::from_millis(expected_ms))
+            );
+        }
+        assert_eq!(windows_accept_retry_delay(&err, &mut consecutive), None);
+        assert_eq!(windows_accept_retry_delay(&err, &mut consecutive), None);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn test_windows_listener_keeps_accepted_streams_when_resetting_pending_pipe() {
+        use std::io::Read;
+        use std::sync::mpsc;
+
+        let name = format!("vibeshell-win-listener-test-{}", uuid::Uuid::new_v4());
+        let path = format!(r"\\.\pipe\{name}");
+        let listener = windows_listener_options(path)
+            .unwrap()
+            .create_duplex::<Bytes>()
+            .unwrap();
+        let (reset_tx, reset_rx) = mpsc::channel();
+        let (done_tx, done_rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            let accept = || {
+                let pipe = listener.accept().unwrap();
+                interprocess::local_socket::Stream::NamedPipe(pipe.into())
+            };
+            let mut first = accept();
+            let mut second = accept();
+            // Reset only the pending instance while the other streams stay open.
+            reset_pending_windows_pipe(&listener).unwrap();
+            reset_tx.send(()).unwrap();
+            let mut third = accept();
+            for stream in [&mut first, &mut second, &mut third] {
+                let mut request = [0];
+                stream.read_exact(&mut request).unwrap();
+                stream.write_all(&request).unwrap();
+                stream.flush().unwrap();
+            }
+            done_tx.send(()).unwrap();
+        });
+        let connect = || {
+            let deadline = Instant::now() + Duration::from_secs(3);
+            loop {
+                use windows_sys::Win32::Foundation::ERROR_PIPE_BUSY;
+                let name = name.as_str().to_ns_name::<GenericNamespaced>().unwrap();
+                match interprocess::local_socket::Stream::connect(name) {
+                    Ok(stream) => break stream,
+                    Err(e)
+                        if e.raw_os_error() == Some(ERROR_PIPE_BUSY as i32)
+                            && Instant::now() < deadline =>
+                    {
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
+                    Err(e) => panic!("connect to test pipe: {e}"),
+                }
+            }
+        };
+        let mut first = connect();
+        let mut second = connect();
+        reset_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        let mut third = connect();
+        for (stream, byte) in [(&mut first, 42), (&mut second, 43), (&mut third, 44)] {
+            stream.write_all(&[byte]).unwrap();
+            let mut reply = [0];
+            stream.read_exact(&mut reply).unwrap();
+            assert_eq!(reply, [byte]);
+        }
+        done_rx.recv_timeout(Duration::from_secs(5)).unwrap();
     }
 
     #[cfg(windows)]
