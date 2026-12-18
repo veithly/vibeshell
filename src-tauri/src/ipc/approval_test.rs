@@ -74,6 +74,7 @@ fn pair() -> Result<(Stream, Stream)> {
     #[cfg(windows)]
     {
         use interprocess::local_socket::traits::Listener as _;
+        use interprocess::local_socket::ListenerOptions;
         let name =
             format!("vibeshell-test-{}", uuid::Uuid::new_v4()).to_ns_name::<GenericNamespaced>()?;
         let listener = ListenerOptions::new()
