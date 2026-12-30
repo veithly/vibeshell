@@ -4,7 +4,7 @@ use super::*;
 use rustix::fs::{self, AtFlags, Dir, FileType, OFlags};
 use std::os::unix::{ffi::OsStrExt, fs::MetadataExt};
 
-pub(super) struct Directory(File);
+pub(crate) struct Directory(File);
 
 const FLAGS: OFlags = OFlags::RDONLY
     .union(OFlags::CLOEXEC)
@@ -25,7 +25,7 @@ fn check_volume(file: &File) -> Result<()> {
     Ok(())
 }
 
-pub(super) fn stamp(file: &File, directory: bool) -> Result<Stamp> {
+pub(crate) fn stamp(file: &File, directory: bool) -> Result<Stamp> {
     let meta = file.metadata()?;
     ensure!(if directory {
         meta.is_dir()
@@ -43,7 +43,7 @@ pub(super) fn stamp(file: &File, directory: bool) -> Result<Stamp> {
 }
 
 impl Directory {
-    pub(super) fn root(path: &Path) -> Result<Self> {
+    pub(crate) fn root(path: &Path) -> Result<Self> {
         #[cfg(target_os = "macos")]
         let fd = fs::open(
             path,
@@ -64,11 +64,11 @@ impl Directory {
         Ok(Self(fd.into()))
     }
 
-    pub(super) fn stamp(&self) -> Result<Stamp> {
+    pub(crate) fn stamp(&self) -> Result<Stamp> {
         stamp(&self.0, true)
     }
 
-    pub(super) fn names(&self, budget: &mut usize) -> Result<Vec<String>> {
+    pub(crate) fn names(&self, budget: &mut usize) -> Result<Vec<String>> {
         let mut names = Vec::new();
         for entry in Dir::read_from(&self.0)? {
             let entry = entry?;
@@ -85,13 +85,13 @@ impl Directory {
     }
 
     // Names originate only from exact legacy UUIDs and UTC basenames.
-    pub(super) fn child(&self, name: &str) -> Result<Self> {
+    pub(crate) fn child(&self, name: &str) -> Result<Self> {
         Ok(Self(
             fs::openat(&self.0, name, DIR, fs::Mode::empty())?.into(),
         ))
     }
 
-    pub(super) fn file(&self, name: &str) -> Result<File> {
+    pub(crate) fn file(&self, name: &str) -> Result<File> {
         let st = fs::statat(&self.0, name, AtFlags::SYMLINK_NOFOLLOW)?;
         ensure!(FileType::from_raw_mode(st.st_mode).is_file() && st.st_nlink == 1);
         let file: File = fs::openat(&self.0, name, FLAGS, fs::Mode::empty())?.into();

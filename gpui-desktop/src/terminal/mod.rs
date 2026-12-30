@@ -1,5 +1,7 @@
 //! A GPUI view for one local or SSH PTY. The tab owns the transport: it feeds
 //! raw output bytes and sends input and window changes to the same session.
+mod completion;
+pub(crate) use completion::PredictionSession;
 mod engine;
 mod ime;
 mod paint;
@@ -20,9 +22,9 @@ use gpui::{
 };
 use palette::Palette;
 
-#[derive(Debug)]
 pub enum TerminalEvent {
     Input(Vec<u8>),
+    Complete(vibeshell_native_core::ReviewedLine, String),
     /// Columns before rows, as required by SSH window-change.
     Resize(u16, u16),
 }
@@ -46,6 +48,7 @@ pub struct Terminal {
     selection: Option<(Position, Position)>,
     mouse_button: Option<u8>,
     last_motion: Option<Position>,
+    suggestions: completion::Suggestions,
     preedit: String,
     preedit_selection: Range<usize>,
 }
@@ -76,6 +79,11 @@ impl Terminal {
     }
 
     pub fn new(cx: &mut Context<Self>) -> Self {
+        cx.observe_global::<PredictionSession>(|term, cx| {
+            term.suggestions.reset_prediction();
+            term.dismiss_suggestions(cx);
+        })
+        .detach();
         let settings = Preferences::default();
         Self {
             focus: cx.focus_handle(),
@@ -94,6 +102,7 @@ impl Terminal {
             selection: None,
             mouse_button: None,
             last_motion: None,
+            suggestions: Default::default(),
             preedit: String::new(),
             preedit_selection: 0..0,
         }
@@ -143,10 +152,16 @@ impl Terminal {
         self.engine.dimensions()
     }
 
+    #[cfg(all(test, feature = "ui-tests"))]
     pub fn feed(&mut self, bytes: &[u8], cx: &mut Context<Self>) {
+        self.feed_chunks(bytes, 1, cx);
+    }
+
+    pub fn feed_chunks(&mut self, bytes: &[u8], chunks: u64, cx: &mut Context<Self>) {
         if bytes.is_empty() {
             return;
         }
+        self.suggestions.displayed += chunks;
         self.pristine = false;
         let alternate = self.engine.screen().alternate_screen();
         let replies = self.engine.feed(bytes);
@@ -155,9 +170,13 @@ impl Terminal {
             self.mouse_button = None;
             self.last_motion = None;
         }
+        if !replies.is_empty() || alternate != self.engine.screen().alternate_screen() {
+            self.suggestions.dismiss();
+        }
         if !replies.is_empty() {
             cx.emit(TerminalEvent::Input(replies));
         }
+        self.after_output(cx);
         cx.notify();
     }
 
@@ -169,6 +188,7 @@ impl Terminal {
         let columns = (bounds.size.width / self.column_width).floor() as u16;
         let rows = (bounds.size.height / self.line_height()).floor() as u16;
         if self.engine.resize(columns, rows) {
+            self.suggestions.dismiss();
             self.clear_selection();
             cx.emit(TerminalEvent::Resize(columns, rows));
         }
@@ -181,6 +201,7 @@ impl Terminal {
 
     fn input(&mut self, bytes: Vec<u8>, cx: &mut Context<Self>) {
         if !bytes.is_empty() {
+            self.before_input(&bytes);
             self.clear_selection();
             self.cursor_visible = true;
             self.blink = None;
@@ -193,7 +214,12 @@ impl Terminal {
     fn paste_clipboard(&mut self, item: ClipboardItem, cx: &mut Context<Self>) {
         if let Some(text) = item.text() {
             self.input(self.engine.paste(&text), cx);
+            self.suggestions.exclude_prediction();
         }
+    }
+
+    pub(crate) fn composing(&self) -> bool {
+        !self.preedit.is_empty()
     }
 
     fn key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
@@ -203,6 +229,11 @@ impl Terminal {
         // While composing, let the platform handle Return, Backspace and
         // candidate navigation. Only replace_text_in_range commits to the PTY.
         if !self.preedit.is_empty() {
+            return;
+        }
+        if self.suggestion_key(key, m, window, cx) {
+            window.prevent_default();
+            cx.stop_propagation();
             return;
         }
         let shortcut = !m.alt && (m.platform || m.control);
@@ -228,6 +259,7 @@ impl Terminal {
             // Give application-level accelerators back to the workspace.
             return;
         } else if m.shift && !m.control && !m.alt && matches!(key, "pageup" | "pagedown") {
+            self.suggestions.dismiss();
             let step = isize::try_from(self.dimensions().1).unwrap_or(1);
             self.engine
                 .scroll(if key == "pageup" { step } else { -step });
@@ -267,6 +299,7 @@ impl Terminal {
     }
 
     fn mouse_down(&mut self, event: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        self.dismiss_suggestions(cx);
         let code = match event.button {
             MouseButton::Left => 0,
             MouseButton::Middle => 1,
@@ -350,6 +383,7 @@ impl Terminal {
     }
 
     fn scroll(&mut self, event: &ScrollEvent, _: &mut Window, cx: &mut Context<Self>) {
+        self.dismiss_suggestions(cx);
         let height = self.line_height();
         self.scroll_remainder += event.delta.pixel_delta(height).y / height;
         let rows = self.scroll_remainder.trunc() as isize;
@@ -388,6 +422,7 @@ impl Terminal {
 
 impl Render for Terminal {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.track_suggestion_focus(window, cx);
         // One timer per visible, focused, blinking caret. Input, focus loss and
         // mode changes cancel it; a hidden or scrolled cursor never ticks.
         let blink = self.focus.is_focused(window)

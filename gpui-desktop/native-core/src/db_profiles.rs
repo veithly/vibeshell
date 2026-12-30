@@ -1,5 +1,7 @@
-//! Profile metadata and encrypted credentials only. These operations cannot
-//! open a database/network session, execute a statement, or expose a secret.
+//! Local profile CRUD never opens a network session. Direct, explicit
+//! protocol requests use the separate console module.
+pub mod console;
+
 use std::{fs, io::ErrorKind, net::IpAddr, path::Path};
 
 use uuid::Uuid;
@@ -15,7 +17,7 @@ const KEY: &str = "gpui_dbconn";
 const STALE: &str = "This database profile changed. Reopen it before saving or removing.";
 const LOCKED: &str = "The isolated database password key is missing, inaccessible or does not match. Restore its original key files.";
 
-#[derive(Clone)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct DatabaseProfile {
     pub id: String,
     pub name: String,
@@ -72,7 +74,10 @@ pub struct DatabaseProfileInput {
 
 fn checked_text(value: &str, label: &str, max: usize, required: bool) -> Result<String, String> {
     let value = value.trim();
-    if (required && value.is_empty()) || value.len() > max || value.chars().any(char::is_control) {
+    if (required && value.is_empty())
+        || value.len() > max
+        || value.chars().any(console::unsafe_text)
+    {
         return Err(format!("Enter a valid {label} (up to {max} bytes)."));
     }
     Ok(value.to_owned())
@@ -100,24 +105,16 @@ fn password_key(root: &Path, prior: Option<&str>) -> Result<Crypto, String> {
     Ok(key)
 }
 
-impl Backend {
-    pub fn database_profiles(&self) -> Result<Vec<DatabaseProfile>, String> {
-        self.database()
-            .database_connection_list()
-            .map_err(|_| "Could not read database profiles.")?
-            .into_iter()
-            .map(DatabaseProfile::try_from)
-            .collect()
-    }
+struct Coordinates {
+    host: String,
+    port: u16,
+    username: String,
+    database: String,
+}
 
-    pub fn save_database_profile(
-        &self,
-        expected: Option<(&str, i64)>,
-        input: DatabaseProfileInput,
-    ) -> Result<DatabaseProfile, String> {
-        let db = self.database();
-        let name = checked_text(&input.name, "profile name", 100, true)?;
-        let host = checked_text(&input.host, "host", 253, true)?;
+impl DatabaseProfileInput {
+    fn coordinates(&self) -> Result<Coordinates, String> {
+        let host = checked_text(&self.host, "host", 253, true)?;
         let host = if let Some(inner) = host.strip_prefix('[').and_then(|h| h.strip_suffix(']')) {
             // Brackets are for IPv6 literals only. In particular, "[]" must
             // never turn into an empty host that a client may treat as local.
@@ -135,28 +132,87 @@ impl Backend {
             }
             host
         };
-        let username = checked_text(&input.username, "username", 128, true)?;
-        let database = checked_text(&input.database, "default database", 128, false)?;
-        let engine = input.engine.as_str();
-        let port = if input.port.trim().is_empty() {
-            input.engine.default_port()
+        let username = checked_text(&self.username, "username", 128, true)?;
+        let database = checked_text(&self.database, "default database", 128, false)?;
+        let port = if self.port.trim().is_empty() {
+            self.engine.default_port()
         } else {
-            input
-                .port
+            self.port
                 .trim()
                 .parse::<u16>()
                 .ok()
                 .filter(|p| *p > 0)
                 .ok_or("Enter a port from 1 to 65535.")?
         };
-        let old = expected
+        Ok(Coordinates {
+            host,
+            port,
+            username,
+            database,
+        })
+    }
+
+    fn validate_secret(
+        &self,
+        target: &Coordinates,
+        old: Option<&DatabaseConnection>,
+    ) -> Result<(), String> {
+        match &self.credential {
+            DatabaseCredential::Keep if old.is_some_and(|row| {
+                !row.password_encrypted.is_empty() && (target.host != row.host
+                    || target.port != row.port
+                    || self.engine.as_str() != row.engine
+                    || target.username != row.username)
+            }) => Err("Changing the host, port, engine or username requires replacing or clearing the saved password.".into()),
+            DatabaseCredential::Replace(password) if password.is_empty() || password.len() > 1024 || password.contains('\0') => Err("Enter a password up to 1024 bytes, or select Clear password.".into()),
+            _ => Ok(()),
+        }
+    }
+}
+
+impl Backend {
+    fn current_database_profile(
+        &self,
+        expected: Option<(&str, i64)>,
+    ) -> Result<Option<DatabaseConnection>, String> {
+        expected
             .map(|(id, revision)| {
-                db.database_connection_get(id)
+                self.database()
+                    .database_connection_get(id)
                     .map_err(|_| "Could not read this database profile.")?
                     .filter(|row| row.updated_at == revision)
                     .ok_or(STALE)
             })
-            .transpose()?;
+            .transpose()
+            .map_err(str::to_owned)
+    }
+
+    pub fn database_profiles(&self) -> Result<Vec<DatabaseProfile>, String> {
+        self.database()
+            .database_connection_list()
+            .map_err(|_| "Could not read database profiles.")?
+            .into_iter()
+            .map(DatabaseProfile::try_from)
+            .collect()
+    }
+
+    pub fn save_database_profile(
+        &self,
+        expected: Option<(&str, i64)>,
+        input: DatabaseProfileInput,
+    ) -> Result<DatabaseProfile, String> {
+        let db = self.database();
+        let name = checked_text(&input.name, "profile name", 100, true)?;
+        let target = input.coordinates()?;
+        let old = self.current_database_profile(expected)?;
+        input.validate_secret(&target, old.as_ref())?;
+        let Coordinates {
+            host,
+            port,
+            username,
+            database,
+        } = target;
+        let engine = input.engine.as_str();
         let previous = old
             .as_ref()
             .map(|r| r.password_encrypted.as_str())
@@ -165,23 +221,10 @@ impl Backend {
             DatabaseCredential::Clear => String::new(),
             DatabaseCredential::Keep if previous.is_empty() => String::new(),
             DatabaseCredential::Keep => {
-                let row = old.as_ref().ok_or(STALE)?;
-                if host != row.host
-                    || port != row.port
-                    || engine != row.engine
-                    || username != row.username
-                {
-                    return Err("Changing the host, port, engine or username requires replacing or clearing the saved password.".into());
-                }
                 password_key(&self.profile_root, Some(previous))?;
                 previous.to_owned()
             }
             DatabaseCredential::Replace(password) => {
-                if password.is_empty() || password.len() > 1024 || password.contains('\0') {
-                    return Err(
-                        "Enter a password up to 1024 bytes, or select Clear password.".into(),
-                    );
-                }
                 let example = db
                     .database_connection_encrypted_example()
                     .map_err(|_| "Could not check the isolated database key.")?;

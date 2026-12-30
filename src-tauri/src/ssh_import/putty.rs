@@ -194,10 +194,17 @@ fn parse_directory(path: &Path) -> Result<Vec<(String, BTreeMap<String, String>)
 }
 
 fn parse_reg_file(path: &Path) -> Result<Vec<(String, BTreeMap<String, String>)>> {
-    let text = read_text_file(path)?;
+    parse_reg_text(&read_text_file(path)?, false)
+}
+
+pub(crate) fn parse_reg_text(
+    text: &str,
+    strict: bool,
+) -> Result<Vec<(String, BTreeMap<String, String>)>> {
     let marker = "\\putty\\sessions\\";
     let mut sessions = Vec::new();
     let mut current: Option<(String, BTreeMap<String, String>)> = None;
+    let mut seen = std::collections::HashSet::new();
 
     for line in text.lines() {
         let trimmed = line.trim();
@@ -205,6 +212,7 @@ fn parse_reg_file(path: &Path) -> Result<Vec<(String, BTreeMap<String, String>)>
             if let Some(session) = current.take() {
                 sessions.push(session);
             }
+            seen.clear();
             let lower = trimmed.to_ascii_lowercase();
             current = lower.find(marker).map(|index| {
                 let start = index + marker.len();
@@ -217,7 +225,12 @@ fn parse_reg_file(path: &Path) -> Result<Vec<(String, BTreeMap<String, String>)>
             continue;
         };
         if let Some((key, value)) = parse_reg_value(trimmed) {
+            if strict && !seen.insert(key.to_ascii_lowercase()) {
+                bail!("Repeated PuTTY setting");
+            }
             values.insert(key, value);
+        } else if strict && !trimmed.is_empty() && !trimmed.starts_with(';') {
+            bail!("Unsupported PuTTY setting");
         }
     }
     if let Some(session) = current {
@@ -226,7 +239,7 @@ fn parse_reg_file(path: &Path) -> Result<Vec<(String, BTreeMap<String, String>)>
     Ok(sessions)
 }
 
-fn parse_session_text(text: &str) -> BTreeMap<String, String> {
+pub(crate) fn parse_session_text(text: &str) -> BTreeMap<String, String> {
     text.lines()
         .filter_map(|line| line.trim().split_once('='))
         .map(|(key, value)| (key.trim().to_string(), value.trim().to_string()))
@@ -271,6 +284,10 @@ fn unescape_reg_string(value: &str) -> String {
 
 fn read_text_file(path: &Path) -> Result<String> {
     let bytes = fs::read(path).with_context(|| format!("Failed to read {}", path.display()))?;
+    decode_text(&bytes, path)
+}
+
+pub(crate) fn decode_text(bytes: &[u8], path: &Path) -> Result<String> {
     if bytes.starts_with(&[0xff, 0xfe]) {
         let units: Vec<u16> = bytes[2..]
             .as_chunks::<2>()
@@ -291,10 +308,10 @@ fn read_text_file(path: &Path) -> Result<String> {
         return String::from_utf16(&units)
             .with_context(|| format!("Invalid UTF-16 text in {}", path.display()));
     }
-    Ok(String::from_utf8_lossy(&bytes).into_owned())
+    Ok(String::from_utf8_lossy(bytes).into_owned())
 }
 
-fn decode_session_name(value: &str) -> String {
+pub(crate) fn decode_session_name(value: &str) -> String {
     let bytes = value.as_bytes();
     let mut decoded = Vec::with_capacity(bytes.len());
     let mut index = 0;
@@ -323,7 +340,7 @@ fn hex_value(value: u8) -> Option<u8> {
     }
 }
 
-fn putty_value<'a>(values: &'a BTreeMap<String, String>, key: &str) -> Option<&'a str> {
+pub(crate) fn putty_value<'a>(values: &'a BTreeMap<String, String>, key: &str) -> Option<&'a str> {
     values
         .iter()
         .find(|(candidate, _)| candidate.eq_ignore_ascii_case(key))

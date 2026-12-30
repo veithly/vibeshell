@@ -4,6 +4,9 @@
 //! and SSH transports shared with the CLI and existing desktop application.
 //! In particular, this crate has no Tauri, webview or plugin runtime dependency.
 
+/// GPUI channel version, including when built from the legacy CLI workspace.
+pub const GPUI_VERSION: &str = env!("CARGO_PKG_VERSION");
+
 #[path = "../../../src-tauri/src/cloud_sync/mod.rs"]
 pub mod cloud_sync;
 #[path = "../../../src-tauri/src/coding_agent/mod.rs"]
@@ -22,6 +25,9 @@ pub mod logging;
 pub mod mcp;
 #[path = "../../../src-tauri/src/network/mod.rs"]
 pub mod network;
+pub mod prediction;
+pub mod updater;
+pub use updater::{DownloadedUpdate, UpdateInfo};
 #[path = "../../../src-tauri/src/platform/app_data.rs"]
 pub mod platform;
 #[path = "../../../src-tauri/src/plugins/mod.rs"]
@@ -55,21 +61,38 @@ pub mod services;
 pub use services::server::AddServerSpec;
 
 mod backend;
-pub use backend::{Backend, BackendEvent, Profile, Target, Terminal};
+mod containers;
+pub use containers::OpenedContainer;
+mod agent_services;
+pub use agent_services::{cli_prefix, AgentServices};
+pub use backend::{
+    Backend, BackendEvent, CompletionSource, LauncherTags, Login, LoginDetails, Profile,
+    ReviewedLine, SshTiming, Target, Terminal,
+};
 
+pub(crate) mod archive;
 mod files;
 mod local_files;
 mod recordings;
 pub use recordings::legacy as legacy_recordings;
 mod tunnel_panel;
-pub use files::{Sftp, SftpCommand, SftpEntry, SftpResponse, Transfer};
-pub use recordings::{RecordingAction, RecordingPanel, TRANSCRIPT_BYTES};
+pub use files::delete::{
+    Fault as DeleteFault, Issue as DeleteIssue, Kind as DeleteKind, Outcome as DeleteOutcome,
+    Plan as DeletePlan, Report as DeleteReport,
+};
+pub use files::{
+    ArchiveOutcome, PreviewKind, Sftp, SftpCommand, SftpEntry, SftpResponse, SyncAction,
+    SyncReview, Transfer, EDIT_LIMIT, PREVIEW_TIMEOUT,
+};
+#[cfg(target_os = "macos")]
+pub use files::{MovieFile, MovieRead};
+pub use recordings::{RecordingAction, RecordingOwner, RecordingPanel, TRANSCRIPT_BYTES};
 pub use tunnel_panel::{TunnelAction, TunnelSnapshot};
 
 #[cfg(any(test, feature = "loopback-fixture"))]
 mod loopback;
 #[cfg(feature = "loopback-fixture")]
-pub use loopback::SshFixture;
+pub use loopback::{login_fixture, SshFixture, WebDavFixture};
 
 mod plugin_panel;
 pub use plugin_panel::{PluginChange, PluginReview};
@@ -82,4 +105,5 @@ pub mod profile_edit;
 pub mod bridge;
 
 mod db_profiles;
+pub use db_profiles::console as database_console;
 pub use db_profiles::{DatabaseCredential, DatabaseProfile, DatabaseProfileInput};

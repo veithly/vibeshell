@@ -12,11 +12,35 @@ pub(super) enum Direction {
 pub(super) struct Plan {
     pub(super) direction: Direction,
     folder: bool,
+    sync: bool,
     items: Vec<(PathBuf, String)>,
 }
 
 impl Plan {
-    pub(super) fn review(&self) -> String {
+    // Keep the policy visible even when a long path list is scrolled.
+    pub(super) fn warning(&self, cx: &gpui::App) -> String {
+        if self.sync {
+            localized!(
+                cx,
+                "Existing files will not be replaced. Extra remote files will be kept. No files will be deleted. Up to 10,000 entries and 32 levels; conflicts are reported.",
+                "不会替换或删除已有文件，远端独有文件将保留。最多处理 10,000 项、32 层，冲突会列出。"
+            )
+        } else if self.folder {
+            localized!(
+                cx,
+                "Up to 10,000 entries and 32 levels. No links, merges or overwrites. Completed items remain if stopped.",
+                "最多处理 10,000 项、32 层。不复制链接、不合并或覆盖。停止后保留已复制的内容。"
+            )
+        } else {
+            localized!(
+                cx,
+                "Existing files will not be replaced.",
+                "不会覆盖已有文件。"
+            )
+        }
+    }
+
+    pub(super) fn review(&self, cx: &gpui::App) -> String {
         let (local, remote) = &self.items[0];
         if self.folder {
             let local = local.display().to_string();
@@ -24,18 +48,38 @@ impl Plan {
                 Direction::Upload => (local.as_str(), remote.as_str()),
                 Direction::Download => (remote.as_str(), local.as_str()),
             };
-            return format!(
-                "Copy folder {source} to {dest}, including hidden files?\nUp to 10,000 entries and 32 levels. No links, merges or overwrites. Completed items remain if stopped."
+            if self.sync {
+                return localized!(
+                    cx,
+                    "Sync folder {source} into {dest} using the exclusions in Settings → Files?",
+                    "按设置 → 文件中的排除规则，将文件夹 {source} 同步到 {dest}？"
+                );
+            }
+            if self.direction == Direction::Upload {
+                return localized!(
+                    cx,
+                    "Copy folder {source} to {dest}, including hidden files except those excluded in Settings → Files?",
+                    "将文件夹 {source} 连同隐藏文件复制到 {dest}？会应用设置 → 文件中的排除规则。"
+                );
+            }
+            return localized!(
+                cx,
+                "Copy folder {source} to {dest}, including hidden files?",
+                "将文件夹 {source} 连同隐藏文件复制到 {dest}？"
             );
         }
         if self.items.len() == 1 {
             return match self.direction {
-                Direction::Upload => format!(
-                    "Copy {} to {remote}? Existing files will not be replaced.",
+                Direction::Upload => localized!(
+                    cx,
+                    "Copy {} to {remote}?",
+                    "将 {} 复制到 {remote}？",
                     local.display()
                 ),
-                Direction::Download => format!(
-                    "Copy {remote} to {}? Existing files will not be replaced.",
+                Direction::Download => localized!(
+                    cx,
+                    "Copy {remote} to {}?",
+                    "将 {remote} 复制到 {}？",
                     local.display()
                 ),
             };
@@ -55,17 +99,26 @@ impl Plan {
             })
             .collect::<Vec<_>>()
             .join("\n");
-        format!(
-            "Copy {} files to {destination}? Existing files will not be replaced.\n{names}",
+        localized!(
+            cx,
+            "Copy {} files to {destination}?\n{names}",
+            "将 {} 个文件复制到 {destination}？\n{names}",
             self.items.len()
         )
     }
 }
 
 pub(super) struct Running {
-    current: String,
-    progress: Transfer,
-    stopping: bool,
+    pub(super) current: String,
+    pub(super) progress: Transfer,
+    pub(super) stopping: bool,
+}
+
+impl Running {
+    pub(super) fn stop(&mut self) {
+        self.stopping = true;
+        self.progress.cancel();
+    }
 }
 
 impl Drop for Running {
@@ -78,10 +131,12 @@ impl Drop for Running {
 
 #[derive(Default)]
 pub(super) struct Report {
+    pub(super) sync: Option<updates::Receipt>,
     pub(super) total: usize,
     pub(super) completed: usize,
     pub(super) failures: Vec<String>,
-    stopped: bool,
+    pub(super) notes: Vec<String>,
+    pub(super) stopped: bool,
 }
 
 impl Panels {
@@ -111,6 +166,7 @@ impl Panels {
         self.files.prompt = Some(Prompt::Transfer(Plan {
             direction: Direction::Upload,
             folder: false,
+            sync: false,
             items,
         }));
         self.files.notice = None;
@@ -145,7 +201,7 @@ impl Panels {
             files: false,
             directories: true,
             multiple: false,
-            prompt: Some(label.into()),
+            prompt: Some(tr(cx, label).into()),
         });
         cx.notify();
         cx.spawn(async move |this, cx| {
@@ -175,6 +231,7 @@ impl Panels {
                 this.files.prompt = Some(Prompt::Transfer(Plan {
                     direction,
                     folder: true,
+                    sync: false,
                     items: vec![item],
                 }));
                 this.files.notice = None;
@@ -186,9 +243,7 @@ impl Panels {
     pub(super) fn download_selection(&mut self, cx: &mut Context<Self>) {
         let entries: Vec<_> = self
             .files
-            .selected
-            .iter()
-            .filter_map(|&i| self.files.entries.get(i))
+            .selected_entries()
             .filter(|entry| !entry.is_dir)
             .cloned()
             .collect();
@@ -210,7 +265,7 @@ impl Panels {
             files: false,
             directories: true,
             multiple: false,
-            prompt: Some("Choose destination folder".into()),
+            prompt: Some(tr(cx, "Choose destination folder").into()),
         });
         cx.spawn(async move |this, cx| {
             let picked = picker.await;
@@ -228,6 +283,7 @@ impl Panels {
                         this.files.prompt = Some(Prompt::Transfer(Plan {
                             direction: Direction::Download,
                             folder: false,
+                            sync: false,
                             items,
                         }));
                         this.files.notice = None;
@@ -241,11 +297,71 @@ impl Panels {
         .detach();
     }
 
+    /// The selected directory is the destination; otherwise use the open one.
+    pub(super) fn sync_folder_picker(
+        &mut self,
+        updates: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.files.ready() || self.files.is_local() || self.files.document.is_some() {
+            return;
+        }
+        // Toolbar access need not have focused or even clicked a list row.
+        // Revoke a held confirmation and any pending comparison on deactivation.
+        if updates {
+            self.watch_click_focus(window, cx);
+        }
+        let remote = self.files.sync_destination().to_owned();
+        let revision = self.files.rows_revision;
+        let owner = window.window_handle();
+        let generation = self.files.generation;
+        self.files.busy = Some("Selecting a folder…");
+        let picker = cx.prompt_for_paths(PathPromptOptions {
+            files: false,
+            directories: true,
+            multiple: false,
+            prompt: Some(tr(cx, "Choose folder to sync").into()),
+        });
+        cx.spawn(async move |this, cx| {
+            let picked = picker.await;
+            let _ = this.update(cx, |this, cx| {
+                if this.files.generation != generation {
+                    return;
+                }
+                this.files.busy = None;
+                let folder = match picked {
+                    Ok(Ok(Some(mut paths))) if paths.len() == 1 => paths.pop().unwrap(),
+                    Ok(Ok(None)) => return,
+                    _ => return this.fail("The system directory picker is unavailable.", cx),
+                };
+                if revision != this.files.rows_revision || remote != this.files.sync_destination() {
+                    return this.fail(tr(cx, "The entry changed. Select it again."), cx);
+                }
+                this.files.prompt_layout.reset();
+                this.files.prompt = Some(if updates {
+                    Prompt::Update(updates::Review::new(&this.files, owner, folder, remote))
+                } else {
+                    Prompt::Transfer(Plan {
+                        direction: Direction::Upload,
+                        folder: true,
+                        sync: true,
+                        items: vec![(folder, remote)],
+                    })
+                });
+                this.files.notice = None;
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
     pub(super) fn one_download(&mut self, local: PathBuf, remote: String, cx: &mut Context<Self>) {
         self.start_batch(
             Plan {
                 direction: Direction::Download,
                 folder: false,
+                sync: false,
                 items: vec![(local, remote)],
             },
             cx,
@@ -262,8 +378,10 @@ impl Panels {
         let generation = self.files.generation;
         let total = plan.items.len();
         let upload = plan.direction == Direction::Upload;
+        let chinese = crate::i18n::chinese(cx);
         self.files.busy = Some(if upload { "Uploading" } else { "Downloading" });
         self.files.notice = None;
+        self.files.deleted = None;
         self.files.report = Some(Report {
             total,
             ..Default::default()
@@ -273,6 +391,7 @@ impl Panels {
             for (index, (local, remote)) in plan.items.into_iter().enumerate() {
                 let name = remote.rsplit('/').next().unwrap_or(&remote).to_owned();
                 let command = match (plan.direction, plan.folder) {
+                    (Direction::Upload, true) if plan.sync => Command::SyncFolder { local, remote },
                     (Direction::Upload, true) => Command::UploadFolder { local, remote },
                     (Direction::Download, true) => Command::DownloadFolder { remote, local },
                     (Direction::Upload, false) => Command::Upload { local, remote },
@@ -303,7 +422,25 @@ impl Panels {
                         let mut last = None;
                         loop {
                             match receiver.try_recv() {
-                                Ok(Ok(Response::Done)) => break Ok(()),
+                                Ok(Ok(Response::Done)) => break Ok(Vec::new()),
+                                Ok(Ok(Response::FolderReport { skipped, conflicts })) => {
+                                    let mut notes = Vec::new();
+                                    if skipped > 0 {
+                                        notes.push(if chinese {
+                                            format!("已保留 {skipped} 个同名文件")
+                                        } else {
+                                            format!("{skipped} existing file(s) kept")
+                                        });
+                                    }
+                                    notes.extend(conflicts.into_iter().map(|path| {
+                                        if chinese {
+                                            format!("冲突，保留原项：{path}")
+                                        } else {
+                                            format!("Conflict kept: {path}")
+                                        }
+                                    }));
+                                    break Ok(notes);
+                                }
                                 Ok(Ok(_)) => break Err("Unexpected transfer response.".to_string()),
                                 Ok(Err(error)) => break Err(error),
                                 Err(TryRecvError::Disconnected) => {
@@ -335,7 +472,10 @@ impl Panels {
                             return true;
                         };
                         match result {
-                            Ok(()) => report.completed += 1,
+                            Ok(notes) => {
+                                report.completed += 1;
+                                report.notes.extend(notes);
+                            }
                             Err(error) => report.failures.push(format!("{name}: {error}")),
                         }
                         report.stopped = stopped;
@@ -385,41 +525,56 @@ impl Panels {
             };
             let can_stop = !running.stopping
                 && (!running.progress.publishing() || completed + failed + 1 < report.total);
+            let progress = if report.sync.is_some() {
+                format!("{} / {}", paths::size_label(bytes), paths::size_label(size))
+            } else {
+                localized!(
+                    cx,
+                    "{} / {} · {completed} done · {failed} failed",
+                    "{} / {} · 完成 {completed} · 失败 {failed}",
+                    paths::size_label(bytes),
+                    paths::size_label(size)
+                )
+            };
             return pane
                 .child(
                     div()
                         .truncate()
-                        .child(format!("{state} {}", running.current)),
+                        .child(format!("{} {}", tr(cx, state), running.current)),
                 )
                 .child(
                     row()
-                        .child(format!(
-                            "{} / {} · {completed} done · {failed} failed",
-                            paths::size_label(bytes),
-                            paths::size_label(size)
-                        ))
+                        .flex_nowrap()
+                        .child(div().flex_1().min_w_0().truncate().child(progress))
                         .when(can_stop, |bar| {
                             bar.child(button(cx, p, "Cancel transfer", |this, _, _| {
                                 if let Some(active) = &mut this.files.running {
                                     // A committed file stays committed. Stop the remainder.
-                                    active.stopping = true;
-                                    active.progress.cancel();
+                                    active.stop();
                                 }
                             }))
                         }),
                 );
         }
-        let remaining = report.total - completed - failed;
-        let heading = if report.stopped {
-            "Stopped"
+        let (title, warning) = if let Some(sync) = &report.sync {
+            sync.text(cx)
         } else {
-            "Transfer"
+            let remaining = report.total - completed - failed;
+            let heading = if report.stopped {
+                localized!(cx, "Stopped", "已停止")
+            } else {
+                localized!(cx, "Transfer", "传输")
+            };
+            let title = localized!(
+                cx,
+                "{heading}: {completed} done · {failed} failed · {remaining} skipped",
+                "{heading}：完成 {completed} · 失败 {failed} · 跳过 {remaining}"
+            );
+            (title, None)
         };
         pane = pane.child(
             row()
-                .child(format!(
-                    "{heading}: {completed} done · {failed} failed · {remaining} skipped"
-                ))
+                .child(title)
                 .child(button(cx, p, "Dismiss", |this, _, _| {
                     if !this.files.busy() {
                         this.files.report = None;
@@ -434,6 +589,19 @@ impl Panels {
                     .overflow_y_scroll()
                     .text_color(p.red)
                     .children(report.failures.iter().map(|e| div().child(e.clone()))),
+            );
+        }
+        if warning.is_some() || !report.notes.is_empty() {
+            pane = pane.child(
+                div()
+                    .id("transfer-notes")
+                    .max_h(px(82.))
+                    .overflow_y_scroll()
+                    .text_color(p.fg_dark)
+                    .when_some(warning, |list, message| {
+                        list.child(div().text_color(p.red).child(message))
+                    })
+                    .children(report.notes.iter().map(|e| div().child(e.clone()))),
             );
         }
         pane

@@ -20,7 +20,7 @@ fn name(path: &Path) -> Result<String> {
     Ok(raw.to_owned())
 }
 
-fn leaf(value: &str) -> Result<()> {
+pub(crate) fn leaf(value: &str) -> Result<()> {
     ensure!(
         !value.is_empty()
             && !matches!(value, "." | "..")
@@ -29,27 +29,10 @@ fn leaf(value: &str) -> Result<()> {
         "Invalid local file name"
     );
     #[cfg(windows)]
-    {
-        let stem = value
-            .split('.')
-            .next()
-            .unwrap_or_default()
-            .trim()
-            .to_ascii_uppercase();
-        let device = matches!(
-            stem.as_str(),
-            "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$"
-        ) || ["LPT", "COM"].iter().any(|p| {
-            stem.strip_prefix(p)
-                .is_some_and(|n| n.chars().count() == 1 && n.chars().all(char::is_numeric))
-        });
-        ensure!(
-            !device
-                && !value.ends_with([' ', '.'])
-                && !value.contains(['\\', ':', '<', '>', '"', '|', '?', '*']),
-            "Invalid Windows file name"
-        );
-    }
+    ensure!(
+        crate::sftp::portable_leaf(value),
+        "Invalid Windows file name"
+    );
     Ok(())
 }
 
@@ -57,6 +40,42 @@ fn regular_file(path: &Path) -> Result<fs::Metadata> {
     let stat = fs::symlink_metadata(path)?;
     ensure!(stat.file_type().is_file(), "Not a regular file");
     Ok(stat)
+}
+
+pub(super) fn entries(directory: &Path) -> Result<Vec<SftpEntry>> {
+    let mut entries = Vec::new();
+    for item in fs::read_dir(directory)? {
+        let item = item?;
+        let Ok(file) = item.file_name().into_string() else {
+            continue;
+        };
+        if leaf(&file).is_err() {
+            continue;
+        }
+        let stat = item.metadata()?;
+        #[cfg(unix)]
+        let permissions = {
+            use std::os::unix::fs::PermissionsExt;
+            Some(stat.permissions().mode())
+        };
+        #[cfg(not(unix))]
+        let permissions = None;
+        entries.push(SftpEntry {
+            name: file,
+            identity: Some(crate::files::delete::identity(&stat)),
+            path: name(&item.path())?,
+            is_dir: stat.is_dir(),
+            size: stat.len(),
+            permissions,
+            modified: stat
+                .modified()
+                .ok()
+                .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                .and_then(|d| u32::try_from(d.as_secs()).ok()),
+        });
+    }
+    entries.sort_by(|a, b| b.is_dir.cmp(&a.is_dir).then_with(|| a.name.cmp(&b.name)));
+    Ok(entries)
 }
 
 pub(super) fn execute(
@@ -107,37 +126,7 @@ pub(super) fn execute(
                 }
             }
             let directory = fs::canonicalize(path)?;
-            let mut entries = Vec::new();
-            for item in fs::read_dir(&directory)? {
-                let item = item?;
-                let Ok(file) = item.file_name().into_string() else {
-                    continue;
-                };
-                if leaf(&file).is_err() {
-                    continue;
-                }
-                let stat = item.metadata()?;
-                #[cfg(unix)]
-                let permissions = {
-                    use std::os::unix::fs::PermissionsExt;
-                    Some(stat.permissions().mode())
-                };
-                #[cfg(not(unix))]
-                let permissions = None;
-                entries.push(SftpEntry {
-                    name: file,
-                    path: name(&item.path())?,
-                    is_dir: stat.is_dir(),
-                    size: stat.len(),
-                    permissions,
-                    modified: stat
-                        .modified()
-                        .ok()
-                        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-                        .and_then(|d| u32::try_from(d.as_secs()).ok()),
-                });
-            }
-            entries.sort_by(|a, b| b.is_dir.cmp(&a.is_dir).then_with(|| a.name.cmp(&b.name)));
+            let entries = entries(&directory)?;
             *location = Some(name(&directory)?);
             return Ok(SftpResponse::Entries(entries));
         }
@@ -150,17 +139,22 @@ pub(super) fn execute(
                 .read_to_end(&mut data)?;
             ensure!(
                 data.len() <= EDIT_LIMIT,
-                "File exceeds the 1 MiB editor limit"
+                "File exceeds the 4 MiB editor limit"
             );
             return Ok(SftpResponse::Data(data));
         }
-        SftpCommand::SaveDocument(_) | SftpCommand::ObserveDocument(_) => {
+        SftpCommand::Preview { .. }
+        | SftpCommand::ReopenPreview { .. }
+        | SftpCommand::SaveDocument(_)
+        | SftpCommand::ObserveDocument(_) => {
             anyhow::bail!("An SSH session is required for this remote document operation")
         }
         SftpCommand::Write { path, data } => {
             ensure!(
-                data.len() <= EDIT_LIMIT,
-                "Content exceeds the 1 MiB editor limit"
+                data.len() <= EDIT_LIMIT
+                    && !data.contains(&0)
+                    && std::str::from_utf8(&data).is_ok(),
+                "Use UTF-8 text without NUL bytes, up to 4 MiB."
             );
             let path = child(&path)?;
             let existing = regular_file(&path)?;
@@ -172,6 +166,7 @@ pub(super) fn execute(
             staged.persist(path)?;
         }
         SftpCommand::Mkdir(path) => fs::create_dir(child(&path)?)?,
+        SftpCommand::Delete(_) => anyhow::bail!("Use the original file queue"),
         SftpCommand::RemoveFile(path) => fs::remove_file(child(&path)?)?,
         SftpCommand::Rmdir(path) => fs::remove_dir(child(&path)?)?,
         SftpCommand::Rename { from, to } => {
@@ -183,8 +178,15 @@ pub(super) fn execute(
             }
             fs::rename(child(&from)?, target)?;
         }
-        SftpCommand::UploadFolder { .. } | SftpCommand::DownloadFolder { .. } => {
+        SftpCommand::UploadFolder { .. }
+        | SftpCommand::DownloadFolder { .. }
+        | SftpCommand::CompareFolder { .. }
+        | SftpCommand::ApplyFolder(_)
+        | SftpCommand::SyncFolder { .. } => {
             anyhow::bail!("Folder transfers require an active SFTP session")
+        }
+        SftpCommand::Compress { .. } | SftpCommand::Extract { .. } => {
+            anyhow::bail!("Archives require an active SFTP session")
         }
         SftpCommand::Upload { local, remote } => transfer.local_copy(&local, &child(&remote)?)?,
         SftpCommand::Download { remote, local } => transfer.local_copy(&child(&remote)?, &local)?,

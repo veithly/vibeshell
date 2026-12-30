@@ -235,6 +235,15 @@ pub enum PluginOutputKind {
     Table,
 }
 
+/// Local identity only. Replacing an installation invalidates its bookmarks;
+/// changing grants invalidates approvals but leaves those bookmarks intact.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PluginLifetime {
+    pub instance: [u8; 16],
+    pub grant_epoch: i64,
+    pub accepts_legacy_bookmark: bool,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PluginRecord {
@@ -245,6 +254,8 @@ pub struct PluginRecord {
     pub granted_permissions: Vec<PluginPermission>,
     pub settings: Value,
     pub installed_at: Option<i64>,
+    #[serde(skip)]
+    pub lifetime: Option<PluginLifetime>,
 }
 
 #[derive(Clone, Serialize, Deserialize)]

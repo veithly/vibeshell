@@ -1,5 +1,6 @@
 //! Native adapter -> russh -> ephemeral loopback SSH + in-memory SFTP.
-//! The fixture does not execute commands, read user keys or require sshd.
+//! No command interpreter, user keys or sshd. Only the opt-in archive test
+//! can invoke tools, with hardcoded programs, arguments and synthetic data.
 //! Even the encryption key files live under a disposable profile root.
 
 #[cfg(test)]
@@ -16,7 +17,7 @@ use russh_sftp::protocol::{
     Data, File, FileAttributes, Handle, Name, OpenFlags, Status, StatusCode,
 };
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     sync::{
         atomic::{AtomicUsize, Ordering},
         Arc,
@@ -29,7 +30,17 @@ use std::time::Duration;
 #[cfg(test)]
 const WAIT: Duration = Duration::from_secs(12);
 
+#[cfg(all(feature = "loopback-fixture", target_os = "macos"))]
+mod archives;
 mod document_store;
+#[cfg(feature = "loopback-fixture")]
+pub mod login_fixture;
+#[cfg(feature = "loopback-fixture")]
+mod webdav;
+#[cfg(feature = "loopback-fixture")]
+pub use webdav::WebDavFixture;
+#[cfg(all(test, feature = "loopback-fixture", target_os = "macos"))]
+mod movie_preview;
 #[cfg(test)]
 mod transfers;
 
@@ -38,14 +49,38 @@ mod reviewed_routes;
 
 #[derive(Default)]
 struct SftpTraffic {
+    delete_samples: bool,
+    #[cfg(feature = "loopback-fixture")]
+    plugin_samples: std::sync::OnceLock<HashMap<Vec<u8>, Vec<u8>>>,
+    #[cfg(all(feature = "loopback-fixture", target_os = "macos"))]
+    archive_samples: bool,
+    removals: std::sync::Mutex<Vec<String>>,
     channels: AtomicUsize,
     renames: AtomicUsize,
     closes_after_publish: AtomicUsize,
     resume_observation: tokio::sync::Notify,
+    movie_paused: tokio::sync::Notify,
+    // Only protocol tests need synthetic resize messages. A real TTY does not
+    // inject window dimensions into the middle of commands typed in the UI.
+    quiet_resize: bool,
+    prompt: bool,
+    #[cfg(test)]
+    gate: ChannelGate,
+}
+
+#[cfg(test)]
+#[derive(Default)]
+struct ChannelGate {
+    armed: std::sync::atomic::AtomicBool,
+    opened: tokio::sync::Notify,
+    resume: tokio::sync::Notify,
+    closed: tokio::sync::Notify,
 }
 
 #[derive(Clone)]
 struct Fixture {
+    #[cfg(feature = "loopback-fixture")]
+    login: Option<Arc<login_fixture::Probe>>,
     exec_requests: Arc<AtomicUsize>,
     status_reads: Arc<AtomicUsize>,
     auth: Arc<AtomicUsize>,
@@ -57,11 +92,24 @@ struct Fixture {
 impl server::Server for Fixture {
     type Handler = Peer;
     fn new_client(&mut self, _: Option<std::net::SocketAddr>) -> Peer {
+        let files = if self.traffic.delete_samples {
+            MemoryFiles::delete_samples()
+        } else {
+            MemoryFiles::default()
+        };
+        #[cfg(all(feature = "loopback-fixture", target_os = "macos"))]
+        let files = if self.traffic.archive_samples {
+            MemoryFiles::archive_samples()
+        } else {
+            files
+        };
         Peer {
             fixture: self.clone(),
             channels: HashMap::new(),
-            files: Arc::default(),
-            shell: None,
+            files: Arc::new(tokio::sync::Mutex::new(files)),
+            shells: HashSet::new(),
+            #[cfg(test)]
+            gated: None,
             size: (0, 0),
             reverse: None,
         }
@@ -72,7 +120,9 @@ struct Peer {
     files: Arc<tokio::sync::Mutex<MemoryFiles>>,
     fixture: Fixture,
     channels: HashMap<ChannelId, Channel<server::Msg>>,
-    shell: Option<ChannelId>,
+    shells: HashSet<ChannelId>,
+    #[cfg(test)]
+    gated: Option<ChannelId>,
     size: (u32, u32),
     reverse: Option<(u32, tokio::sync::oneshot::Sender<()>)>,
 }
@@ -85,6 +135,12 @@ impl server::Handler for Peer {
         password: &str,
     ) -> Result<server::Auth, Self::Error> {
         self.fixture.auth.fetch_add(1, Ordering::SeqCst);
+        #[cfg(feature = "loopback-fixture")]
+        if let Some(probe) = &self.fixture.login {
+            if let Some(rejection) = probe.password_rejection() {
+                return Ok(rejection);
+            }
+        }
         Ok(
             if self.fixture.client_key.is_none()
                 && user == "fixture"
@@ -95,6 +151,18 @@ impl server::Handler for Peer {
                 server::Auth::reject()
             },
         )
+    }
+    #[cfg(feature = "loopback-fixture")]
+    async fn auth_keyboard_interactive<'a>(
+        &'a mut self,
+        user: &str,
+        _: &str,
+        response: Option<server::Response<'a>>,
+    ) -> Result<server::Auth, Self::Error> {
+        let Some(probe) = &self.fixture.login else {
+            return Ok(server::Auth::reject());
+        };
+        Ok(probe.interactive(user, response).await)
     }
     async fn auth_publickey(
         &mut self,
@@ -127,6 +195,10 @@ impl server::Handler for Peer {
                 .await;
             return Ok(());
         }
+        #[cfg(feature = "loopback-fixture")]
+        if let Some(probe) = &self.fixture.login {
+            probe.bridges.fetch_add(1, Ordering::SeqCst);
+        }
         let mut target = tokio::net::TcpStream::connect(("127.0.0.1", port as u16)).await?;
         reply.accept().await;
         tokio::spawn(async move {
@@ -143,10 +215,16 @@ impl server::Handler for Peer {
         port: &mut u32,
         session: &mut server::Session,
     ) -> Result<bool, Self::Error> {
-        if self.reverse.is_some() || address != "127.0.0.1" || *port != 0 {
+        // A nonzero port may only be the fixture's own occupied target.
+        if self.reverse.is_some()
+            || address != "127.0.0.1"
+            || (*port != 0 && Some(*port) != self.fixture.destination.map(u32::from))
+        {
             return Ok(false);
         }
-        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await?;
+        let Ok(listener) = tokio::net::TcpListener::bind(("127.0.0.1", *port as u16)).await else {
+            return Ok(false);
+        };
         let assigned = u32::from(listener.local_addr()?.port());
         let handle = session.handle();
         let (stop, stopped) = tokio::sync::oneshot::channel();
@@ -186,8 +264,31 @@ impl server::Handler for Peer {
         reply: server::ChannelOpenHandle,
         _: &mut server::Session,
     ) -> Result<(), Self::Error> {
+        #[cfg(test)]
+        {
+            let gate = &self.fixture.traffic.gate;
+            if gate.armed.swap(false, Ordering::SeqCst) {
+                self.gated = Some(channel.id());
+                gate.opened.notify_one();
+                tokio::time::timeout(WAIT, gate.resume.notified())
+                    .await
+                    .unwrap();
+            }
+        }
         self.channels.insert(channel.id(), channel);
         reply.accept().await;
+        Ok(())
+    }
+    #[cfg(test)]
+    async fn channel_close(
+        &mut self,
+        id: ChannelId,
+        _: &mut server::Session,
+    ) -> Result<(), Self::Error> {
+        if self.gated == Some(id) {
+            self.gated = None;
+            self.fixture.traffic.gate.closed.notify_one();
+        }
         Ok(())
     }
     async fn pty_request(
@@ -209,8 +310,18 @@ impl server::Handler for Peer {
         id: ChannelId,
         s: &mut server::Session,
     ) -> Result<(), Self::Error> {
-        self.shell = Some(id);
+        // Only SFTP reads the channel stream. Shell input goes through data();
+        // retaining its unread duplicate queue would stall russh at 100 messages.
+        self.channels.remove(&id);
+        self.shells.insert(id);
+        #[cfg(feature = "loopback-fixture")]
+        if let Some(probe) = &self.fixture.login {
+            probe.shells.fetch_add(1, Ordering::SeqCst);
+        }
         s.channel_success(id)?;
+        if self.fixture.traffic.prompt {
+            return s.data(id, b"fixture $ ".to_vec());
+        }
         s.data(
             id,
             format!("pty:{}x{}", self.size.0, self.size.1).into_bytes(),
@@ -225,6 +336,9 @@ impl server::Handler for Peer {
         _: u32,
         s: &mut server::Session,
     ) -> Result<(), Self::Error> {
+        if self.fixture.traffic.quiet_resize {
+            return Ok(());
+        }
         s.data(id, format!("size:{cols}x{rows}").into_bytes())
     }
     async fn data(
@@ -233,8 +347,11 @@ impl server::Handler for Peer {
         bytes: &[u8],
         s: &mut server::Session,
     ) -> Result<(), Self::Error> {
-        if self.shell == Some(id) {
+        if self.shells.contains(&id) {
             s.data(id, bytes.to_vec())?;
+            if self.fixture.traffic.prompt && bytes.ends_with(b"\r") {
+                s.data(id, b"\nfixture $ ".to_vec())?;
+            }
         }
         Ok(())
     }
@@ -244,8 +361,39 @@ impl server::Handler for Peer {
         data: &[u8],
         s: &mut server::Session,
     ) -> Result<(), Self::Error> {
-        // Protocol fixture only: no command interpreter or process is invoked.
+        self.channels.remove(&id);
         self.fixture.exec_requests.fetch_add(1, Ordering::SeqCst);
+        #[cfg(all(feature = "loopback-fixture", target_os = "macos"))]
+        if self.fixture.traffic.archive_samples {
+            let mut files = self.files.lock().await;
+            let Some((code, acknowledge)) = files.archive_case(data) else {
+                return s.channel_failure(id);
+            };
+            s.channel_success(id)?;
+            if acknowledge {
+                s.exit_status_request(id, code)?;
+            }
+            s.eof(id)?;
+            return s.close(id);
+        }
+        #[cfg(feature = "loopback-fixture")]
+        if let Some(samples) = self.fixture.traffic.plugin_samples.get() {
+            if data != crate::services::session::REMOTE_STATUS_COMMAND.as_bytes() {
+                let Some(row) = samples.get(data) else {
+                    return s.channel_failure(id);
+                };
+                s.channel_success(id)?;
+                s.data(id, row.clone())?;
+                s.exit_status_request(id, 0)?;
+                s.eof(id)?;
+                return s.close(id);
+            }
+        }
+        if data.starts_with(b"docker ") {
+            if let Some(result) = container_wire(self, id, data, s) {
+                return result;
+            }
+        }
         if data == crate::services::session::REMOTE_STATUS_COMMAND.as_bytes() {
             // One fixed wire response per status exec; never interpret the command.
             let n = self.fixture.status_reads.fetch_add(1, Ordering::SeqCst);
@@ -270,6 +418,13 @@ impl server::Handler for Peer {
             s.channel_success(id)?;
             s.data(id, b"qa-missing-tool: not found\n".to_vec())?;
             s.exit_status_request(id, 127)?;
+            s.eof(id)?;
+            return s.close(id);
+        }
+        if data == b"qa-access-denied" {
+            s.channel_success(id)?;
+            s.extended_data(id, 1, b"fixture: permission denied\n".to_vec())?;
+            s.exit_status_request(id, 1)?;
             s.eof(id)?;
             return s.close(id);
         }
@@ -330,6 +485,86 @@ impl server::Handler for Peer {
     }
 }
 
+// No shell or Docker daemon. Reply only to the inventory, inspect and PTY
+// handshake vectors used by the native container tests.
+fn container_wire(
+    peer: &mut Peer,
+    id: ChannelId,
+    bytes: &[u8],
+    s: &mut server::Session,
+) -> Option<Result<(), russh::Error>> {
+    let command = std::str::from_utf8(bytes).ok()?;
+    let fixture = [
+        ("alpha", 'a', true),
+        ("beta", 'b', true),
+        ("offline", 'c', false),
+        ("replaced", 'd', true),
+    ];
+    let reply = |s: &mut server::Session, data: String| {
+        s.channel_success(id)?;
+        s.data(id, data.into_bytes())?;
+        s.exit_status_request(id, 0)?;
+        s.eof(id)?;
+        s.close(id)
+    };
+    if command == "docker ps --all --no-trunc --format '{{json .}}'" {
+        let rows=fixture.iter().map(|(name,c,running)|serde_json::json!({
+            "ID":c.to_string().repeat(64),"Names":name,"Image":"fixture:1",
+            "State":if *running {"running"} else {"exited"},"Status":if *running {"Up"} else {"Exited"}
+        }).to_string()).collect::<Vec<_>>().join("\n");
+        return Some(reply(s, rows));
+    }
+    for (name, c, running) in fixture {
+        let full = c.to_string().repeat(64);
+        if command.starts_with("docker inspect --type container --format ")
+            && command.ends_with(&format!(" -- '{full}'"))
+        {
+            let actual = if name == "replaced" {
+                "e".repeat(64)
+            } else {
+                full
+            };
+            return Some(reply(
+                s,
+                serde_json::json!({"id":actual,"name":format!("/{name}"),"running":running})
+                    .to_string(),
+            ));
+        }
+        if !running
+            || !command.starts_with("docker exec -it ")
+            || !command.contains(&format!(" -- '{full}' "))
+        {
+            continue;
+        }
+        let nonce = command
+            .split_once("vibeshell-container;")?
+            .1
+            .split_once(r"\007")?
+            .0;
+        if nonce.len() != 32 || !nonce.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Some(s.channel_failure(id));
+        }
+        if command.contains("'/bin/zsh'") {
+            return Some(reply(s, "shell not installed".into()));
+        }
+        if command.contains("'/bin/ash'") {
+            return Some(reply(s, "\x1b]999;vibeshell-container;stale\x07".into()));
+        }
+        if command.contains("'/bin/bash'")
+            && !command.contains("--user '1000:1000' --workdir '/app/测试' ")
+        {
+            return Some(s.channel_failure(id));
+        }
+        peer.shells.insert(id);
+        return Some((|| {
+            s.channel_success(id)?;
+            s.data(id, b"\x1b]999;vibeshell-container;".to_vec())?;
+            s.data(id, format!("{nonce}\x07{name} $ ").into_bytes())
+        })());
+    }
+    None
+}
+
 // Match *only* the read-only test vectors below. A manifest contributes
 // argument formatting for the long clients; no command is interpreted.
 fn dashboard_sample(command: &[u8]) -> Option<&'static [u8]> {
@@ -383,8 +618,37 @@ fn dashboard_sample(command: &[u8]) -> Option<&'static [u8]> {
 struct MemoryFiles {
     files: HashMap<String, Vec<u8>>,
     dirs: std::collections::HashSet<String>,
+    links: HashMap<String, String>,
     listed: bool,
+    #[cfg(all(feature = "loopback-fixture", target_os = "macos"))]
+    archives: Option<tempfile::TempDir>,
 }
+impl MemoryFiles {
+    fn delete_samples() -> Self {
+        let mut tree = Self::default();
+        for folder in ["D 中", "D 中/Nested", "Kept"] {
+            tree.dirs.insert(format!("/fixture/{folder}"));
+        }
+        for file in [
+            "D 中/.hidden",
+            "D 中/Nested/child.txt",
+            "Kept/safe.txt",
+            ".hidden",
+            "a.txt",
+            "locked.txt",
+            "z.txt",
+        ] {
+            tree.files
+                .insert(format!("/fixture/{file}"), file.as_bytes().to_owned());
+        }
+        for link in ["D 中/Nested/external", "link"] {
+            tree.links
+                .insert(format!("/fixture/{link}"), "/fixture/Kept".into());
+        }
+        tree
+    }
+}
+
 fn success(id: u32) -> Status {
     Status {
         id,
@@ -482,6 +746,16 @@ impl russh_sftp::server::Handler for MemoryFiles {
         Ok(success(id))
     }
 
+    // STAT follows the synthetic links, LSTAT reports the link itself.
+    async fn stat(
+        &mut self,
+        id: u32,
+        path: String,
+    ) -> Result<russh_sftp::protocol::Attrs, StatusCode> {
+        let target = self.links.get(&path).cloned().unwrap_or(path);
+        self.lstat(id, target).await
+    }
+
     async fn lstat(
         &mut self,
         id: u32,
@@ -490,6 +764,8 @@ impl russh_sftp::server::Handler for MemoryFiles {
         let mut attrs = FileAttributes::empty();
         if path == "/fixture" || self.dirs.contains(&path) {
             attrs.set_dir(true);
+        } else if self.links.contains_key(&path) {
+            attrs.set_symlink(true);
         } else {
             let file = self.files.get(&path).ok_or(StatusCode::NoSuchFile)?;
             attrs.set_regular(true);
@@ -514,7 +790,26 @@ impl russh_sftp::server::Handler for MemoryFiles {
         if path.starts_with("/cleanup-denied/") {
             return Err(StatusCode::PermissionDenied);
         }
-        self.files.remove(&path).ok_or(StatusCode::NoSuchFile)?;
+        if self.links.remove(&path).is_none() {
+            self.files.remove(&path).ok_or(StatusCode::NoSuchFile)?;
+        }
+        Ok(success(id))
+    }
+
+    async fn rmdir(&mut self, id: u32, path: String) -> Result<Status, StatusCode> {
+        let prefix = format!("{path}/");
+        if self
+            .dirs
+            .iter()
+            .chain(self.files.keys())
+            .chain(self.links.keys())
+            .any(|p| p.starts_with(&prefix))
+        {
+            return Err(StatusCode::Failure);
+        }
+        if !self.dirs.remove(&path) {
+            return Err(StatusCode::NoSuchFile);
+        }
         Ok(success(id))
     }
 
@@ -539,6 +834,7 @@ impl russh_sftp::server::Handler for MemoryFiles {
         Ok(success(id))
     }
     async fn realpath(&mut self, id: u32, path: String) -> Result<Name, StatusCode> {
+        let path = self.links.get(&path).cloned().unwrap_or(path);
         Ok(Name {
             id,
             files: vec![File::dummy(if path.starts_with('/') {
@@ -550,7 +846,8 @@ impl russh_sftp::server::Handler for MemoryFiles {
     }
     async fn opendir(&mut self, id: u32, path: String) -> Result<Handle, StatusCode> {
         self.listed = false;
-        Ok(Handle { id, handle: path })
+        let handle = self.links.get(&path).cloned().unwrap_or(path);
+        Ok(Handle { id, handle })
     }
     async fn readdir(&mut self, id: u32, directory: String) -> Result<Name, StatusCode> {
         if self.listed {
@@ -573,6 +870,15 @@ impl russh_sftp::server::Handler for MemoryFiles {
                 if parent == directory {
                     let mut attrs = FileAttributes::empty();
                     attrs.set_dir(true);
+                    files.push(File::new(name, attrs));
+                }
+            }
+        }
+        for path in self.links.keys() {
+            if let Some((parent, name)) = path.rsplit_once('/') {
+                if parent == directory {
+                    let mut attrs = FileAttributes::empty();
+                    attrs.set_symlink(true);
                     files.push(File::new(name, attrs));
                 }
             }
@@ -632,6 +938,8 @@ fn serve_counted(
     let port = socket.local_addr().unwrap().port();
     let auth = Arc::new(AtomicUsize::new(0));
     let mut fixture = Fixture {
+        #[cfg(feature = "loopback-fixture")]
+        login: None,
         status_reads,
         exec_requests,
         auth: auth.clone(),
@@ -666,6 +974,7 @@ pub struct SshFixture {
     pub backend: crate::Backend,
     pub profile: crate::Profile,
     pub destination: u16,
+    pub fingerprint: String,
     pub auth: Arc<AtomicUsize>,
     pub status_reads: Arc<AtomicUsize>,
     pub exec_requests: Arc<AtomicUsize>,
@@ -677,14 +986,121 @@ pub struct SshFixture {
 #[cfg(feature = "loopback-fixture")]
 impl SshFixture {
     pub fn new() -> Self {
+        Self::with_prompt(false)
+    }
+
+    /// Only exact, pre-rendered catalog vectors and the fixed status read.
+    /// Even for a guarded action, nothing is parsed or executed by the peer.
+    pub fn with_plugin_samples() -> Self {
+        use crate::plugins::{builtin_catalog, render_remote_command, PluginEntry};
+        let f = Self::new();
+        let mut samples = HashMap::new();
+        for manifest in builtin_catalog().unwrap() {
+            let PluginEntry::Commands { actions } = manifest.entry else {
+                continue;
+            };
+            for action in actions {
+                assert!(!action.elevate);
+                let inputs = action
+                    .inputs
+                    .iter()
+                    .map(|input| {
+                        let value = match input.id.as_str() {
+                            "pid" => "4242".to_owned(),
+                            "section" => "all".to_owned(),
+                            "setting" => "maxmemory".to_owned(),
+                            key => format!("fixture-{key}"),
+                        };
+                        (input.id.clone(), serde_json::Value::String(value))
+                    })
+                    .collect();
+                let wire = render_remote_command(&action, &inputs).unwrap();
+                let row = match action.id.as_str() {
+                    "postgres-query-csv" | "sqlite-query-csv" => {
+                        format!("id,value\n1,fixture-{}\n", action.id)
+                    }
+                    "mysql-query-batch" => "id\tvalue\n1\tfixture-mysql-query-batch\n".to_owned(),
+                    "running-containers" | "exited-containers" => {
+                        format!("id\tfixture-{}\timage\tstate\tstatus\tport\n", action.id)
+                    }
+                    "containers" => "id\tfixture-containers\timage\tstatus\tport\n".to_owned(),
+                    "stats" => "fixture-stats\t2%\t4M\t1K\t3K\n".to_owned(),
+                    "images" => "fixture-images\tid\t4M\ttoday\n".to_owned(),
+                    "volumes" | "networks" => format!("fixture-{}\tdriver\tlocal\n", action.id),
+                    _ => format!("fixture-{}\n", action.id),
+                };
+                assert!(
+                    samples
+                        .insert(wire.into_bytes(), row.into_bytes())
+                        .is_none(),
+                    "Duplicate wire vector: {}",
+                    action.id
+                );
+            }
+        }
+        assert!(f.traffic.plugin_samples.set(samples).is_ok());
+        f
+    }
+
+    pub fn with_prompt(prompt: bool) -> Self {
+        Self::start(prompt, false, false, false)
+    }
+
+    /// Raw binary echo on the only permitted destination. No shell or SSH banner.
+    pub fn with_tcp_echo() -> Self {
+        Self::start(true, false, false, true)
+    }
+
+    /// Simulate a lost transport without closing the client or the test profile.
+    pub fn disconnect_peer(self) -> tempfile::TempDir {
+        self._root
+    }
+
+    pub fn with_delete_samples() -> Self {
+        Self::start(false, true, false, false)
+    }
+
+    pub fn removal_requests(&self) -> Vec<String> {
+        self.traffic.removals.lock().unwrap().clone()
+    }
+
+    #[cfg(target_os = "macos")]
+    pub fn with_archive_samples() -> Self {
+        Self::start(false, false, true, false)
+    }
+
+    fn start(prompt: bool, delete_samples: bool, _archive_samples: bool, tcp_echo: bool) -> Self {
         let root = tempfile::tempdir().unwrap();
         let backend = crate::Backend::open_at(root.path()).unwrap();
         let rt = tokio::runtime::Runtime::new().unwrap();
-        let (destination, _, _) = serve(&rt, None, None);
-        let traffic = Arc::<SftpTraffic>::default();
+        let destination = if tcp_echo {
+            let listener = rt
+                .block_on(tokio::net::TcpListener::bind(("127.0.0.1", 0)))
+                .unwrap();
+            let port = listener.local_addr().unwrap().port();
+            rt.spawn(async move {
+                while let Ok((socket, _)) = listener.accept().await {
+                    tokio::spawn(async move {
+                        let (mut reader, mut writer) = socket.into_split();
+                        let _ = tokio::io::copy(&mut reader, &mut writer).await;
+                    });
+                }
+            });
+            port
+        } else {
+            serve(&rt, None, None).0
+        };
+        let traffic = Arc::new(SftpTraffic {
+            quiet_resize: true,
+            prompt,
+            delete_samples,
+            #[cfg(target_os = "macos")]
+            archive_samples: _archive_samples,
+            ..Default::default()
+        });
         let status_reads = Arc::<AtomicUsize>::default();
         let exec_requests = Arc::<AtomicUsize>::default();
-        let (port, auth, _) = serve_counted(
+        let (port, auth, fingerprint) = serve_counted(
             &rt,
             None,
             Some(destination),
@@ -707,6 +1123,7 @@ impl SshFixture {
             backend,
             profile,
             destination,
+            fingerprint,
             auth,
             status_reads,
             exec_requests,
@@ -732,12 +1149,22 @@ impl SshFixture {
 
 #[test]
 fn plugin_review_roundtrips_on_its_existing_ssh_transport() {
+    use crate::mcp::server::AgentActivityStatus;
     use crate::PluginChange;
     use serde_json::json;
     let root = tempfile::tempdir().unwrap();
     let backend = Backend::open_at(root.path()).unwrap();
     let rt = tokio::runtime::Runtime::new().unwrap();
-    let (port, auth, _) = serve(&rt, None, None);
+    let traffic = Arc::<SftpTraffic>::default();
+    let execs = Arc::<AtomicUsize>::default();
+    let (port, auth, _) = serve_counted(
+        &rt,
+        None,
+        None,
+        Arc::default(),
+        execs.clone(),
+        traffic.clone(),
+    );
     let profile = backend
         .add_profile(AddServerSpec {
             name: "plugin-fixture".into(),
@@ -767,23 +1194,24 @@ fn plugin_review_roundtrips_on_its_existing_ssh_transport() {
         }]}
     })
     .to_string();
-    let grant = |json: &str| {
-        let imported = backend.import_plugin(json).unwrap();
-        backend
-            .change_plugin(&imported, PluginChange::Enable(true))
-            .unwrap();
-        backend
-            .plugins()
+    let current = |host: &Backend| {
+        host.plugins()
             .unwrap()
             .into_iter()
             .find(|r| r.manifest.id == "example.inert")
             .unwrap()
     };
-    let record = grant(&manifest);
-    let prepare = || {
+    let grant = |json: &str| {
+        let imported = backend.import_plugin(json).unwrap();
+        backend
+            .change_plugin(&imported, PluginChange::Enable(true))
+            .unwrap();
+        current(&backend)
+    };
+    let prepare = |record: &crate::plugins::PluginRecord| {
         backend
             .review_plugin(
-                &record,
+                record,
                 &id,
                 false,
                 "echo",
@@ -791,24 +1219,80 @@ fn plugin_review_roundtrips_on_its_existing_ssh_transport() {
             )
             .unwrap()
     };
-    let review = prepare();
+    let run =
+        |review: crate::PluginReview| review.run(&backend).unwrap().recv_timeout(WAIT).unwrap();
+    let record = grant(&manifest);
+    let review = prepare(&record);
     assert!(review.guarded());
-    let result = review
-        .run(&backend)
-        .unwrap()
-        .recv_timeout(WAIT)
-        .unwrap()
+    assert_eq!(run(review).unwrap().output, "fixture-response");
+    // Bypass the GPUI controls entirely: the asynchronous dispatch must
+    // reject a pre-revocation approval even when the command still matches.
+    let revoked = prepare(&record);
+    let other = Backend::open_at(root.path()).unwrap();
+    other
+        .change_plugin(&record, PluginChange::Enable(false))
         .unwrap();
-    assert_eq!(result.output, "fixture-response");
-    let stale = prepare();
+    other
+        .change_plugin(&current(&other), PluginChange::Enable(true))
+        .unwrap();
+    assert!(run(revoked).unwrap_err().contains("changed"));
+    assert_eq!(run(prepare(&record)).unwrap().output, "fixture-response");
+
+    // Revoke from another connection *after* dispatch but before SSH accepts
+    // the channel. Both regrant and an identical import must invalidate it.
+    let gate = &traffic.gate;
+    let wait = |signal: &tokio::sync::Notify| {
+        rt.block_on(async { tokio::time::timeout(WAIT, signal.notified()).await.unwrap() });
+    };
+    let latest = || {
+        backend
+            .database()
+            .agent_activity_list(None, None, 10)
+            .unwrap()
+            .into_iter()
+            .find(|row| row.event.tool == "ui.plugin")
+            .unwrap()
+            .event
+    };
+    for replace in [false, true] {
+        let before = execs.load(Ordering::SeqCst);
+        let original = current(&backend);
+        gate.armed.store(true, Ordering::SeqCst);
+        let pending = prepare(&original).run(&backend).unwrap();
+        wait(&gate.opened);
+        let started = latest();
+        assert_eq!(started.status, AgentActivityStatus::Started);
+        if replace {
+            other.import_plugin(&manifest).unwrap();
+        } else {
+            other
+                .change_plugin(&original, PluginChange::Enable(false))
+                .unwrap();
+        }
+        other
+            .change_plugin(&current(&other), PluginChange::Enable(true))
+            .unwrap();
+        gate.resume.notify_one();
+        let outcome = pending.recv_timeout(WAIT).unwrap();
+        assert_eq!(execs.load(Ordering::SeqCst), before);
+        assert!(outcome.unwrap_err().contains("changed"));
+        wait(&gate.closed);
+        let done = latest();
+        assert_eq!(done.id, started.id);
+        assert_eq!(done.status, AgentActivityStatus::Failed);
+        assert_eq!(
+            run(prepare(&current(&backend))).unwrap().output,
+            "fixture-response"
+        );
+        assert_eq!(execs.load(Ordering::SeqCst), before + 1);
+    }
+    let record = current(&backend);
+    let stale = prepare(&record);
+    let replaced = grant(&manifest);
+    assert!(run(stale).unwrap_err().contains("changed"));
+    let stale = prepare(&replaced);
     grant(&manifest.replace("inert-fixture", "changed-fixture"));
-    assert!(stale
-        .run(&backend)
-        .unwrap()
-        .recv_timeout(WAIT)
-        .unwrap()
-        .unwrap_err()
-        .contains("changed"));
+    assert!(run(stale).unwrap_err().contains("changed"));
     assert_eq!(auth.load(Ordering::SeqCst), 1);
     terminal.send(b"unchanged PTY".to_vec()).unwrap();
     expect_output(&terminal, b"unchanged PTY");
@@ -843,6 +1327,7 @@ fn saved_profile_trust_pty_resize_sftp_and_reconnect() {
     terminal.trust(false).unwrap();
     assert!(matches!(next(&terminal), BackendEvent::Error(_)));
     assert!(matches!(next(&terminal), BackendEvent::Closed));
+    assert!(terminal.failed());
     trust.reload().unwrap();
     assert!(trust.list().is_empty());
     assert_eq!(auth.load(Ordering::SeqCst), 0);
@@ -875,6 +1360,13 @@ fn saved_profile_trust_pty_resize_sftp_and_reconnect() {
         fingerprint
     );
     expect_output(&terminal, b"pty:95x31");
+    let tracker = &backend.sessions.agent_input_tracker;
+    let review = rt.block_on(tracker.lock_session(&id));
+    terminal.send(b"must not run later".to_vec()).unwrap();
+    assert!(matches!(next(&terminal), BackendEvent::Error(e) if e.contains("not sent")));
+    assert!(!terminal.failed());
+    assert!(tracker.try_lock_session("other-session").is_some());
+    drop(review);
     terminal.send(vec![0xc3, 0xa9, 0, 0xff]).unwrap();
     expect_output(&terminal, &[0xc3, 0xa9, 0, 0xff]);
     terminal.resize(127, 39).unwrap();
@@ -903,7 +1395,7 @@ fn saved_profile_trust_pty_resize_sftp_and_reconnect() {
     );
     assert_eq!(files.cwd().as_deref(), Some("/fixture"));
     let local = root.path().join("transfer.bin");
-    let payload = vec![0x5a; 1024 * 1024 + 1];
+    let payload = vec![0x5a; crate::EDIT_LIMIT + 1];
     std::fs::write(&local, &payload).unwrap();
     let upload = || SftpCommand::Upload {
         local: local.clone(),
@@ -913,7 +1405,24 @@ fn saved_profile_trust_pty_resize_sftp_and_reconnect() {
     assert!(request(upload()).is_err());
     assert!(request(SftpCommand::Read("/fixture/big".into()))
         .unwrap_err()
-        .contains("1 MiB"));
+        .contains("4 MiB"));
+    let preview = |kind| SftpCommand::Preview {
+        path: "/fixture/big".into(),
+        kind,
+        listed_size: payload.len() as u64,
+    };
+    assert!(
+        matches!(request(preview(crate::PreviewKind::Text)).unwrap(),SftpResponse::TextPrefix(bytes) if bytes==payload[..crate::EDIT_LIMIT])
+    );
+    assert!(
+        matches!(request(preview(crate::PreviewKind::Binary)).unwrap(),SftpResponse::Data(bytes) if bytes==payload)
+    );
+    assert!(request(SftpCommand::Preview {
+        path: "/fixture/big".into(),
+        kind: crate::PreviewKind::Binary,
+        listed_size: 1
+    })
+    .is_err());
     let dst = root.path().join("download.bin");
     let download = || SftpCommand::Download {
         remote: "/fixture/big".into(),

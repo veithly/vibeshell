@@ -3,7 +3,11 @@
 //! Implements a JSON-RPC 2.0 server using axum that exposes VibeShell's
 //! SSH/SFTP functionality following the Model Context Protocol (MCP).
 
-use std::sync::Arc;
+use crate::session::session::AgentLease;
+use std::{
+    collections::HashMap,
+    sync::{Arc, Mutex},
+};
 
 use anyhow::Result;
 use axum::{
@@ -25,9 +29,7 @@ use crate::sftp::helpers::{
     resolve_remote_path, resolve_remote_upload_path, sftp_delete_path, sftp_mkdir_recursive,
     write_remote_file, write_remote_file_with_options, WriteRemoteFileOptions,
 };
-use crate::sftp::{
-    effective_directory_transfer_options, transfer_directory_to_sftp, DirectoryTransferMode,
-};
+use crate::sftp::{directory_options_for, transfer_directory_for, DirectoryTransferMode};
 use crate::storage::models::{AuthType, ConnectionKind, Server};
 use crate::storage::Database;
 
@@ -56,6 +58,7 @@ pub struct McpState {
     terminal_input_emitter: Option<Arc<dyn Fn(TerminalInputEvent) + Send + Sync>>,
     approvals: Option<Arc<AgentApprovalManager>>,
     agent_input_tracker: Arc<guard::SharedAgentInputTracker>,
+    attachments: Arc<Mutex<HashMap<String, AgentLease>>>,
 }
 
 impl McpState {
@@ -68,6 +71,7 @@ impl McpState {
             activity_emitter: None,
             terminal_input_emitter: None,
             approvals: None,
+            attachments: Arc::default(),
             agent_input_tracker,
         }
     }
@@ -480,7 +484,11 @@ async fn handle_tools_call(
         .map_err(|error| (INTERNAL_ERROR, error))?;
 
     // Execute the tool
-    let result = execute_tool(state, name, &arguments).await;
+    let result = crate::network::with_database(
+        state.database.clone(),
+        execute_tool(state, name, &arguments),
+    )
+    .await;
 
     match result {
         Ok(content) => {
@@ -667,7 +675,10 @@ async fn execute_tool(state: &McpState, name: &str, args: &Value) -> Result<Stri
                     .map_err(|e| format!("Invalid plugin request: {e}"))?;
             // Never treat a model-provided confirmed=true as human approval.
             request.confirmed = false;
-            if !crate::plugins::agent::is_local(&state.session_manager, &request.session_id).await {
+            if state.database.credentials.profile_root().is_some()
+                || !crate::plugins::agent::is_local(&state.session_manager, &request.session_id)
+                    .await
+            {
                 request.session_id = resolve_session(state, &request.session_id)
                     .await?
                     .id
@@ -1026,6 +1037,7 @@ async fn tool_server_update(state: &McpState, args: &Value) -> Result<String, St
         .map_err(|e| e.to_string())?
         .ok_or("Server not found")?;
 
+    let reviewed = server.clone();
     // Update fields if provided
     if let Some(name) = args.get("name").and_then(|v| v.as_str()) {
         server.name = name.to_string();
@@ -1034,7 +1046,7 @@ async fn tool_server_update(state: &McpState, args: &Value) -> Result<String, St
         server.host = host.to_string();
     }
     if let Some(port) = args.get("port").and_then(|v| v.as_u64()) {
-        server.port = port as u16;
+        server.port = u16::try_from(port).map_err(|_| "Invalid server port")?;
     }
     if let Some(username) = args.get("username").and_then(|v| v.as_str()) {
         server.username = username.to_string();
@@ -1054,10 +1066,15 @@ async fn tool_server_update(state: &McpState, args: &Value) -> Result<String, St
         server.tags = serde_json::from_value(tags.clone()).map_err(|e| e.to_string())?;
     }
 
-    state
-        .database
-        .server_update(&server)
-        .map_err(|e| e.to_string())?;
+    if state.database.credentials.profile_root().is_some() {
+        if server.host != reviewed.host || server.port != reviewed.port
+            || server.username != reviewed.username || server.auth_type != reviewed.auth_type {
+            return Err("Use the desktop editor to re-enter credentials before changing a connection endpoint or login".into());
+        }
+        state.database.server_update_reviewed(&server, None, Some(&reviewed))
+    } else {
+        state.database.server_update(&server)
+    }.map_err(|e| e.to_string())?;
 
     Ok(format!("Server '{}' updated successfully", server.name))
 }
@@ -1068,6 +1085,15 @@ async fn tool_server_delete(state: &McpState, args: &Value) -> Result<String, St
         .and_then(|v| v.as_str())
         .ok_or("Missing required field: id")?;
     let id = resolve_server_id(state, id)?;
+
+    if state.database.credentials.profile_root().is_some() {
+        state
+            .session_manager
+            .remove_saved_profile(&id)
+            .await
+            .map_err(|e| e.to_string())?;
+        return Ok(format!("Server '{}' deleted successfully", short_id(&id)));
+    }
 
     // Terminate live sessions first so nothing keeps using the doomed config.
     // Lifecycle cleanup in SessionManager also stops their tunnels and
@@ -1181,7 +1207,17 @@ async fn tool_session_attach(state: &McpState, args: &Value) -> Result<String, S
 
     let session = resolve_session(state, session_id).await?;
 
-    session.attach().await;
+    if state.database.credentials.profile_root().is_some() {
+        state
+            .attachments
+            .lock()
+            .unwrap()
+            .entry(session.id.clone())
+            .or_insert_with(|| session.agent_lease());
+        session.mark_activity().await;
+    } else {
+        session.attach().await;
+    }
 
     Ok(format!(
         "Attached to session '{}'. Client count: {}",
@@ -1198,7 +1234,20 @@ async fn tool_session_detach(state: &McpState, args: &Value) -> Result<String, S
 
     let session = resolve_session(state, session_id).await?;
 
-    session.detach().await;
+    if state.database.credentials.profile_root().is_some() {
+        if state
+            .attachments
+            .lock()
+            .unwrap()
+            .remove(&session.id)
+            .is_none()
+        {
+            return Err("This gateway is not attached to that session.".into());
+        }
+        session.mark_activity().await;
+    } else {
+        session.detach().await;
+    }
 
     Ok(format!(
         "Detached from session '{}'. Client count: {}",
@@ -1269,10 +1318,17 @@ async fn tool_session_send_input(state: &McpState, args: &Value) -> Result<Strin
     // Keep the tracker transaction open until approval and the PTY write both
     // succeed. If either fails, rolling back prevents a denied split command
     // from being submitted later with a bare Enter that appears harmless.
-    let _session_input_guard = state
-        .agent_input_tracker
-        .lock_session(&resolved_session_id)
-        .await;
+    let _session_input_guard = if state.database.credentials.profile_root().is_some() {
+        state
+            .agent_input_tracker
+            .try_lock_session(&resolved_session_id)
+            .ok_or("Session input is busy or awaiting approval. No input was sent.")?
+    } else {
+        state
+            .agent_input_tracker
+            .lock_session(&resolved_session_id)
+            .await
+    };
     let (tracker_checkpoint, executed_commands, redact) = state
         .agent_input_tracker
         .checkpoint_and_observe_sensitive(
@@ -1286,6 +1342,7 @@ async fn tool_session_send_input(state: &McpState, args: &Value) -> Result<Strin
         )
         .await;
 
+    let pending = state.agent_input_tracker.pending(tracker_checkpoint);
     // Gate and surface commands that will actually execute in the shared terminal.
     let cfg = state.load_guard_config();
     for command in &executed_commands {
@@ -1312,7 +1369,6 @@ async fn tool_session_send_input(state: &McpState, args: &Value) -> Result<Strin
                     )
                     .await
                 {
-                    state.agent_input_tracker.restore(tracker_checkpoint).await;
                     return Err(error);
                 }
             }
@@ -1334,7 +1390,6 @@ async fn tool_session_send_input(state: &McpState, args: &Value) -> Result<Strin
             timestamp: chrono::Utc::now().timestamp_millis(),
         };
         if let Err(error) = state.emit_activity(event.clone()) {
-            state.agent_input_tracker.restore(tracker_checkpoint).await;
             return Err(error);
         }
         input_events.push(event);
@@ -1358,6 +1413,9 @@ async fn tool_session_send_input(state: &McpState, args: &Value) -> Result<Strin
     }
 
     let written = session.write_to_ssh(&data).await;
+    if written.is_ok() {
+        pending.commit();
+    }
     for mut event in input_events {
         event.status = if written.is_ok() {
             AgentActivityStatus::Succeeded
@@ -1377,7 +1435,6 @@ async fn tool_session_send_input(state: &McpState, args: &Value) -> Result<Strin
         }
     }
     if let Err(error) = written {
-        state.agent_input_tracker.restore(tracker_checkpoint).await;
         return Err(format!("Failed to send terminal input: {}", error));
     }
 
@@ -1697,16 +1754,19 @@ async fn tool_sftp_upload(state: &McpState, args: &Value) -> Result<String, Stri
         .and_then(|v| v.as_str())
         .ok_or("Missing required field: remote_path")?;
 
-    // Read local file
-    let content = tokio::fs::read(local_path)
+    let file = crate::sftp::checked_upload(
+        state.database.credentials.profile_root(),
+        std::path::Path::new(local_path),
+        false,
+    )?;
+    let (sftp, home_dir) = open_sftp_for_session(state, session_id).await?;
+    let content = tokio::fs::read(&file)
         .await
         .map_err(|e| format!("Failed to read local file '{}': {}", local_path, e))?;
 
     let file_size = content.len();
-
-    let (sftp, home_dir) = open_sftp_for_session(state, session_id).await?;
     let resolved_remote = resolve_remote_path(remote_path, &home_dir, &home_dir);
-    let filename = std::path::Path::new(local_path)
+    let filename = file
         .file_name()
         .and_then(|value| value.to_str())
         .unwrap_or("unknown")
@@ -1745,6 +1805,9 @@ async fn tool_sftp_upload_directory(
         .get("delete_extra")
         .and_then(|v| v.as_bool())
         .unwrap_or(false);
+    if delete_extra && state.database.credentials.profile_root().is_some() {
+        return Err("Desktop sync keeps remote-only files. Omit delete_extra.".into());
+    }
     let respect_gitignore = args.get("respect_gitignore").and_then(|v| v.as_bool());
     let excluded_paths = args.get("excluded_paths").and_then(|value| {
         value.as_array().map(|items| {
@@ -1757,9 +1820,10 @@ async fn tool_sftp_upload_directory(
 
     let (sftp, home_dir) = open_sftp_for_session(state, session_id).await?;
     let resolved_remote = resolve_remote_path(remote_path, &home_dir, &home_dir);
-    let options =
-        effective_directory_transfer_options(excluded_paths, respect_gitignore, delete_extra);
-    let summary = transfer_directory_to_sftp(
+    let profile = state.database.credentials.profile_root();
+    let options = directory_options_for(profile, excluded_paths, respect_gitignore, delete_extra);
+    let summary = transfer_directory_for(
+        profile,
         &sftp,
         std::path::Path::new(local_path),
         &resolved_remote,
@@ -1787,7 +1851,10 @@ async fn tool_sftp_upload_directory(
 /// Local directories an automated download may write into: the user's
 /// Downloads folder and VibeShell's own data directory. Anything else
 /// (dotfiles, LaunchAgents, crontabs, /etc) is rejected.
-fn allowed_download_roots() -> Vec<std::path::PathBuf> {
+fn allowed_download_roots(profile: Option<&std::path::Path>) -> Vec<std::path::PathBuf> {
+    if let Some(profile) = profile {
+        return vec![profile.join("agent-files")];
+    }
     let mut roots = Vec::new();
     if let Some(downloads) =
         directories::UserDirs::new().and_then(|dirs| dirs.download_dir().map(ToOwned::to_owned))
@@ -1807,7 +1874,10 @@ fn allowed_download_roots() -> Vec<std::path::PathBuf> {
 /// allowlist. Callers must re-check with
 /// [`ensure_parent_within_allowlist`] after creating parent directories so
 /// symlinked components cannot bypass the lexical check.
-pub(crate) fn confine_download_target(local_path: &str) -> Result<std::path::PathBuf, String> {
+pub(crate) fn confine_download_target(
+    local_path: &str,
+    profile: Option<&std::path::Path>,
+) -> Result<std::path::PathBuf, String> {
     use std::path::{Component, Path};
 
     let requested = Path::new(local_path);
@@ -1832,6 +1902,10 @@ pub(crate) fn confine_download_target(local_path: &str) -> Result<std::path::Pat
         cwd.join(requested)
     };
 
+    if let Some(profile) = profile {
+        return crate::sftp::exchange_target(profile, &absolute);
+    }
+
     // Lexically normalize (`.` and `..`) without touching the filesystem.
     let mut normalized = std::path::PathBuf::new();
     for component in absolute.components() {
@@ -1844,7 +1918,7 @@ pub(crate) fn confine_download_target(local_path: &str) -> Result<std::path::Pat
         }
     }
 
-    let roots = allowed_download_roots();
+    let roots = allowed_download_roots(profile);
     if !roots.iter().any(|root| normalized.starts_with(root)) {
         let allowed = roots
             .iter()
@@ -1862,7 +1936,10 @@ pub(crate) fn confine_download_target(local_path: &str) -> Result<std::path::Pat
 
 /// Re-validate the (now existing) parent of a download target against the
 /// allowlist using canonicalized paths, closing the symlink escape hatch.
-pub(crate) fn ensure_parent_within_allowlist(target: &std::path::Path) -> Result<(), String> {
+pub(crate) fn ensure_parent_within_allowlist(
+    target: &std::path::Path,
+    profile: Option<&std::path::Path>,
+) -> Result<(), String> {
     let parent = target
         .parent()
         .filter(|parent| !parent.as_os_str().is_empty())
@@ -1879,7 +1956,17 @@ pub(crate) fn ensure_parent_within_allowlist(target: &std::path::Path) -> Result
             e
         )
     })?;
-    let mut canonical_roots = allowed_download_roots()
+    if let Some(profile) = profile {
+        let checked = crate::sftp::exchange_target(profile, target)?;
+        if checked.parent() != Some(&canonical_parent) {
+            return Err(
+                "Agent file paths cannot traverse links or leave the profile exchange directory"
+                    .into(),
+            );
+        }
+        return Ok(());
+    }
+    let mut canonical_roots = allowed_download_roots(profile)
         .into_iter()
         .filter_map(|root| root.canonicalize().ok());
     if !canonical_roots.any(|root| canonical_parent.starts_with(root)) {
@@ -1909,7 +1996,8 @@ async fn tool_sftp_download(state: &McpState, args: &Value) -> Result<String, St
 
     // The local target is remote-influenced; confine it to benign directories
     // so downloaded content cannot be planted over dotfiles or service configs.
-    let target = confine_download_target(local_path)?;
+    let profile = state.database.credentials.profile_root();
+    let target = confine_download_target(local_path, profile)?;
 
     let (sftp, home_dir) = open_sftp_for_session(state, session_id).await?;
     let resolved_remote = resolve_remote_path(remote_path, &home_dir, &home_dir);
@@ -1931,11 +2019,20 @@ async fn tool_sftp_download(state: &McpState, args: &Value) -> Result<String, St
     }
     // Re-validate against the canonicalized parent so symlinked path
     // components cannot bypass the allowlist.
-    ensure_parent_within_allowlist(&target)?;
-
-    tokio::fs::write(&target, &content)
-        .await
-        .map_err(|e| format!("Failed to write local file '{}': {}", target.display(), e))?;
+    ensure_parent_within_allowlist(&target, profile)?;
+    let result = if profile.is_some() {
+        use tokio::io::AsyncWriteExt;
+        let mut file = tokio::fs::OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .open(&target)
+            .await
+            .map_err(|e| format!("Cannot create a new file at {}: {e}", target.display()))?;
+        file.write_all(&content).await
+    } else {
+        tokio::fs::write(&target, &content).await
+    };
+    result.map_err(|e| format!("Failed to write local file '{}': {}", target.display(), e))?;
 
     Ok(format!(
         "Downloaded '{}' -> '{}' ({} bytes)",
@@ -2454,24 +2551,24 @@ mod tests {
     fn download_target_rejects_traversal_and_outside_paths() {
         // Explicit `..` traversal is rejected outright, even when it would
         // stay inside an allowed root.
-        assert!(confine_download_target("../plant.sh").is_err());
-        assert!(confine_download_target("downloads/sub/../plant.sh").is_err());
-        assert!(confine_download_target("").is_err());
+        assert!(confine_download_target("../plant.sh", None).is_err());
+        assert!(confine_download_target("downloads/sub/../plant.sh", None).is_err());
+        assert!(confine_download_target("", None).is_err());
 
         // Arbitrary absolute paths outside the allowlist are rejected.
-        assert!(confine_download_target("/tmp/vibeshell-plant.sh").is_err());
-        assert!(confine_download_target("/etc/cron.d/evil").is_err());
+        assert!(confine_download_target("/tmp/vibeshell-plant.sh", None).is_err());
+        assert!(confine_download_target("/etc/cron.d/evil", None).is_err());
     }
 
     #[test]
     fn download_target_allows_only_listed_roots() {
-        let roots = allowed_download_roots();
+        let roots = allowed_download_roots(None);
         let Some(downloads) = roots.iter().find(|root| root.file_name().is_some()) else {
             return; // No usable roots in this environment; rejection paths covered above.
         };
 
         let target =
-            confine_download_target(&downloads.join("recording.txt").display().to_string())
+            confine_download_target(&downloads.join("recording.txt").display().to_string(), None)
                 .expect("path inside an allowed root must be accepted");
         assert_eq!(target, downloads.join("recording.txt"));
     }
@@ -2480,6 +2577,6 @@ mod tests {
     fn download_target_allowlist_parent_check_rejects_escapes() {
         // A canonical parent outside the allowlist must be rejected even when
         // the lexical check was satisfied (simulates a symlink escape).
-        assert!(ensure_parent_within_allowlist(std::path::Path::new("/tmp")).is_err());
+        assert!(ensure_parent_within_allowlist(std::path::Path::new("/tmp"), None).is_err());
     }
 }

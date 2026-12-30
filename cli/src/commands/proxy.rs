@@ -29,9 +29,8 @@ pub enum ProxyCommand {
 }
 pub fn run(command: ProxyCommand) -> Result<()> {
     use std::io::{IsTerminal, Read};
-    let db = vibeshell_core::Database::new()?;
-    let settings = match command {
-        ProxyCommand::Show => ProxySettings::load(&db)?,
+    let update = match command {
+        ProxyCommand::Show => None,
         ProxyCommand::Set {
             mode,
             url,
@@ -54,21 +53,30 @@ pub fn run(command: ProxyCommand) -> Result<()> {
             } else {
                 None
             };
-            ProxySettings::save(
-                &db,
-                ProxySettingsInput {
-                    mode: match mode {
-                        Mode::Direct => ProxyMode::Direct,
-                        Mode::System => ProxyMode::System,
-                        Mode::Custom => ProxyMode::Custom,
-                    },
-                    url,
-                    username,
-                    password,
+            Some(ProxySettingsInput {
+                mode: match mode {
+                    Mode::Direct => ProxyMode::Direct,
+                    Mode::System => ProxyMode::System,
+                    Mode::Custom => ProxyMode::Custom,
                 },
-            )?
+                url,
+                username,
+                password,
+            })
         }
     };
-    println!("{}", serde_json::to_string_pretty(&settings.view())?);
+    let view = if crate::GPUI_PROFILE.get().is_some() {
+        crate::ipc_support::profile_request(vibeshell_core::ipc::IpcMessage::ProfileRoute {
+            update,
+        })?
+    } else {
+        let db = vibeshell_core::Database::new()?;
+        match update {
+            Some(input) => ProxySettings::save(&db, input)?,
+            None => ProxySettings::load(&db)?,
+        }
+        .view()
+    };
+    println!("{}", serde_json::to_string_pretty(&view)?);
     Ok(())
 }

@@ -1,5 +1,6 @@
 //! The unit of ownership is a live session entity, not an OS window.
 //! Moving a tab never creates a second channel, changes a PTY or resends input.
+use crate::i18n::tr;
 use crate::{
     Theme, button,
     panels::{Page, PanelEvent, Panels},
@@ -12,16 +13,31 @@ use gpui::{
 };
 use std::{sync::mpsc::TryRecvError, time::Duration};
 use vibeshell_native_core::{
-    Backend, BackendEvent, Target, Terminal as Transport, session::manager::PostLogin,
+    Backend, BackendEvent, RecordingAction, RecordingOwner, Target, Terminal as Transport,
+    coding_agent::AgentLaunchRequest, session::manager::PostLogin,
 };
+
+const EVENTS_PER_TURN: usize = 64;
+const BYTES_PER_TURN: usize = 64 * 1024;
+
+#[cfg(all(test, feature = "ui-tests"))]
+mod event_tests;
+
+enum Drain {
+    Idle,
+    More,
+    Closed,
+}
 
 pub struct Session {
     pub target: Target,
     pub title: String,
+    pub(crate) selected_shell: Option<vibeshell_native_core::local_shell::ShellInfo>,
     pub terminal: Entity<Terminal>,
     pub panels: Entity<Panels>,
     pub panel: Option<Page>,
     pub connected: Option<String>,
+    pub container: Option<vibeshell_native_core::session::container::ContainerContext>,
     pub ended: bool,
     pub challenge: Option<String>,
     notice: Option<String>,
@@ -29,30 +45,139 @@ pub struct Session {
     focus: FocusHandle,
     transport: Transport,
     pub(crate) post_login: PostLogin,
-    _poll: Task<()>,
+    pub(crate) temporary_login: bool,
+    pub(crate) attachment: bool,
+    pending_output: Option<(Vec<u8>, usize)>,
+    _event_task: Task<()>,
+    #[cfg(all(test, feature = "ui-tests"))]
+    drain_turns: usize,
 }
 
 impl Session {
+    pub(crate) fn open_shell(
+        shell: &vibeshell_native_core::local_shell::ShellInfo,
+        backend: &Result<Backend, String>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Result<Entity<Self>, String> {
+        let terminal = cx.new(Terminal::new);
+        let (cols, rows) = terminal.read(cx).dimensions();
+        let transport = Transport::selected_shell(backend.as_ref().ok(), shell, cols, rows)?;
+        let tab = Self::mount(
+            shell.name.clone(),
+            Target::Local,
+            PostLogin::Skip,
+            terminal,
+            transport,
+            window,
+            cx,
+        );
+        tab.update(cx, |s, _| s.selected_shell = Some(shell.clone()));
+        Ok(tab)
+    }
+
+    pub(crate) fn open_coding_agent(
+        title: String,
+        backend: &Backend,
+        request: AgentLaunchRequest,
+        executable: &str,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Result<Entity<Self>, String> {
+        let terminal = cx.new(Terminal::new);
+        let (cols, rows) = terminal.read(cx).dimensions();
+        let transport =
+            backend.launch_coding_agent_checked(request, Some(executable), cols, rows)?;
+        Ok(Self::mount(
+            title,
+            Target::Local,
+            PostLogin::Skip,
+            terminal,
+            transport,
+            window,
+            cx,
+        ))
+    }
+
     pub fn open(
         title: String,
         target: Target,
         backend: &Result<Backend, String>,
         post_login: PostLogin,
         reviewed: Option<&vibeshell_native_core::Profile>,
+        login: vibeshell_native_core::Login,
         window: &mut Window,
         cx: &mut App,
     ) -> Result<Entity<Self>, String> {
         let terminal = cx.new(Terminal::new);
         let (cols, rows) = terminal.read(cx).dimensions();
+        let temporary = matches!(login, vibeshell_native_core::Login::Once(_));
         let transport = match backend {
-            Ok(backend) => {
-                backend.launch_reviewed(target.clone(), reviewed, cols, rows, post_login)?
-            }
+            Ok(backend) => backend.launch_with_timing(
+                target.clone(),
+                reviewed,
+                (cols, rows),
+                post_login,
+                login,
+                cx.global::<crate::terminal::Preferences>().ssh_timing,
+            )?,
             Err(_) if target == Target::Local => Transport::local(cols, rows)?,
             Err(err) => return Err(err.clone()),
         };
+        let tab = Self::mount(title, target, post_login, terminal, transport, window, cx);
+        tab.update(cx, |s, _| s.temporary_login = temporary);
+        Ok(tab)
+    }
+
+    pub(crate) fn attach(
+        info: &vibeshell_native_core::session::SessionInfo,
+        backend: &Backend,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Result<Entity<Self>, String> {
+        let terminal = cx.new(Terminal::new);
+        let (cols, rows) = terminal.read(cx).dimensions();
+        let transport = backend.attach_existing(info, cols, rows)?;
+        let title = if let Some(scope) = &info.container {
+            format!(
+                "Docker · {} [{}]",
+                crate::agent_services::visible(&scope.name),
+                scope.container_id.chars().take(12).collect::<String>()
+            )
+        } else {
+            crate::agent_services::visible(&info.server_name)
+        };
+        let tab = Self::mount(
+            title,
+            Target::Saved(info.server_id.clone()),
+            PostLogin::Skip,
+            terminal,
+            transport,
+            window,
+            cx,
+        );
+        tab.update(cx, |s, _| {
+            s.attachment = true;
+            s.container = info.container.clone();
+        });
+        Ok(tab)
+    }
+
+    pub(crate) fn detach_view(&self) -> Result<(), String> {
+        self.transport.detach()
+    }
+
+    fn mount(
+        title: String,
+        target: Target,
+        post_login: PostLogin,
+        terminal: Entity<Terminal>,
+        transport: Transport,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Entity<Self> {
         let panels = cx.new(Panels::new);
-        Ok(cx.new(|cx: &mut Context<Self>| {
+        cx.new(|cx: &mut Context<Self>| {
             cx.subscribe(&terminal, |this, _, event: &TerminalEvent, cx| {
                 if this.ended {
                     return;
@@ -61,7 +186,10 @@ impl Session {
                     TerminalEvent::Input(data) if this.connected.is_some() => {
                         this.transport.send(data.clone())
                     }
-                    TerminalEvent::Input(_) => return, // Never queue keystrokes during host verification.
+                    TerminalEvent::Complete(line, suffix) if this.connected.is_some() => {
+                        this.transport.complete(line.clone(), suffix.clone())
+                    }
+                    TerminalEvent::Complete(..) | TerminalEvent::Input(_) => return, // Never queue keystrokes during host verification.
                     TerminalEvent::Resize(cols, rows) => this.transport.resize(*cols, *rows),
                 };
                 if let Err(error) = result {
@@ -99,16 +227,34 @@ impl Session {
             .detach();
             cx.observe_global::<Theme>(|this, cx| this.apply_theme(cx))
                 .detach();
-            // Store the task on Session, not Workspace. It lives across handoffs,
-            // and dropping the last owner also shuts down the underlying PTY.
-            let poll = cx.spawn(async move |weak, cx| {
+            // GPUI's deterministic test scheduler requires explicit opt-in to
+            // wake-ups from the real Tokio I/O threads used by PTY/SSH tests.
+            #[cfg(all(test, feature = "ui-tests"))]
+            if cx.background_executor().is_test() {
+                cx.background_executor().allow_parking();
+            }
+            // Follow the session across windows without retaining it or the PTY.
+            let mut ready = transport.event_notifications();
+            let event_task = cx.spawn(async move |weak, cx| {
+                let mut backlog = false;
                 loop {
-                    cx.background_executor()
-                        .timer(Duration::from_millis(16))
-                        .await;
-                    if !matches!(weak.update(cx, |session, cx| session.drain(cx)), Ok(true)) {
-                        break;
+                    if backlog {
+                        // Let input and painting run between batches, even when
+                        // the last wake covered more than one batch of output.
+                        cx.background_executor()
+                            .timer(Duration::from_millis(1))
+                            .await;
+                        ready.borrow_and_update();
+                    } else {
+                        // A dropped sender also needs a final drain. Acknowledge
+                        // wakes *before* reading so a concurrent send stays visible.
+                        let _ = ready.changed().await;
                     }
+                    backlog = match weak.update(cx, |session, cx| session.drain(cx)) {
+                        Ok(Drain::More) => true,
+                        Ok(Drain::Idle) => ready.has_changed().unwrap_or(false),
+                        Ok(Drain::Closed) | Err(_) => break,
+                    };
                 }
             });
             cx.observe_global::<crate::terminal::Preferences>(|this, cx| this.configure(cx))
@@ -119,29 +265,45 @@ impl Session {
                 terminal,
                 transport,
                 post_login,
+                selected_shell: None,
+                temporary_login: false,
+                attachment: false,
                 panels,
                 connected: None,
+                container: None,
                 ended: false,
                 challenge: None,
                 notice: None,
                 skipped_chunks: 0,
                 focus: cx.focus_handle(),
                 panel: None,
-                _poll: poll,
+                pending_output: None,
+                _event_task: event_task,
+                #[cfg(all(test, feature = "ui-tests"))]
+                drain_turns: 0,
             };
             session.apply_theme(cx);
             session.configure(cx);
             session
-        }))
+        })
+    }
+
+    pub(crate) fn failed(&self) -> bool {
+        self.ended && self.transport.failed()
     }
 
     pub(crate) fn reviewed_profile(&self) -> Option<&vibeshell_native_core::Profile> {
         self.transport.reviewed_profile()
     }
 
+    pub(crate) fn agent_workspace(&self) -> Option<&str> {
+        self.transport.agent_workspace()
+    }
+
     fn configure(&self, cx: &mut Context<Self>) {
         let settings = cx.global::<crate::terminal::Preferences>().clone();
         self.terminal.update(cx, |terminal, cx| {
+            terminal.set_suggestions(settings.suggestions && self.agent_workspace().is_none(), cx);
             terminal.set_settings(
                 &settings.font_family,
                 settings.font_size,
@@ -170,34 +332,54 @@ impl Session {
         }
     }
 
+    pub(crate) fn show_recordings(
+        &mut self,
+        backend: &Backend,
+        action: RecordingAction,
+        cx: &mut Context<Self>,
+    ) {
+        let owner = self.connected.as_ref().map(|id| RecordingOwner {
+            session: id.clone(),
+            target: self.target.clone(),
+        });
+        let label = if owner.is_none() {
+            tr(cx, "Local recording history").to_owned()
+        } else if self.target == Target::Local && self.title == "Local Shell" {
+            tr(cx, "Local Shell").to_owned()
+        } else {
+            self.title.clone()
+        };
+        self.panels.update(cx, |p, cx| {
+            p.set_recordings(backend.clone(), owner, label, action, cx)
+        });
+        self.show_panel(Page::Recordings, cx);
+    }
+
     pub fn show(&mut self, page: Page, backend: &Result<Backend, String>, cx: &mut Context<Self>) {
+        if self.container.is_some() && matches!(page, Page::Files | Page::Tunnels) {
+            return;
+        }
         if page == Page::Recordings {
             let Ok(host) = backend else {
                 return;
             };
-            let (owner, label) = match (&self.connected, &self.target) {
-                (Some(id), Target::Saved(server)) => {
-                    (Some((id.clone(), server.clone())), self.title.clone())
-                }
-                _ => (None, "Local recording history".into()),
-            };
-            self.panels
-                .update(cx, |p, cx| p.set_recordings(host.clone(), owner, label, cx));
+            return self.show_recordings(host, RecordingAction::List, cx);
         }
         if page == Page::Tunnels {
-            let (Some(session), Target::Saved(server), Ok(host)) =
-                (&self.connected, &self.target, backend)
-            else {
-                return;
-            };
             self.panels.update(cx, |panels, cx| {
-                panels.set_tunnels(
-                    host.clone(),
-                    session.clone(),
-                    server.clone(),
-                    self.title.clone(),
-                    cx,
-                );
+                if let (Some(session), Target::Saved(server), Ok(host)) =
+                    (&self.connected, &self.target, backend)
+                {
+                    panels.set_tunnels(
+                        host.clone(),
+                        session.clone(),
+                        server.clone(),
+                        self.title.clone(),
+                        cx,
+                    );
+                } else {
+                    panels.unbound_tunnels(self.target == Target::Local, cx);
+                }
             });
         }
         if page == Page::Agent {
@@ -241,6 +423,10 @@ impl Session {
                 }
             }
         }
+        self.show_panel(page, cx);
+    }
+
+    fn show_panel(&mut self, page: Page, cx: &mut Context<Self>) {
         self.panel = Some(page);
         let name = cx.global::<Theme>().0.clone();
         self.panels.update(cx, |p, cx| p.show(page, &name, cx));
@@ -267,6 +453,7 @@ impl Session {
     // The owner and its PTY move intact, but review state belongs to the
     // presenting window. Never carry its approval buttons across a handoff.
     pub(crate) fn stop_agent_for_handoff(&mut self, cx: &mut Context<Self>) {
+        self.terminal.update(cx, |t, cx| t.dismiss_suggestions(cx));
         if self.panel == Some(Page::Snippets) {
             self.panels
                 .update(cx, |panels, cx| panels.snippet_disconnected(cx));
@@ -296,12 +483,7 @@ impl Session {
         {
             return Err("Session changed. Reopen snippets on a connected terminal.".into());
         }
-        if text.trim().is_empty()
-            || text.len() > 4096
-            || text.chars().any(|c| {
-                c.is_control() || matches!(c, '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
-            })
-        {
+        if !vibeshell_native_core::mcp::guard::printable_command(text) {
             return Err("Insert requires a single printable line up to 4096 bytes.".into());
         }
         self.transport.send(text.as_bytes().to_vec())?;
@@ -311,7 +493,10 @@ impl Session {
         Ok(())
     }
 
-    #[cfg(all(test, feature = "ui-tests"))]
+    #[cfg(any(
+        all(test, feature = "ui-tests"),
+        all(target_os = "macos", feature = "media-qa", debug_assertions)
+    ))]
     pub(crate) fn disconnect_for_test(&self) {
         self.transport.close().unwrap();
     }
@@ -320,23 +505,54 @@ impl Session {
         self.panels.read(cx).is_dirty()
     }
 
-    fn drain(&mut self, cx: &mut Context<Self>) -> bool {
-        // Bound each UI turn, even if a busy remote never stops printing.
+    fn drain(&mut self, cx: &mut Context<Self>) -> Drain {
+        #[cfg(all(test, feature = "ui-tests"))]
+        {
+            self.drain_turns += 1;
+        }
         let mut bytes = Vec::new();
-        for _ in 0..64 {
-            match self.transport.events.try_recv() {
+        let mut chunks = 0;
+        let mut state = Drain::More;
+        for _ in 0..EVENTS_PER_TURN {
+            let (event, start) = match self.pending_output.take() {
+                Some((data, offset)) => (Ok(BackendEvent::Output(data)), offset),
+                None => (self.transport.events.try_recv(), 0),
+            };
+            match event {
                 Ok(BackendEvent::Connected { id }) => {
+                    let source = self
+                        .agent_workspace()
+                        .is_none()
+                        .then(|| self.transport.completion_source())
+                        .flatten();
+                    if source.as_ref().is_some_and(|s| s.is_attachment()) {
+                        self.attachment = true;
+                        self.post_login = PostLogin::Skip;
+                    }
+                    self.terminal
+                        .update(cx, |t, cx| t.bind_suggestions(source, cx));
                     self.connected = Some(id);
                     self.challenge = None;
                     cx.notify();
                 }
                 Ok(BackendEvent::Output(data)) => {
-                    bytes.extend_from_slice(&data);
-                    if bytes.len() >= 256 * 1024 {
+                    let end = data.len().min(start + (BYTES_PER_TURN - bytes.len()));
+                    bytes.extend_from_slice(&data[start..end]);
+                    // Completion reviews count fully displayed source chunks,
+                    // not slices passed to the streaming VT parser.
+                    if end == data.len() {
+                        chunks += 1;
+                    } else {
+                        self.pending_output = Some((data, end));
+                    }
+                    if bytes.len() == BYTES_PER_TURN {
                         break;
                     }
                 }
                 Ok(BackendEvent::OutputLagged(count)) => {
+                    // A missing VT sequence can make even a plausible prompt unsafe.
+                    self.terminal
+                        .update(cx, |t, cx| t.bind_suggestions(None, cx));
                     self.skipped_chunks = self.skipped_chunks.saturating_add(count);
                     cx.notify();
                 }
@@ -350,12 +566,20 @@ impl Session {
                     cx.notify();
                 }
                 Ok(BackendEvent::Error(message)) => {
-                    self.notice = Some(message);
+                    self.terminal.update(cx, |t, cx| t.dismiss_suggestions(cx));
+                    self.notice = Some(match message.as_str() {
+                        "Suggestion expired. Nothing was inserted." => {
+                            tr(cx, "Suggestion expired. Nothing was inserted.").into()
+                        }
+                        _ => message,
+                    });
                     cx.notify();
                 }
                 Ok(BackendEvent::Closed) | Err(TryRecvError::Disconnected) => {
                     self.panels.update(cx, |p, cx| {
                         p.stop_agent();
+                        p.revoke_delete(cx);
+                        p.revoke_bound_review(cx);
                         p.snippet_disconnected(cx);
                         p.plugin_disconnected(cx);
                         p.recording_disconnected(cx);
@@ -363,18 +587,24 @@ impl Session {
                     });
                     self.connected = None;
                     self.ended = true;
+                    self.terminal
+                        .update(cx, |t, cx| t.bind_suggestions(None, cx));
                     self.challenge = None;
                     cx.notify();
+                    state = Drain::Closed;
                     break;
                 }
-                Err(TryRecvError::Empty) => break,
+                Err(TryRecvError::Empty) => {
+                    state = Drain::Idle;
+                    break;
+                }
             }
         }
         if !bytes.is_empty() {
             self.terminal
-                .update(cx, |terminal, cx| terminal.feed(&bytes, cx));
+                .update(cx, |terminal, cx| terminal.feed_chunks(&bytes, chunks, cx));
         }
-        !self.ended
+        state
     }
 
     fn trust(&mut self, accept: bool, window: &mut Window, cx: &mut Context<Self>) {
@@ -394,12 +624,14 @@ impl Render for Session {
         let p = palette(&cx.global::<Theme>().0);
         let status = self.notice.clone().or_else(|| {
             if self.ended {
-                Some("Session closed".into())
+                Some(tr(cx, "Session closed").into())
             } else if self.connected.is_none() {
-                Some("Connecting…".into())
+                Some(tr(cx, "Connecting…").into())
             } else if self.skipped_chunks > 0 {
-                Some(format!(
+                Some(crate::i18n::localized!(
+                    cx,
                     "Output skipped ({} chunks). Display may be incomplete.",
+                    "已跳过 {} 个输出块，当前显示可能不完整。",
                     self.skipped_chunks
                 ))
             } else {
@@ -416,6 +648,9 @@ impl Render for Session {
         if let Some(text) = status {
             view = view.child(
                 div()
+                    .id("terminal-status")
+                    .role(gpui::Role::Label)
+                    .aria_label(text.clone())
                     .flex_none()
                     .p_2()
                     .bg(p.bg_dark)
@@ -491,11 +726,12 @@ impl Render for Session {
                     .child(
                         div()
                             .font_weight(FontWeight::SEMIBOLD)
-                            .child("Verify SSH host key"),
+                            .child(tr(cx, "Verify SSH host key")),
                     )
-                    .child(
+                    .child(tr(
+                        cx,
                         "Check this fingerprint with the server owner before trusting this host.",
-                    )
+                    ))
                     .child(
                         div()
                             .id("host-fingerprint")
@@ -511,11 +747,12 @@ impl Render for Session {
                             .flex()
                             .gap_2()
                             .child(
-                                button("Cancel", p, false)
+                                button(cx, "Cancel", p, false)
+                                    .debug_selector(|| "cancel-host-review".into())
                                     .on_click(cx.listener(|s, _, w, cx| s.trust(false, w, cx))),
                             )
                             .child(
-                                button("Trust and connect", p, true)
+                                button(cx, "Trust and connect", p, true)
                                     .debug_selector(|| "trust-and-connect".into())
                                     .on_click(cx.listener(|s, _, w, cx| s.trust(true, w, cx))),
                             ),

@@ -4256,6 +4256,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "68354c5c6bd36d73ff3feceb05efa59b6acb7626617f4962be322a825e61f79a"
 
 [[package]]
+name = "minisign-verify"
+version = "0.2.5"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "22f9645cb765ea72b8111f36c522475d2daa0d22c957a9826437e97534bc4e9e"
+
+[[package]]
 name = "miniz_oxide"
 version = "0.8.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -8128,17 +8134,25 @@ checksum = "0b928f33d975fc6ad9f86c8f283853ad26bdd5b10b7f1542aa2fa15e2289105a"
 name = "vibeshell-gpui"
 version = "0.1.0"
 dependencies = [
+ "async-channel",
+ "cc",
+ "chrono",
  "directories",
  "flate2",
  "gpui",
  "gpui-base",
  "gpui_platform",
+ "gpui_platform_apple",
  "image",
  "objc2-core-foundation",
  "objc2-core-graphics",
  "serde",
  "serde_json",
+ "sys-locale",
  "tempfile",
+ "unicode-segmentation",
+ "unicode-width",
+ "url",
  "vibeshell-native-core",
  "vt100",
  "windows 0.62.2",
@@ -8156,10 +8170,14 @@ dependencies = [
  "base64 0.21.7",
  "chrono",
  "directories",
+ "futures-util",
  "glob",
+ "hyper",
+ "hyper-util",
  "ignore",
  "interprocess",
  "log",
+ "minisign-verify",
  "mysql_async",
  "percent-encoding",
  "portable-pty",
@@ -8170,6 +8188,7 @@ dependencies = [
  "russh",
  "russh-sftp",
  "rustix",
+ "semver",
  "serde",
  "serde_json",
  "serde_yaml",

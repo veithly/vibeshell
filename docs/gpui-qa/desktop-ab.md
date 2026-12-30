@@ -6,7 +6,7 @@ screenshot or a green CI status.
 
 ## Freeze the pair and protect the user's profile
 
-- A = Tauri `0e013b27ed0da8108734660279c6385fcb804996`; B = the exact PR head.
+- A = Tauri v1.2.5 `02ad74f627db1ce060e8b3fd7b825e31ffc73d15`; B = the exact PR head.
   Use clean checkouts and log each SHA, binary hash, OS build/arch, GPU,
   display scale, compositor, input method and Rust version. Run the locked
   build/test commands in the main guide on all three OSes. The optional
@@ -44,6 +44,41 @@ screenshot or a green CI status.
 | A4 Defaults | Try invalid port 0/65536, then a fixture port and account. Compare new vs saved profiles, reset cancel vs confirm, unwritable synthetic profile and restart. | New defaults actually applied, existing profile preserved; no false “saved” on error. Test timeout (5–120 s), keepalive (0–300 s) and transfer exclusions independently from port/user. |
 | A5 Coverage | Compare every settings section against [the Tauri page](../../src/components/Settings/Settings.tsx), not just the navigation labels. | Record separate rows for security/known hosts, sync, prediction, proxy, recording, Agent Gateway/guard, skills, notices and updates. Use offline doubles only. No calls to production or vendor services. |
 
+### Settings page captures
+
+Run [chrome-reference.mjs](chrome-reference.mjs) inside the isolated release
+archive with a separate output directory for each run. Keep the browser
+route restricted to its in-memory assets.
+
+- `node chrome-reference.mjs OUT --settings-clicks` captures Appearance,
+  the four other navigation targets and one 800×600 English wheel example.
+  Record any outer app-shell movement separately from the inner scroll area.
+- `node chrome-reference.mjs OUT --settings-flow` enables the desktop capability
+  flags in the fixture. It aligns each of 13 section headings inside the
+  settings viewport when space permits. Compare the empty recording index,
+  two synthetic entries (`recorded`) and expanded notices (`license`) as
+  separate states. Browser-mode errors are not native service results.
+- In the GPUI isolated test fixture, select only
+  `visual_tests::capture_settings` for Metal/Vulkan frames. Compare the same
+  locale, palette and dimensions. The fixture opens editors explicitly;
+  it stops before scanning tools, installing anything or checking for updates.
+
+Use `settings_keyboard_follows_the_document_and_keeps_editing_local` for
+forward/reverse focus, menu dismissal, slider and SSH field editing. Tab
+from the username must go to **Respect .gitignore**. Scroll it offscreen:
+the first keyboard activation should reveal the switch without toggling it.
+In `ssh_timing_is_saved_as_one_validated_draft`, compare the stored values
+and the running defaults after a pause, blur, invalid input and write failure.
+Use an active test window for blur events. Check that the window refuses to
+close on failure and retains the draft. In
+`settings_history_requires_confirmation_and_skips_active_files`, use only
+the generated disposable logs. Confirm that the last row is keyboard
+accessible, cancel once and confirm once; the unfinished entry must remain.
+
+`settings_scroll_is_inert_and_links_use_the_existing_reviews` checks passive
+scrolling, the license reader, editor transitions and the existing recordings
+and CLI/MCP routes. Neither replaces the live-window checks above.
+
 ## U2: plugins
 
 1. Compare all 12 built-in IDs against [the bundled catalog](../../plugins/builtin).
@@ -73,6 +108,62 @@ screenshot or a green CI status.
    Do not run real administrative actions or enter sudo credentials. Check
    live metrics over time, performance dock resizing and database profile
    workflows separately: a static table or generic JSON is not equivalent.
+
+### U2 test-window probes
+
+With the isolated environment above, run the [catalog tests](../../gpui-desktop/src/panels/plugins/tests/catalog.rs)
+from the worktree root:
+
+```sh
+cargo test --offline --locked --manifest-path gpui-desktop/Cargo.toml -p vibeshell-gpui \
+  --features ui-tests --bin vibeshell-gpui -- panels::plugins:: --test-threads=1
+```
+
+The SSH case checks 72 actions and one native status read. Only the
+[loopback peer](../../gpui-desktop/native-core/src/loopback.rs) receives these
+requests. It matches fixed input vectors, never interprets a command, and
+rejects unknown requests. Verify one authentication, no extra execs during
+review or cancel, exactly 73 after confirmation, and the matching action
+ID and output in each view. Check that a manifest requiring elevation has
+no **Run once** button, and a truncated response never promises a full copy.
+Before granting permissions, open **Database Inspector → Database profiles**,
+save a synthetic profile, and check that it survives reopening with no grant.
+
+The following are individual opt-ins. Replace the arguments after `--` with
+`--ignored --exact panels::plugins::tests::catalog::catalog_local_reviews_never_run`
+only inside a disposable shell profile: it starts one local PTY and cancels
+every review. For bilingual offscreen views, use
+`--ignored --exact panels::plugins::tests::catalog::capture_plugin_panels`
+with Metal or Vulkan and an empty private `VS_FILE_FRAMES` directory.
+Neither case replaces foreground desktop or real-service comparisons.
+
+### U2 native database console
+
+With a fresh private profile and the same test target, use the filter
+`panels::plugins::db_profiles::console::tests::` after `--` and run single-threaded.
+The [control tests](../../gpui-desktop/src/panels/plugins/db_profiles/console/tests.rs)
+use [fixed PostgreSQL and MySQL replies](../../gpui-desktop/src/panels/plugins/db_profiles/console/tests/wire.rs)
+on ephemeral 127.0.0.1 ports. Neither a database server nor a shell is required.
+Do not run the ignored real-engine tests.
+
+Check draft and saved tests, encrypted password reuse, database/table expansion,
+explicit Data and Structure requests, 101-row lookahead, NULL and pagination.
+Review and cancel must leave the request count unchanged. The synthetic SQL
+responses exercise display truncation, affected rows and sanitized failures.
+Check that a stale profile or deactivated window cannot retain an executable
+review. A stopped or closed request must not repaint the next profile.
+
+For the offscreen component comparison, provide a new empty `VS_FILE_FRAMES`
+directory and run only
+`--ignored --exact panels::plugins::db_profiles::console::tests::capture_database_console`.
+Copy [database-reference.mjs](database-reference.mjs) to each isolated
+reference archive root (02ad74f and da5f415) with matching local dependencies
+and Playwright Chromium already available. In each archive run
+`node database-reference.mjs /absolute/path/to/new-empty-directory`.
+The fixture renders DatabaseConsole with synthetic store data and routes
+browser requests to the in-memory build. Compare Data, Structure and SQL at
+800×600 and 1200×800, English and Chinese, ink-black and paper-white.
+These frames exclude the app shell, profile form and native dialogs.
 
 ## S5: staged uploads
 
@@ -174,3 +265,112 @@ For each case retain a private record of both SHAs, environment, round,
 case ID, expected vs actual, evidence reference, and **Pass / Fail / Missing /
 Blocked (reason) / Not run**. Never attach credentials, actual session data,
 raw user screenshots, or unredacted profiles to the PR.
+
+## U1: repeatable comparison of the title row
+
+Compare **logical client** coordinates at 1×, 1200×800 and 800×600. Use a
+disposable HOME, TMPDIR and GPUI profile, with no agents, clipboard bridge,
+credentials or remote endpoints. This probe uses the two opaque-mask
+controls (100% / 100%), not the native glass test above.
+
+**A — released React/CSS.** Run in a fresh private directory. Use the
+checkout's matching installed npm dependencies and an existing Playwright
+package plus its local Chromium. No downloads. Set `PAIR` to a new private
+absolute directory, `PLAYWRIGHT_PACKAGE` to the package directory and
+`PLAYWRIGHT_BROWSERS_PATH` to the matching cache. From the worktree root:
+
+```sh
+mkdir -p "$PAIR/a/node_modules" "$PAIR/tauri"
+git archive 02ad74f627db1ce060e8b3fd7b825e31ffc73d15 \
+  src scripts index.html LICENSE NOTICE package.json package-lock.json \
+  tailwind.config.js postcss.config.js tsconfig.json tsconfig.node.json vite.config.ts |
+  tar -x -C "$PAIR/a"
+cp docs/gpui-qa/chrome-reference.mjs "$PAIR/a/reference.mjs"
+for pkg in "$PWD"/node_modules/*; do ln -s "$pkg" "$PAIR/a/node_modules/"; done
+test -e "$PAIR/a/node_modules/playwright" ||
+  ln -s "$PLAYWRIGHT_PACKAGE" "$PAIR/a/node_modules/playwright"
+(cd "$PAIR/a" && node reference.mjs "$PAIR/tauri")
+```
+
+[The reference runner](chrome-reference.mjs) builds the archived app in
+memory. A Playwright route serves only built assets and aborts other page
+requests. The fixture supplies synthetic store state, a listening local
+terminal without a real event stream, and a ready detached handoff. It
+dismisses the browser-only warning via its own close control. No Tauri
+binary, native titlebar events or profile are involved.
+
+**B — production GPUI views.** On a disposable Mac with Metal, a
+`/bin/sh` test shell and the same isolation as above, choose a fresh empty
+absolute `VS_FILE_FRAMES` directory. This named opt-in starts local PTYs.
+The foreground OS and native window manager are not under test.
+
+```sh
+cargo test --offline --locked --manifest-path gpui-desktop/Cargo.toml \
+  -p vibeshell-gpui --features ui-tests --bin vibeshell-gpui -- \
+  --ignored --exact visual_tests::capture_chrome --nocapture --test-threads=1
+```
+
+Expect 36 same-named pairs: empty, local, two files plus the selected local
+session, detached; two languages × two themes × two widths. Hover and More
+add four more pairs. Compare the top 48 rows without resampling, then
+inspect the menu and screenshots at full size. A has `geometry.json`;
+B prints rail bounds and the dedicated TestWindow probes exercise hit
+testing. Run `ui_tests::chrome_` and
+`panels::plugins::tests::chrome_performance_shortcut_never_starts_a_monitor`
+without `--ignored` using the same binary options. On a disposable PTY
+profile also run the two separate exact ignored tests
+`ui_tests::local_pane_gestures` and `ui_tests::detached_tab_drag_return`.
+Verify no resize during preview, a 34px pane caption on commit and the
+original session after Return. These checks do not replace W1–W7.
+
+The main row keeps SFTP, performance, activity history and More pinned.
+Scroll horizontally to reach the plus in a crowded rail, or use Cmd+T /
+Ctrl+Shift+T. With one local terminal and no installed plugins, More
+opens six rows in a 240 × 216 menu. Press Escape, then Enter or Space to
+reopen it without sending a key to the terminal or an editor. Right-click
+More or press Ctrl+Shift+U for GPUI-only workspace tools. Ctrl+Shift+M
+or a secondary click on the detached caption opens the child window menu. A tab's context menu targets that page. “Remove pane” unpins the
+page from the split; it does not close the session or discard a buffer.
+
+## U1: launcher and empty workspace
+
+Use a **fresh** A archive as above, with
+`plugins/builtin/disk-usage/plugin.json` included in the archive paths. Copy
+[launcher-reference.mjs](launcher-reference.mjs) beside `reference.mjs`.
+Keep both masks opaque and use test profiles. For each run use a new empty
+output directory. Run B only on a disposable Mac with the system Bash, Zsh
+and POSIX shell, no additional detected shells or coding agents, and
+`SHELL=/bin/sh`. Keep Cargo's toolchain on its normal build PATH; constrain
+the test process PATH via its isolated runner.
+
+```sh
+(cd "$PAIR/a" && node reference.mjs "$PAIR/tauri" --launcher)
+mkdir "$PAIR/native"
+# UI_TEST_BIN is the exact --features ui-tests test executable from this checkout.
+# Run it with the isolated HOME/TMPDIR/GPUI profile described above.
+env PATH=/usr/bin:/bin SHELL=/bin/sh VS_FILE_FRAMES="$PAIR/native" \
+  "$UI_TEST_BIN" --ignored --exact visual_tests::capture_launcher --nocapture
+```
+
+Compare the 64 base pairs at 1×: empty home, local list/grid, SSH
+list/grid with a Lab member, the shared-tag filter, Coding Agent and an empty
+SSH store. At 800×600 the dialog is (24,80) 752×504; at 1200×800 it is
+(88,80) 1024×704. A uses release 02ad74f's center hint. da5f415 instead
+leaves the empty panel blank. The launcher and coding-agent components
+are the same in both revisions.
+
+Also compare the 56 interaction pairs: hover on filtered Beta, nested
+confirmation, keyboard focus on ×, and return by Cancel, Escape, × or the
+backdrop. Each return keeps the original filtered grid and Delete Beta focus.
+Never activate Delete in the confirmation. Stationary captures disable
+motion. Run `ui_tests::launcher_motion_staggers_cards_and_pauses_on_hover`
+for timing and `ui_tests::launcher_removal_keeps_the_filtered_list_and_button`
+for scrolled results, focus containment and cancellation in the editor.
+
+Run `ui_tests::launcher_keyboard_geometry_and_category_memory` and
+`sign_in::tests::tag_search_keeps_original_targets_in_grid_and_list` for
+keyboard and route selection. Separately opt in to
+`ui_tests::launcher_chooses_the_displayed_shell` only with a disposable
+`/bin/sh` profile. Use the [isolated coding-agent fixture](README.md)
+for `coding_agent::tests::plus_launcher_scrolls_to_start_and_checks_the_selected_executable`;
+it starts the inert Codex once and checks the actual multiline argument.

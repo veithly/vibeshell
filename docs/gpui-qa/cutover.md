@@ -2,7 +2,7 @@
 
 GPUI is the candidate; the released Tauri app remains the fallback until
 the checks below pass. Compare against the released desktop represented by
-`0e013b27ed0da8108734660279c6385fcb804996`, and recheck against the target
+`02ad74f627db1ce060e8b3fd7b825e31ffc73d15`, and recheck against the target
 `dev` head before promoting if the baseline has moved.
 
 **Scope:** user-supplied CSS import, preview, application, and recovery are

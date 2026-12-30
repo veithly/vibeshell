@@ -1,20 +1,23 @@
-//! Explicit SSH output capture. The log is a byte stream, not a keystroke
+//! Explicit terminal output capture. The log is a byte stream, not a keystroke
 //! macro: its viewer is a separate, inert terminal parser without a PTY.
 use super::{Panels, button, row};
+use crate::i18n::{localized, tr};
 use crate::theme::Palette;
 use gpui::{Context, Div, div, prelude::*, px};
 use std::{
     sync::{Arc, mpsc::TryRecvError},
     time::Duration,
 };
-use vibeshell_native_core::{Backend, RecordingAction as Action, RecordingPanel, TRANSCRIPT_BYTES};
+use vibeshell_native_core::{
+    Backend, RecordingAction as Action, RecordingOwner, RecordingPanel, TRANSCRIPT_BYTES, Target,
+};
 
 mod legacy;
 
 #[derive(Default)]
 pub(super) struct Recordings {
     backend: Option<Backend>,
-    owner: Option<(String, String)>,
+    owner: Option<RecordingOwner>,
     label: String,
     review: Option<Action>,
     panel: RecordingPanel,
@@ -53,8 +56,9 @@ impl Panels {
     pub fn set_recordings(
         &mut self,
         backend: Backend,
-        owner: Option<(String, String)>,
+        owner: Option<RecordingOwner>,
         label: String,
+        action: Action,
         cx: &mut Context<Self>,
     ) {
         let s = &mut self.recordings;
@@ -66,7 +70,16 @@ impl Panels {
         s.label = label;
         s.backend = Some(backend);
         s.hide();
-        self.recording(Action::List, cx);
+        if matches!(action, Action::Start) {
+            // A shortcut requests the same unencrypted-output consent as the
+            // history panel. Only its confirmation button can send Start.
+            self.recording(Action::List, cx);
+            if self.recordings.panel.error.is_none() {
+                self.recordings.review = Some(Action::Start);
+            }
+        } else {
+            self.recording(action, cx);
+        }
     }
 
     pub(crate) fn hide_recording_review(&mut self) {
@@ -78,8 +91,16 @@ impl Panels {
         cx.notify();
     }
 
+    pub(crate) fn recording_id(&self) -> Option<&str> {
+        self.recordings.panel.active.as_deref()
+    }
+
+    pub(crate) fn recording_busy(&self) -> bool {
+        self.recordings.busy
+    }
+
     pub fn is_recording(&self) -> bool {
-        self.recordings.panel.active.is_some()
+        self.recording_id().is_some()
     }
 
     pub fn recording_pending(&self) -> bool {
@@ -94,7 +115,7 @@ impl Panels {
         let Some(backend) = &s.backend else { return };
         let changing = matches!(action, Action::Start | Action::Stop(_));
         let owner = s.owner.clone();
-        let receiver = match backend.recording_request(owner.clone(), action) {
+        let receiver = match backend.session_recording_request(owner.clone(), action) {
             Ok(rx) => rx,
             Err(error) => {
                 s.panel.error = Some(error);
@@ -138,6 +159,9 @@ impl Panels {
                     s.panel.error =
                         Some("Recording worker stopped. Refresh to check the state.".into());
                 }
+                if s.panel.error.is_some() || s.panel.active.is_some() {
+                    s.review = None;
+                }
                 cx.notify();
             });
         })
@@ -157,12 +181,13 @@ impl Panels {
                     .child(s.label.clone()),
             );
         if s.backend.is_none() {
-            return div()
-                .p_3()
-                .child("Session ended. Reopen Recordings to see the history.");
+            return div().p_3().child(tr(
+                cx,
+                "Session ended. Reopen Recordings to see the history.",
+            ));
         }
         if s.busy {
-            return div().p_3().child("Updating recordings…");
+            return div().p_3().child(tr(cx, "Updating recordings…"));
         }
         if let Some(export) = &s.export {
             return export.render(p, cx);
@@ -170,20 +195,28 @@ impl Panels {
         if let Some(err) = &s.panel.error {
             root = root.child(div().p_2().text_color(p.red).child(err.clone()));
         }
+        let local = s.owner.as_ref().is_some_and(|o| o.target == Target::Local);
         if let Some(review) = &s.review {
-            let (label, warning) = if matches!(review, Action::Start) {
-                (
+            let (label, warning) = match review {
+                Action::Start if local => (
                     "Start recording",
-                    "Save this SSH session’s output to a private local log? Output may include sensitive information. Recording continues if you hide this panel. Stop before closing the tab.",
-                )
-            } else {
-                (
+                    "Save local terminal output to an unencrypted log on this device? It may include secrets and echoed input. Hiding the panel keeps recording. Stop before closing the tab.",
+                ),
+                Action::Start => (
+                    "Start recording",
+                    "Save SSH output to an unencrypted log on this device? It may include sensitive information. Hiding the panel keeps recording. Stop before closing the tab.",
+                ),
+                Action::DiscardInterrupted(_) => (
+                    "Discard log",
+                    "This recording was interrupted and cannot be reviewed. Permanently delete its partial log and history entry?",
+                ),
+                _ => (
                     "Delete log",
                     "Permanently delete the selected recording from this device?",
-                )
+                ),
             };
             let detail = match review {
-                Action::Delete(id) => s
+                Action::Delete(id) | Action::DiscardInterrupted(id) => s
                     .panel
                     .items
                     .iter()
@@ -195,8 +228,8 @@ impl Panels {
             return div()
                 .p_3()
                 .child(s.label.clone())
-                .child(detail)
-                .child(div().py_2().child(warning))
+                .when(!detail.is_empty(), |d| d.child(detail))
+                .child(div().py_2().child(tr(cx, warning)))
                 .child(
                     row()
                         .child(button(cx, p, "Cancel", |this, _, _| {
@@ -218,9 +251,16 @@ impl Panels {
                 .text_color(p.red),
             );
         } else if s.owner.is_some() {
-            controls = controls.child(button(cx, p, "Record SSH output", |this, _, _| {
-                this.recordings.review = Some(Action::Start)
-            }));
+            controls = controls.child(button(
+                cx,
+                p,
+                if local {
+                    "Record local output"
+                } else {
+                    "Record SSH output"
+                },
+                |this, _, _| this.recordings.review = Some(Action::Start),
+            ));
         }
         root = root.child(controls.child(button(cx, p, "Refresh", |this, _, cx| {
             this.recording(Action::List, cx)
@@ -234,12 +274,10 @@ impl Panels {
                             this.recordings.transcript = None
                         })),
                 )
-                .child(
-                    div()
-                        .p_2()
-                        .text_color(p.fg_dark)
-                        .child("Read-only · final screen of 100 × 36 replay (up to 256 KiB)"),
-                )
+                .child(div().p_2().text_color(p.fg_dark).child(tr(
+                    cx,
+                    "Read-only · final screen of 100 × 36 replay (up to 256 KiB)",
+                )))
                 .child(
                     div()
                         .p_2()
@@ -266,12 +304,23 @@ impl Panels {
                     div()
                         .p_3()
                         .text_color(p.fg_dark)
-                        .child("No recordings yet."),
+                        .child(tr(cx, "No recordings yet.")),
                 ),
             );
         }
         for (index, item) in s.panel.items.iter().enumerate() {
-            let mut line = row().child(item.label.clone());
+            let label = &item.label;
+            let mut line = row().child(if item.complete {
+                label.clone()
+            } else if item.discardable {
+                localized!(cx, "{label} · Interrupted", "{label} · 已中断")
+            } else {
+                localized!(
+                    cx,
+                    "{label} · In use or unavailable",
+                    "{label} · 正在使用或不可用"
+                )
+            });
             if item.complete {
                 let view = item.id.clone();
                 let remove = item.id.clone();
@@ -288,6 +337,14 @@ impl Panels {
                         })
                         .debug_selector(move || format!("recording-delete-{index}").into()),
                     );
+            } else if item.discardable {
+                let id = item.id.clone();
+                line = line.child(
+                    button(cx, p, "Discard log", move |this, _, _| {
+                        this.recordings.review = Some(Action::DiscardInterrupted(id.clone()))
+                    })
+                    .debug_selector(move || format!("recording-discard-{index}").into()),
+                );
             }
             root = root.child(
                 div()

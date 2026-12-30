@@ -3,8 +3,8 @@
 use std::path::{Path, PathBuf};
 
 use anyhow::{bail, Context, Result};
-use vibeshell_core::commands::server::AddServerSpec;
 use vibeshell_core::ipc::IpcMessage;
+use vibeshell_core::services::server::AddServerSpec;
 
 use crate::ipc_support;
 use crate::ssh_target;
@@ -180,6 +180,9 @@ pub fn add(args: AddServerArgs) -> Result<()> {
 pub fn delete(name: &str, confirmed: bool) -> Result<()> {
     // Refuse before starting a daemon or sending any mutation.
     if !confirmed {
+        if crate::GPUI_PROFILE.get().is_some() {
+            bail!("Deletion removes saved credentials. Close active sessions and remove jump-host dependencies first. Confirm with --yes");
+        }
         bail!("Deletion closes active sessions and removes saved credentials. Confirm with --yes");
     }
     let name = name.trim();

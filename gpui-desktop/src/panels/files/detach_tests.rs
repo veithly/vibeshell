@@ -24,6 +24,7 @@ fn dirty_inline_editor_follows_live_ssh_on_cancel_tearout_and_return(cx: &mut Te
             theme: "paper-white".into(),
             tabs: vec![],
             groups: vec![],
+            detached: vec![],
             active: None,
         });
         ws

@@ -30,6 +30,7 @@ fn setup(
     cx.update(|_, cx| {
         cx.subscribe(&term, move |_, event: &TerminalEvent, _| match event {
             TerminalEvent::Input(bytes) => listener.borrow_mut().bytes.extend_from_slice(bytes),
+            TerminalEvent::Complete(..) => panic!("no bound shell"),
             TerminalEvent::Resize(cols, rows) => listener.borrow_mut().sizes.push((*cols, *rows)),
         })
         .detach();
@@ -167,6 +168,9 @@ fn local_pty_roundtrip(cx: &mut TestAppContext) {
     cx.update(|_, cx| {
         cx.subscribe(&term, move |_, event: &TerminalEvent, _| match event {
             TerminalEvent::Input(bytes) => listener.send(bytes.clone()).unwrap(),
+            TerminalEvent::Complete(line, suffix) => {
+                listener.complete(line.clone(), suffix.clone()).unwrap()
+            }
             TerminalEvent::Resize(cols, rows) => listener.resize(*cols, *rows).unwrap(),
         })
         .detach();

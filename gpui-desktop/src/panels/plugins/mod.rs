@@ -6,10 +6,15 @@ mod dock;
 mod manifests;
 mod performance;
 mod runner;
+mod session_dock;
+pub(crate) use session_dock::SessionDock;
+mod workspace;
+pub(crate) use workspace::{PluginKey, PluginPage};
 #[cfg(all(test, feature = "ui-tests"))]
 mod tests;
 
 use super::{Panels, button, field, input, row};
+use crate::i18n::tr;
 use crate::theme::Palette;
 use gpui::{Context, Div, Entity, FontWeight, Role, Stateful, Window, div, prelude::*, px};
 use gpui_base::input::{InputEvent, InputState};
@@ -30,8 +35,14 @@ struct Target {
 
 #[derive(Default)]
 pub(super) struct Plugins {
+    pub(super) standalone: bool,
+    pub(super) session_dock: bool,
+    advanced: bool,
     host: Option<Backend>,
     target: Option<Target>,
+    /// Restored SSH tabs must retain the exact route through action review
+    /// and each approved monitor tick, even across catalog/window changes.
+    restored_profile: Option<vibeshell_native_core::Profile>,
     records: Vec<PluginRecord>,
     search: Option<Entity<InputState>>,
     category: Option<String>,
@@ -60,9 +71,41 @@ enum Prompt {
     Review(PluginReview),
 }
 
+// Invalidate the other windows immediately, even during a long poll interval.
+// The database checks still apply to changes from other processes and sync.
+struct RevokedInstance([u8; 16]);
+impl gpui::Global for RevokedInstance {}
+
+pub(super) fn watch_revocations(cx: &mut Context<Panels>) {
+    db_profiles::watch_profiles(cx);
+    cx.observe_global::<RevokedInstance>(|panel, cx| {
+        let s = &mut panel.plugins;
+        if s.monitor.is_none() && !matches!(s.prompt, Some(Prompt::Review(_))) {
+            return;
+        }
+        let revoked = cx.global::<RevokedInstance>().0;
+        if s.record()
+            .and_then(|r| r.lifetime)
+            .is_some_and(|l| l.instance == revoked)
+        {
+            s.cancel_review();
+            s.snapshot = None;
+            s.result = None;
+            s.notice = Some(Err(crate::i18n::localized!(
+                cx,
+                "Permissions revoked. Reopen the enabled plugin and review the action again.",
+                "权限已撤销。请在插件启用后重新打开，并再次审阅操作。"
+            )));
+            cx.notify();
+        }
+    })
+    .detach();
+}
+
 impl Plugins {
     fn select(&mut self, index: Option<usize>) {
         self.selected = index;
+        self.advanced = false;
         self.preferences = None;
         self.action = None;
         self.fields.clear();
@@ -109,51 +152,58 @@ impl Plugins {
         }
     }
 
-    fn apply(&mut self, change: PluginChange) {
+    fn apply(&mut self, change: PluginChange, cx: &mut Context<Panels>) {
         self.cancel_review();
         let Some(record) = self.record() else { return };
         let focus = record.manifest.id.clone();
+        let revoked = matches!(
+            change,
+            PluginChange::Enable(false) | PluginChange::Uninstall
+        );
         match self.host().and_then(|b| b.change_plugin(record, change)) {
             Err(e) => self.notice = Some(Err(e)),
             Ok(()) => {
+                if revoked && let Some(lifetime) = record.lifetime {
+                    cx.set_global(RevokedInstance(lifetime.instance));
+                }
                 self.refresh(Some(&focus));
                 if self.notice.is_none() {
-                    self.notice = Some(Ok("Saved to this workspace.".into()));
+                    self.notice = Some(Ok(tr(cx, "Saved to this workspace.").into()));
                 }
             }
         }
     }
 
-    fn save_preferences(&mut self, cx: &Context<Panels>) {
+    fn save_preferences(&mut self, cx: &mut Context<Panels>) {
         let Some(editor) = &self.preferences else {
             return;
         };
         match serde_json::from_str(editor.read(cx).value().as_ref()) {
-            Ok(value) => self.apply(PluginChange::Preferences(value)),
+            Ok(value) => self.apply(PluginChange::Preferences(value), cx),
             Err(_) => self.notice = Some(Err("Enter valid JSON, e.g. {}.".into())),
         }
     }
 }
 
-fn grants(manifest: &PluginManifest) -> String {
+fn grants(cx: &gpui::App, manifest: &PluginManifest) -> String {
     manifest
         .permissions
         .iter()
         .map(|p| match p {
-            PluginPermission::LocalSystemRead => "Read system metrics",
-            PluginPermission::LocalExec => "Run local commands",
-            PluginPermission::RemoteExec => "Run SSH commands",
+            PluginPermission::LocalSystemRead => tr(cx, "Read system metrics"),
+            PluginPermission::LocalExec => tr(cx, "Run local commands"),
+            PluginPermission::RemoteExec => tr(cx, "Run SSH commands"),
         })
         .collect::<Vec<_>>()
         .join(" · ")
 }
 
-fn tag(manifest: &PluginManifest) -> String {
+fn tag(cx: &gpui::App, manifest: &PluginManifest) -> String {
     let types = manifest
         .session_types
         .iter()
         .map(|kind| match kind {
-            PluginSessionType::Local => "Local",
+            PluginSessionType::Local => tr(cx, "Local"),
             PluginSessionType::Ssh => "SSH",
         })
         .collect::<Vec<_>>()
@@ -223,14 +273,45 @@ impl Panels {
         }
     }
 
+    /// Open the real catalog entry. Never install, enable, grant, review or
+    /// execute as a side effect of clicking a toolbar shortcut.
+    pub(crate) fn plugin_shortcut(
+        &mut self,
+        id: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        // A disconnected session can still inspect the selected catalog
+        // entry. can_run below requires an actual compatible transport.
+        if self.plugins.busy.is_some() {
+            return;
+        }
+        let Some(index) = self
+            .plugins
+            .records
+            .iter()
+            .position(|r| r.manifest.id == id)
+        else {
+            return;
+        };
+        self.plugins.select(Some(index));
+        if let Some(record) = self.plugins.record().filter(|r| self.can_run(r)) {
+            if performance::is_status_reader(record) {
+                self.pick_action(0, window, cx);
+                self.plugins.dock.attached = true;
+            } else {
+                self.open_plugin_tab(window, cx);
+            }
+        }
+        cx.notify();
+    }
+
     pub fn plugin_disconnected(&mut self, cx: &mut Context<Self>) {
         if self.plugins.target.take().is_some() {
             self.plugins.suspend();
             self.plugins.result = None;
             self.plugins.dashboard = Default::default();
-            self.plugins.notice = Some(Err(
-                "Session closed. Reconnect before running actions.".into()
-            ));
+            self.plugins.notice = Some(Err(tr(cx, "Session disconnected.").into()));
             cx.notify();
         }
     }
@@ -252,7 +333,7 @@ impl Panels {
             .child(
                 row()
                     .debug_selector(|| "plugin-search".into())
-                    .child("Search")
+                    .child(tr(cx, "Search"))
                     .child(input(search, p)),
             )
             .child(
@@ -276,7 +357,7 @@ impl Panels {
             );
         let mut categories = row().child(chip(
             ("category", 0),
-            "All categories".into(),
+            tr(cx, "All categories").into(),
             s.category.is_none(),
             p,
             cx,
@@ -304,11 +385,19 @@ impl Panels {
         let mut count = 0;
         for (index, record) in s.records.iter().enumerate() {
             let m = &record.manifest;
+            let title = crate::i18n::plugin_name(cx, &m.id, &m.name);
             if (s.installed && !record.installed)
                 || s.category.as_ref().is_some_and(|c| c != &m.category)
-                || ![&m.name, &m.description, &m.category, &m.id, &m.author]
-                    .iter()
-                    .any(|v| v.to_lowercase().contains(&query))
+                || ![
+                    title,
+                    &m.name,
+                    &m.description,
+                    &m.category,
+                    &m.id,
+                    &m.author,
+                ]
+                .iter()
+                .any(|v| v.to_lowercase().contains(&query))
             {
                 continue;
             }
@@ -325,7 +414,7 @@ impl Panels {
                     .id(("plugin", index))
                     .debug_selector(|| format!("plugin-card-{}", m.id))
                     .role(Role::Button)
-                    .aria_label(m.name.clone())
+                    .aria_label(title.to_owned())
                     .p(px(12.))
                     .rounded_lg()
                     .border_1()
@@ -339,15 +428,15 @@ impl Panels {
                                     .flex_1()
                                     .min_w_0()
                                     .font_weight(FontWeight::SEMIBOLD)
-                                    .child(m.name.clone()),
+                                    .child(title.to_owned()),
                             )
-                            .child(div().text_color(color).child(status)),
+                            .child(div().text_color(color).child(tr(cx, status))),
                     )
                     .child(
                         div()
                             .text_color(p.fg_dark)
                             .text_size(px(12.))
-                            .child(format!("{}  ·  {}", record.source.as_str(), tag(m))),
+                            .child(format!("{}  ·  {}", record.source.as_str(), tag(cx, m))),
                     )
                     .child(m.description.clone())
                     .on_click(cx.listener(move |this, _, _, cx| {
@@ -357,7 +446,7 @@ impl Panels {
             );
         }
         if count == 0 {
-            pane = pane.child("No matching plugins.");
+            pane = pane.child(tr(cx, "No matching plugins."));
         }
         pane
     }
@@ -378,7 +467,7 @@ impl Panels {
                 div()
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_size(px(16.))
-                    .child(m.name.clone()),
+                    .child(crate::i18n::plugin_name(cx, &m.id, &m.name).to_owned()),
             )
             .child(div().text_color(p.fg_dark).child(format!(
                 "{}  ·  {}  ·  {}",
@@ -386,20 +475,23 @@ impl Panels {
                 m.author,
                 m.id
             )))
-            .child(tag(m))
+            .child(tag(cx, m))
             .child(m.description.clone())
-            .child(div().text_color(p.orange).child(grants(m)));
+            .child(div().text_color(p.orange).child(grants(cx, m)));
         if r.source == PluginSource::External {
-            pane = pane.child("External manifest. Only enable commands from authors you trust.");
+            pane = pane.child(tr(
+                cx,
+                "External manifest. Only enable commands from authors you trust.",
+            ));
         }
         if matches!(self.plugins.prompt, Some(Prompt::Grant | Prompt::Uninstall)) {
             let remove = matches!(self.plugins.prompt, Some(Prompt::Uninstall));
             return pane
-                .child(if remove {
+                .child(tr(cx, if remove {
                     "Remove this installation and its preferences?"
                 } else {
                     "Grant the listed permissions and enable this plugin? Nothing runs on install."
-                })
+                }))
                 .child(
                     row()
                         .child(button(cx, p, "Cancel", |this, _, _| {
@@ -414,7 +506,7 @@ impl Panels {
                                 } else {
                                     "Grant and enable"
                                 },
-                                move |this, _, _| {
+                                move |this, _, cx| {
                                     let change = if remove {
                                         PluginChange::Uninstall
                                     } else if this.plugins.record().is_some_and(|r| r.installed) {
@@ -422,7 +514,7 @@ impl Panels {
                                     } else {
                                         PluginChange::Install
                                     };
-                                    this.plugins.apply(change);
+                                    this.plugins.apply(change, cx);
                                 },
                             )
                             .text_color(if remove {
@@ -435,8 +527,8 @@ impl Panels {
         }
         let mut controls = row();
         if r.enabled {
-            controls = controls.child(button(cx, p, "Disable", |this, _, _| {
-                this.plugins.apply(PluginChange::Enable(false))
+            controls = controls.child(button(cx, p, "Disable", |this, _, cx| {
+                this.plugins.apply(PluginChange::Enable(false), cx)
             }));
         } else {
             controls = controls.child(
@@ -477,7 +569,10 @@ impl Panels {
                 pane = pane.child(controls);
             }
             return pane
-                .child("Preferences · JSON object, 16 KiB max. Do not enter secrets.")
+                .child(tr(
+                    cx,
+                    "Preferences · JSON object, 16 KiB max. Do not enter secrets.",
+                ))
                 .child(
                     row()
                         .debug_selector(|| "plugin-preferences".into())
@@ -508,31 +603,62 @@ impl Panels {
                         ),
                 );
         }
-        if r.enabled && r.source == PluginSource::Builtin && r.manifest.id == "database-inspector" {
+        // Editing device-local connection metadata needs no permission to
+        // execute commands. The runner below still requires an enabled plugin.
+        if r.source == PluginSource::Builtin && r.manifest.id == "database-inspector" {
             pane = pane.child(
                 row().child(button(cx, p, "Database profiles", |this, _, _| {
                     this.open_database_profiles()
                 })),
             );
         }
-        let can_run = r.enabled
+        pane.child(self.plugin_actions(r, p, cx))
+    }
+
+    fn can_run(&self, r: &PluginRecord) -> bool {
+        r.enabled
             && self.plugins.target.as_ref().is_some_and(|t| {
-                m.session_types.contains(&if t.local {
+                r.manifest.session_types.contains(&if t.local {
                     PluginSessionType::Local
                 } else {
                     PluginSessionType::Ssh
                 })
-            });
-        pane = pane.child(
+            })
+    }
+
+    fn plugin_actions(&self, r: &PluginRecord, p: Palette, cx: &Context<Self>) -> Div {
+        let can_run = self.can_run(r);
+        let mut pane = stack().child(
             div()
                 .pt(px(6.))
                 .font_weight(FontWeight::SEMIBOLD)
-                .child("Actions"),
+                .child(tr(cx, "Actions")),
         );
-        if r.enabled && !can_run {
-            pane = pane.child("Open Plugins from a compatible connected session to run actions.");
+        if r.enabled && self.plugins.target.is_none() {
+            pane = pane.child(div().debug_selector(|| "plugin-reopen".into()).child(tr(
+                cx,
+                "No terminal linked. Reopen Plugins from a connected terminal to run actions.",
+            )));
+        } else if r.enabled && !can_run {
+            pane = pane.child(tr(
+                cx,
+                "Open Plugins from a compatible connected session to run actions.",
+            ));
         }
-        if can_run && let Some(first) = dashboards::entry(r) {
+        if (self.plugins.session_dock || self.plugins.standalone)
+            && r.source == PluginSource::Builtin
+            && r.manifest.id == "database-inspector"
+        {
+            pane = pane.child(
+                row().child(button(cx, p, "Database profiles", |this, _, _| {
+                    this.open_database_profiles()
+                })),
+            );
+        }
+        if can_run
+            && !self.plugins.session_dock
+            && let Some(first) = dashboards::entry(r)
+        {
             pane = pane.child(
                 row().child(
                     button(cx, p, "Open dashboard", move |this, window, cx| {
@@ -543,8 +669,8 @@ impl Panels {
                 ),
             );
         }
-        let actions = match &m.entry {
-            PluginEntry::Native { .. } => vec!["Read server performance".to_string()],
+        let actions = match &r.manifest.entry {
+            PluginEntry::Native { .. } => vec![tr(cx, "Read server performance").to_string()],
             PluginEntry::Commands { actions } => actions.iter().map(|a| a.name.clone()).collect(),
         };
         for (i, name) in actions.into_iter().enumerate() {
@@ -570,10 +696,15 @@ impl Panels {
         p: Palette,
         cx: &mut Context<Self>,
     ) -> impl IntoElement + use<> {
+        self.plugins.db_profiles.watch_window(window, cx);
         let focus = self
             .plugins
             .visibility
             .get_or_insert_with(|| cx.focus_handle());
+        if self.plugins.db_profiles.showing_console() {
+            let focus = focus.clone();
+            return self.database_console_view(p, cx).track_focus(&focus);
+        }
         let mut pane = div()
             .track_focus(focus)
             .size_full()
@@ -582,24 +713,45 @@ impl Panels {
             .flex_col()
             .gap(px(8.))
             .p(px(12.));
-        if let Some(target) = &self.plugins.target {
-            pane = pane.child(div().flex_none().text_color(p.accent).child(format!(
-                "{}  ·  {}",
-                if target.local { "Local" } else { "SSH" },
-                target.title
-            )));
+        if !self.plugins.db_profiles.open
+            && !self.plugins.session_dock
+            && let Some(target) = &self.plugins.target
+        {
+            let mut header = row().flex_none().child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .text_color(p.accent)
+                    .child(format!(
+                        "{}  ·  {}",
+                        if target.local { tr(cx, "Local") } else { "SSH" },
+                        target.title
+                    )),
+            );
+            if self.tab_key().is_some()
+                && window
+                    .root::<crate::Workspace>()
+                    .flatten()
+                    .is_some_and(|root| root.read(cx).owner.is_none())
+            {
+                header = header.child(button(cx, p, "Open in tab", Self::open_plugin_tab));
+            }
+            pane = pane.child(header);
         }
         if self.plugins.monitor.is_some() {
-            pane = pane.child(row().flex_none().child("Monitoring metrics").child(button(
-                cx,
-                p,
-                "Stop monitoring",
-                |this, _, _| {
-                    this.plugins.cancel_review();
-                },
-            )));
+            pane = pane.child(
+                row()
+                    .flex_none()
+                    .child(tr(cx, "Monitoring metrics"))
+                    .child(button(cx, p, "Stop monitoring", |this, _, _| {
+                        this.plugins.cancel_review();
+                    })),
+            );
         }
-        if let Some(notice) = &self.plugins.notice {
+        if !self.plugins.db_profiles.open
+            && let Some(notice) = &self.plugins.notice
+        {
             let (text, color) = match notice {
                 Err(e) => (e, p.red),
                 Ok(t) => (t, p.green),
@@ -616,9 +768,9 @@ impl Panels {
             );
         }
         let (id, body) = if let Some(busy) = self.plugins.busy {
-            let mut pending = stack().child(busy);
+            let mut pending = stack().child(tr(cx, busy));
             if let Some(snapshot) = &self.plugins.snapshot {
-                pending = pending.child(snapshot.render(p, false));
+                pending = pending.child(snapshot.render(cx, p, false));
             }
             ("plugin-busy", pending)
         } else if let Some(Prompt::Import(manifest)) = &self.plugins.prompt {
@@ -628,6 +780,18 @@ impl Panels {
         } else if let Some(r) = self.plugins.record().cloned() {
             if let Some(index) = self.plugins.action {
                 ("plugin-runner", self.action_view(&r, index, p, cx))
+            } else if self.plugins.standalone || self.plugins.session_dock {
+                (
+                    "plugin-actions",
+                    stack()
+                        .child(
+                            div().font_weight(FontWeight::SEMIBOLD).child(
+                                crate::i18n::plugin_name(cx, &r.manifest.id, &r.manifest.name)
+                                    .to_owned(),
+                            ),
+                        )
+                        .child(self.plugin_actions(&r, p, cx)),
+                )
             } else {
                 ("plugin-details", self.plugin_details(&r, p, cx))
             }

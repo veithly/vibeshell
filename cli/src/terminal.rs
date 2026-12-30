@@ -123,7 +123,7 @@ impl ShellCommandStatus {
 
 pub fn require_interactive_terminal() -> Result<()> {
     if !std::io::stdin().is_terminal() {
-        bail!("Interactive attach requires a terminal. For automation use `vibeshell ssh <server> -- <command>` or `vibeshell exec <existing-session> -- <command>`.");
+        bail!("Interactive attach requires a terminal. For automation use `{} ssh <server> -- <command>` or `{} exec <existing-session> -- <command>`.",crate::client(),crate::client());
     }
     Ok(())
 }
@@ -263,8 +263,11 @@ fn run_interactive_loop<R: BufRead + Send + 'static>(session_id: &str, reader: R
             sid
         );
         eprintln!(
-            "Use 'vibeshell attach {}' to reattach or 'vibeshell kill {}' to terminate.",
-            sid, sid
+            "Use '{} attach {}' to reattach or '{} kill {}' to terminate.",
+            crate::client(),
+            sid,
+            crate::client(),
+            sid
         );
     }
 

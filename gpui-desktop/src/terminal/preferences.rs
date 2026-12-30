@@ -18,11 +18,13 @@ static SEQUENCE: AtomicU64 = AtomicU64::new(0);
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Preferences {
+    pub language: crate::i18n::Language,
     pub font_family: String,
     pub font_size: f32,
     pub cursor_style: String,
     pub scrollback: usize,
     pub cursor_blink: bool,
+    pub suggestions: bool,
     /// Missing in the original GPUI terminal-only file: import the snapshot's theme once.
     #[serde(default)]
     pub theme: Option<String>,
@@ -34,8 +36,11 @@ pub struct Preferences {
     pub terminal_background_opacity: f32,
     pub show_hidden: bool,
     pub wrap: bool,
+    pub remember_local_files: bool,
+    pub remember_remote_files: bool,
     pub default_port: u16,
     pub default_username: String,
+    pub ssh_timing: vibeshell_native_core::SshTiming,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) legacy_undo: Option<tauri::Undo>,
 }
@@ -56,11 +61,13 @@ fn known_theme(id: &str) -> bool {
 impl Default for Preferences {
     fn default() -> Self {
         Self {
+            language: crate::i18n::Language::System,
             font_family: "JetBrains Mono".into(),
             font_size: 14.,
             cursor_style: "block".into(),
             scrollback: super::engine::HISTORY_LINES,
             cursor_blink: true,
+            suggestions: true,
             theme: Some("paper-white".into()),
             follow_system: false,
             light_theme: "paper-white".into(),
@@ -70,8 +77,11 @@ impl Default for Preferences {
             terminal_background_opacity: 0.6,
             show_hidden: true,
             wrap: false,
+            remember_local_files: false,
+            remember_remote_files: false,
             default_port: 22,
             default_username: String::new(),
+            ssh_timing: Default::default(),
             legacy_undo: None,
         }
     }
@@ -127,6 +137,7 @@ impl Preferences {
             && (0.0..=1.0).contains(&self.window_material_opacity)
             && (0.5..=1.0).contains(&self.terminal_background_opacity)
             && self.default_port > 0
+            && self.ssh_timing.valid()
             && self.default_username.len() <= 128
             && !self.default_username.chars().any(char::is_control)
             && self.legacy_undo.as_ref().is_none_or(tauri::Undo::valid)
@@ -277,6 +288,12 @@ mod tests {
         assert_eq!(p.font_size, 16.);
         assert_eq!(p.theme.as_deref(), Some("warm-ivory"));
         assert!(p.cursor_blink && p.glass_enabled);
+        assert_eq!(
+            (p.ssh_timing.timeout_secs, p.ssh_timing.keepalive_secs),
+            (30, 60)
+        );
+        p.ssh_timing.timeout_secs = 120;
+        p.ssh_timing.keepalive_secs = 0;
         p.default_port = 2222;
         p.default_username = "fixture".into();
         p.show_hidden = false;
@@ -308,6 +325,15 @@ mod tests {
             },
         ] {
             assert!(invalid.save(&store).is_err());
+            assert_eq!(Preferences::read(&dir), Some(p.clone()));
+        }
+        for (timeout_secs, keepalive_secs) in [(4, 0), (121, 0), (30, 301)] {
+            let mut bad = p.clone();
+            bad.ssh_timing = vibeshell_native_core::SshTiming {
+                timeout_secs,
+                keepalive_secs,
+            };
+            assert!(bad.save(&store).is_err());
             assert_eq!(Preferences::read(&dir), Some(p.clone()));
         }
         p.font_size = 17.;

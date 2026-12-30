@@ -1,6 +1,7 @@
 //! Per-session forwarding. A saved rule is inert until explicitly reviewed
 //! and started. The session, not the visibility of this panel, owns listeners.
 use super::{Panels, button, field, input, row};
+use crate::i18n::{localized, tr};
 use crate::theme::Palette;
 use gpui::{App, Context, Div, Entity, FontWeight, Window, div, prelude::*, px};
 use gpui_base::input::InputState;
@@ -28,6 +29,7 @@ enum Review {
 #[derive(Default)]
 pub(super) struct Tunnels {
     target: Option<Target>,
+    local: bool,
     snapshot: TunnelSnapshot,
     busy: Option<&'static str>,
     error: Option<String>,
@@ -127,7 +129,7 @@ fn endpoints(config: &TunnelConfig) -> (&str, u16, &str, u16) {
     }
 }
 
-fn description(config: &TunnelConfig) -> String {
+fn description(config: &TunnelConfig, cx: &App) -> String {
     let (bind, port, host, target) = endpoints(config);
     let address = |v: &str| {
         if v.contains(':') {
@@ -138,15 +140,27 @@ fn description(config: &TunnelConfig) -> String {
     };
     let bind = address(bind);
     let port = if port == 0 {
-        "auto".into()
+        localized!(cx, "auto", "自动")
     } else {
         port.to_string()
     };
     let host = address(host);
     match config.tunnel_type {
-        TunnelType::Local => format!("Local {bind}:{port} → remote {host}:{target}"),
-        TunnelType::Remote => format!("Remote {bind}:{port} → local {host}:{target}"),
-        TunnelType::Dynamic => format!("SOCKS5 · local {bind}:{port}"),
+        TunnelType::Local => localized!(
+            cx,
+            "Local {bind}:{port} → remote {host}:{target}",
+            "本地 {bind}:{port} → 远程 {host}:{target}"
+        ),
+        TunnelType::Remote => localized!(
+            cx,
+            "Remote {bind}:{port} → local {host}:{target}",
+            "远程 {bind}:{port} → 本地 {host}:{target}"
+        ),
+        TunnelType::Dynamic => localized!(
+            cx,
+            "SOCKS5 · local {bind}:{port}",
+            "SOCKS5 · 本地 {bind}:{port}"
+        ),
     }
 }
 
@@ -181,6 +195,16 @@ impl Panels {
         }
         self.tunnels.hide();
         self.tunnel_request(Action::Refresh, cx);
+    }
+
+    // An unbound panel has no request target. Never borrow another
+    // live SSH connection, including one with the same profile name.
+    pub(crate) fn unbound_tunnels(&mut self, local: bool, cx: &mut Context<Self>) {
+        self.tunnels = Tunnels {
+            local,
+            ..Default::default()
+        };
+        cx.notify();
     }
 
     pub fn tunnel_disconnected(&mut self, cx: &mut Context<Self>) {
@@ -289,22 +313,22 @@ impl Panels {
         let mut view = stack()
             .child(kinds)
             .child(if reverse {
-                "Remote listener"
+                tr(cx, "Remote listener")
             } else {
-                "Local listener"
+                tr(cx, "Local listener")
             })
             .child(pair(&form.bind, &form.port, "tunnel-listener-port"))
             .child(
                 div()
                     .text_color(p.fg_dark)
-                    .child("Loopback IP only. Port 0 selects a free port."),
+                    .child(tr(cx, "Loopback IP only. Port 0 selects a free port.")),
             );
         if form.kind != TunnelType::Dynamic {
             view = view
                 .child(if reverse {
-                    "Local destination"
+                    tr(cx, "Local destination")
                 } else {
-                    "Remote destination"
+                    tr(cx, "Remote destination")
                 })
                 .child(pair(
                     &form.destination,
@@ -312,7 +336,7 @@ impl Panels {
                     "tunnel-target-port",
                 ));
         }
-        view.child("Save for this server. Start manually after review.")
+        view.child(tr(cx, "Save for this server. Start manually after review."))
             .child(
                 row()
                     .child(button(cx, p, "Cancel", |this, _, _| {
@@ -362,9 +386,9 @@ impl Panels {
             .child(
                 div()
                     .font_weight(FontWeight::SEMIBOLD)
-                    .child(description(config)),
+                    .child(description(config, cx)),
             )
-            .child(message)
+            .child(tr(cx, message))
             .child(
                 row()
                     .child(button(cx, p, "Cancel", |this, _, _| this.tunnels.hide()))
@@ -404,13 +428,15 @@ impl Panels {
                         .text_color(p.on_accent),
                     ),
             )
-            .child(format!(
+            .child(localized!(
+                cx,
                 "{} saved  ·  {} running here",
+                "已保存 {} 条  ·  本会话运行 {} 条",
                 snap.configs.len(),
                 snap.active.len()
             ));
         if !snap.active.is_empty() {
-            list = list.child(div().text_color(p.fg_dark).child("Closing this panel keeps tunnels open. Disconnecting this SSH session stops its tunnels."));
+            list = list.child(div().text_color(p.fg_dark).child(tr(cx, "Closing this panel keeps tunnels open. Disconnecting this SSH session stops its tunnels.")));
         }
         for (i, running) in snap.active.iter().enumerate() {
             let id = running.id.clone();
@@ -420,7 +446,7 @@ impl Panels {
                     .p_2()
                     .border_1()
                     .border_color(p.bg_hl)
-                    .child(description(&running.config))
+                    .child(description(&running.config, cx))
                     .child(
                         div()
                             .text_color(if running.status == TunnelStatus::Active {
@@ -428,13 +454,22 @@ impl Panels {
                             } else {
                                 p.red
                             })
-                            .child(format!(
-                                "{:?} · {} connections · in {} B / out {} B",
-                                running.status,
-                                running.active_connections,
-                                running.bytes_in,
-                                running.bytes_out
-                            )),
+                            .child({
+                                let status = match running.status {
+                                    TunnelStatus::Active => localized!(cx, "Active", "运行中"),
+                                    TunnelStatus::Starting => localized!(cx, "Starting", "启动中"),
+                                    TunnelStatus::Stopped => localized!(cx, "Stopped", "已停止"),
+                                    TunnelStatus::Error => localized!(cx, "Error", "出错"),
+                                };
+                                localized!(
+                                    cx,
+                                    "{status} · {} connections · in {} B / out {} B",
+                                    "{status} · {} 个连接 · 收 {} B / 发 {} B",
+                                    running.active_connections,
+                                    running.bytes_in,
+                                    running.bytes_out
+                                )
+                            }),
                     )
                     .child(
                         row().child(
@@ -460,7 +495,7 @@ impl Panels {
                     .p_2()
                     .border_1()
                     .border_color(p.bg_hl)
-                    .child(description(config))
+                    .child(description(config, cx))
                     .child(
                         row()
                             .child(
@@ -515,7 +550,14 @@ impl Panels {
                 view = view.child(self.tunnel_list(p, cx));
             }
         } else {
-            view = view.child("Session closed. Reconnect to manage tunnels.");
+            view = view.child(div().debug_selector(|| "tunnels-unbound".into()).child(tr(
+                cx,
+                if s.local {
+                    "Select a connected SSH tab to manage tunnels."
+                } else {
+                    "Session closed. Reconnect to manage tunnels."
+                },
+            )));
         }
         div()
             .id("ssh-tunnels")

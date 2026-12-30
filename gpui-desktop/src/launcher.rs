@@ -1,339 +1,99 @@
-use crate::{
-    Dialog, Workspace, button,
-    icon::{self, icon},
-    panels::Page,
-    theme::Palette,
-};
-use gpui::Focusable;
+mod cards;
+mod motion;
+mod picker;
+mod removal;
+use crate::i18n::tr;
+use crate::{Dialog, Workspace, button, icon::icon, theme::Palette};
 use gpui::{Context, Div, FontWeight, Role, Stateful, Window, div, prelude::*, px, relative};
-use gpui_base::input::Input;
+pub(crate) use picker::Launcher;
 use vibeshell_native_core::Target;
 
-pub(crate) fn tool(label: &'static str, path: &'static str, p: Palette) -> Stateful<Div> {
+fn focus_ring(p: Palette, keyboard: bool) -> Vec<gpui::BoxShadow> {
+    let (outer, inner) = if keyboard { (3., 1.) } else { (1., 0.) };
+    [(p.ink(), outer), (p.bg, inner)]
+        .map(|(color, spread)| gpui::BoxShadow {
+            color: color.into(),
+            offset: Default::default(),
+            blur_radius: px(0.),
+            spread_radius: px(spread),
+            inset: false,
+        })
+        .into()
+}
+
+struct ToolTip(&'static str);
+
+impl gpui::Render for ToolTip {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let p = crate::theme::palette(&cx.global::<crate::Theme>().0);
+        div()
+            .px_2()
+            .py_1()
+            .rounded_md()
+            .shadow_md()
+            .bg(p.bg_hl)
+            .text_color(p.fg)
+            .text_size(px(13.))
+            .child(tr(
+                cx,
+                if self.0 == "More actions" {
+                    "More actions · Right-click for workspace tools (Ctrl+Shift+U)"
+                } else {
+                    self.0
+                },
+            ))
+    }
+}
+
+pub(crate) fn tool(
+    cx: &gpui::App,
+    label: &'static str,
+    path: &'static str,
+    p: Palette,
+) -> Stateful<Div> {
+    tool_icon(cx, label, path, p, 16., p.fg).hover(move |s| s.bg(p.fg.alpha(0.06)))
+}
+
+pub(crate) fn tool_icon(
+    cx: &gpui::App,
+    label: &'static str,
+    path: &'static str,
+    p: Palette,
+    size: f32,
+    color: gpui::Rgba,
+) -> Stateful<Div> {
     div()
         .id(label)
         .debug_selector(move || format!("toolbar-{label}"))
         .role(Role::Button)
-        .aria_label(label)
+        .aria_label(tr(cx, label))
+        .tooltip(move |_, cx| cx.new(|_| ToolTip(label)).into())
         .flex_none()
         .flex()
         .size(px(34.))
         .rounded_lg()
         .justify_center()
         .items_center()
-        .text_color(p.fg_dark)
+        .text_color(p.fg)
         .cursor_pointer()
-        .hover(move |s| s.bg(p.bg_hl).text_color(p.fg))
-        .child(icon(path, 16., p.fg_dark))
+        .focusable()
+        .tab_stop(true)
+        .focus_visible(move |s| s.border_1().border_color(p.ink()))
+        .active(move |s| s.bg(p.ink().alpha(0.13)))
+        .child(icon(path, size, color))
 }
 
 impl Workspace {
-    pub(crate) fn show_launcher(&mut self, ssh: bool, window: &mut Window, cx: &mut Context<Self>) {
-        if self.owner.is_some() {
-            return;
+    pub(crate) fn modal(
+        &self,
+        dialog: Dialog,
+        p: Palette,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        if self.launcher_visible() {
+            return self.launcher_view(window, p, cx);
         }
-        self.cancel_remote_checks();
-        self.cancel_gesture(cx);
-        self.ssh = ssh;
-        self.dialog = Some(Dialog::Launcher);
-        self.search
-            .update(cx, |input, cx| input.set_value("", window, cx));
-        self.profiles.clear();
-        self.notice = None;
-        if ssh {
-            match self
-                .backend
-                .as_ref()
-                .map_err(Clone::clone)
-                .and_then(|b| b.profiles())
-            {
-                Ok(list) => self.profiles = list,
-                Err(error) => self.notice = Some(error),
-            }
-        }
-        self.search.focus_handle(cx).focus(window, cx);
-        cx.notify();
-    }
-
-    fn launcher(&self, p: Palette, cx: &mut Context<Self>) -> Div {
-        let mut modes = div()
-            .flex_none()
-            .flex()
-            .items_center()
-            .bg(p.bg_dark)
-            .rounded_md()
-            .p(px(2.));
-        for (ssh, label, path) in [
-            (false, "Local Shell", icon::SCREEN),
-            (true, "SSH", icon::SERVER),
-        ] {
-            modes = modes.child(
-                div()
-                    .id(label)
-                    .role(Role::Button)
-                    .aria_label(label)
-                    .flex()
-                    .items_center()
-                    .gap_2()
-                    .h(px(32.))
-                    .px_3()
-                    .rounded_md()
-                    .cursor_pointer()
-                    .when(self.ssh == ssh, |d| d.bg(p.bg_hl))
-                    .hover(move |d| d.text_color(p.accent))
-                    .child(icon(path, 16., p.fg_dark))
-                    .child(label)
-                    .on_click(cx.listener(move |this, _, w, cx| this.show_launcher(ssh, w, cx))),
-            );
-        }
-        let bar = div()
-            .flex_none()
-            .flex()
-            .items_center()
-            .gap_3()
-            .px_4()
-            .py_3()
-            .border_b_1()
-            .border_color(p.bg_hl)
-            .child(modes)
-            .child(
-                div()
-                    .min_w_0()
-                    .flex_1()
-                    .flex()
-                    .items_center()
-                    .gap_2()
-                    .h(px(36.))
-                    .px_3()
-                    .bg(p.bg_dark)
-                    .rounded_md()
-                    .border_1()
-                    .border_color(p.bg_hl)
-                    .child(icon(icon::SEARCH, 16., p.fg_dark))
-                    .child(
-                        div()
-                            .min_w_0()
-                            .flex_1()
-                            .line_height(px(20.))
-                            .child(Input::new(&self.search)),
-                    ),
-            )
-            .child(
-                div()
-                    .flex_none()
-                    .flex()
-                    .rounded_md()
-                    .bg(p.bg_dark)
-                    .child(
-                        tool("List", icon::LIST, p)
-                            .when(!self.grid, |d| d.bg(p.bg_hl))
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.grid = false;
-                                cx.notify();
-                            })),
-                    )
-                    .child(
-                        tool("Grid", icon::GRID, p)
-                            .when(self.grid, |d| d.bg(p.bg_hl))
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.grid = true;
-                                cx.notify();
-                            })),
-                    ),
-            )
-            .when(self.ssh, |d| {
-                d.child(
-                    button("Groups", p, false)
-                        .debug_selector(|| "launcher-groups".into())
-                        .on_click(cx.listener(|this, _, w, cx| {
-                            this.panel(Page::Connect, w, cx);
-                            this.panels.update(cx, |p, cx| p.open_groups(false, w, cx));
-                        })),
-                )
-                .child(
-                    button("+  Add Server", p, true)
-                        .on_click(cx.listener(|this, _, w, cx| this.panel(Page::Connect, w, cx))),
-                )
-            });
-        let filter = self.search.read(cx).value().trim().to_lowercase();
-        let items = if self.ssh {
-            self.profiles
-                .iter()
-                .map(|profile| {
-                    (
-                        profile.name.clone(),
-                        format!("{}@{}:{}", profile.username, profile.host, profile.port),
-                        Target::Saved(profile.id.clone()),
-                    )
-                })
-                .collect()
-        } else {
-            vec![(
-                "Local Shell".to_owned(),
-                "Default shell".to_owned(),
-                Target::Local,
-            )]
-        };
-        let mut cards = div().flex().flex_wrap().gap(px(12.)).p_5();
-        let mut matches = 0;
-        for (index, (title, detail, target)) in items.into_iter().enumerate() {
-            if !format!("{title} {detail}").to_lowercase().contains(&filter) {
-                continue;
-            }
-            matches += 1;
-            let path = if target == Target::Local {
-                icon::SCREEN
-            } else {
-                icon::SERVER
-            };
-            cards = cards.child(
-                div()
-                    .id(("profile", index))
-                    .relative()
-                    .role(Role::Button)
-                    .aria_label(title.clone())
-                    .flex()
-                    .flex_none()
-                    .gap_2()
-                    .rounded_lg()
-                    .border_1()
-                    .border_color(p.bg_hl)
-                    .p_3()
-                    .cursor_pointer()
-                    .when(self.grid, |d| d.flex_col().w(px(186.)).h(px(132.)))
-                    .when(!self.grid, |d| d.w_full().h(px(54.)).items_center())
-                    .hover(move |d| d.bg(p.bg_dark).border_color(p.accent))
-                    .child(
-                        div()
-                            .flex()
-                            .flex_none()
-                            .items_center()
-                            .justify_center()
-                            .size(px(32.))
-                            .rounded_md()
-                            .bg(p.bg_dark)
-                            .text_color(p.accent)
-                            .child(icon(path, 16., p.accent)),
-                    )
-                    .child(
-                        div()
-                            .min_w_0()
-                            .text_ellipsis()
-                            .overflow_hidden()
-                            .whitespace_nowrap()
-                            .text_size(px(14.))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .child(title.clone()),
-                    )
-                    .child(
-                        div()
-                            .min_w_0()
-                            .text_ellipsis()
-                            .overflow_hidden()
-                            .whitespace_nowrap()
-                            .text_size(px(12.))
-                            .text_color(p.fg_dark)
-                            .child(detail),
-                    )
-                    .when_some(
-                        match &target {
-                            Target::Saved(id) => Some(id.clone()),
-                            Target::Local => None,
-                        },
-                        |card, id| {
-                            card.child(
-                                div()
-                                    .id(("edit-server", index))
-                                    .debug_selector(move || format!("edit-server-{index}"))
-                                    .role(Role::Button)
-                                    .aria_label(format!("Edit {title}"))
-                                    .when(self.grid, |d| d.absolute().right(px(10.)).top(px(12.)))
-                                    .when(!self.grid, |d| d.ml_auto())
-                                    .rounded_md()
-                                    .bg(p.bg_dark)
-                                    .text_color(p.fg)
-                                    .text_size(px(12.))
-                                    .px_2()
-                                    .py_1()
-                                    .flex_none()
-                                    .hover(move |d| d.text_color(p.accent))
-                                    .child("Edit")
-                                    .on_click(cx.listener(move |this, _, window, cx| {
-                                        cx.stop_propagation();
-                                        let edit = this
-                                            .backend
-                                            .as_ref()
-                                            .map_err(Clone::clone)
-                                            .and_then(|backend| backend.edit_profile(&id));
-                                        this.panel(Page::Connect, window, cx);
-                                        this.panels.update(cx, |panel, cx| {
-                                            panel.edit_profile(edit, window, cx)
-                                        });
-                                    })),
-                            )
-                        },
-                    )
-                    .on_click(cx.listener(move |this, _, w, cx| {
-                        this.launch(title.clone(), target.clone(), w, cx)
-                    })),
-            );
-        }
-        if matches == 0 {
-            cards = cards.child(div().text_color(p.fg_dark).child(if filter.is_empty() {
-                "No saved servers. Add a server to start an SSH session."
-            } else {
-                "No matching sessions."
-            }));
-        }
-        div()
-            .size_full()
-            .flex()
-            .flex_col()
-            .text_size(px(13.))
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .flex_none()
-                    .h(px(56.))
-                    .px_4()
-                    .gap_3()
-                    .bg(p.bg_dark)
-                    .child(
-                        div()
-                            .size(px(32.))
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .rounded_md()
-                            .bg(p.fg)
-                            .text_color(p.bg)
-                            .child(icon(icon::ADD, 16., p.bg)),
-                    )
-                    .child(
-                        div()
-                            .flex_1()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_size(px(16.))
-                            .child("Open a connection"),
-                    )
-                    .child(
-                        tool("Close", icon::CLOSE, p)
-                            .on_click(cx.listener(|this, _, w, cx| this.dismiss(w, cx))),
-                    ),
-            )
-            .child(bar)
-            .child(
-                div()
-                    .id("connections")
-                    .min_h_0()
-                    .flex_1()
-                    .overflow_y_scroll()
-                    .child(cards),
-            )
-    }
-
-    pub(crate) fn modal(&self, dialog: Dialog, p: Palette, cx: &mut Context<Self>) -> Div {
         let material = crate::material::current(cx);
         let backdrop = div()
             .absolute()
@@ -343,34 +103,81 @@ impl Workspace {
             .flex()
             .items_center()
             .justify_center();
+        // Keep dialog IDs separate from the toolbar and underlying workspace.
         let card = div()
+            .id("workspace-modal")
+            .role(Role::Dialog)
             .flex()
             .flex_col()
             .rounded_lg()
             .bg(material.floating(
                 p,
-                self.page_ids().next().is_some(),
+                self.page_ids().next().is_some()
+                    || matches!(
+                        dialog,
+                        Dialog::Services | Dialog::Migration | Dialog::SignIn
+                    ),
                 matches!(dialog, Dialog::AddProfile | Dialog::Settings),
             ))
             .overflow_hidden()
             .border_1()
             .border_color(p.bg_hl)
             .shadow_lg();
+        if dialog == Dialog::SignIn {
+            return backdrop.child(
+                card.w(relative(0.92))
+                    .max_w(px(490.))
+                    .max_h(relative(0.92))
+                    .overflow_y_scroll()
+                    .child(self.sign_in_view(p, cx)),
+            );
+        }
+        if dialog == Dialog::Containers {
+            return backdrop.child(
+                card.w(relative(0.92))
+                    .max_w(px(680.))
+                    .h(relative(0.82))
+                    .max_h(px(620.))
+                    .child(self.container_view(p, cx)),
+            );
+        }
+        if dialog == Dialog::CodingAgent {
+            let form = matches!(
+                self.coding_agent,
+                Some(crate::coding_agent::Picker::Launch(_))
+            );
+            return backdrop.child(
+                card.w(relative(0.9))
+                    .max_w(px(if form { 610. } else { 860. }))
+                    .h(relative(0.82))
+                    .max_h(px(if form { 478. } else { 680. }))
+                    .child(self.coding_agent_view(p, cx)),
+            );
+        }
+        if dialog == Dialog::Migration {
+            return backdrop.child(
+                card.w(relative(0.9))
+                    .max_w(px(690.))
+                    .h(relative(0.84))
+                    .max_h(px(660.))
+                    .child(self.migration_view(p, cx)),
+            );
+        }
+        if dialog == Dialog::Services {
+            return backdrop.child(
+                card.w(relative(0.92))
+                    .max_w(px(760.))
+                    .h(relative(0.85))
+                    .max_h(px(690.))
+                    .child(self.services_view(p, cx)),
+            );
+        }
         if dialog == Dialog::Drafts {
             return backdrop.child(
                 card.w(relative(0.89))
                     .max_w(px(860.))
                     .h(relative(0.78))
                     .child(self.draft_view(p, cx)),
-            );
-        }
-        if dialog == Dialog::Launcher {
-            return backdrop.child(
-                card.w(relative(0.86))
-                    .max_w(px(1024.))
-                    .h(relative(0.82))
-                    .max_h(px(720.))
-                    .child(self.launcher(p, cx)),
             );
         }
         if matches!(dialog, Dialog::AddProfile | Dialog::Settings) {
@@ -388,36 +195,78 @@ impl Workspace {
         let (heading,body,confirm,cancel)=match dialog {
             Dialog::Restore=>{
                 let saved=self.restore.as_ref().expect("restore shown only with saved tabs");
-                let ssh=saved.tabs.iter().filter(|t|t.profile_id.is_some()).count();
-                ("Restore your workspace?",format!("Open {} new local shells and restore unchanged SSH routes ({ssh} saved)? Older or changed routes require review in the SSH launcher. Post-login commands will not run.",saved.tabs.len()-ssh),"Restore","Start empty")
+                let crate::snapshot::RestoreCounts { shells, ssh, files, remote, plugins } = saved.counts();
+                let mut text = crate::i18n::localized!(cx, "Local shells: {shells}. Saved SSH sessions: {ssh}.", "本地终端：{shells} 个。已保存的 SSH 会话：{ssh} 个。");
+                if !saved.detached.is_empty() {
+                    let windows = saved.detached.len();
+                    text.push_str(&crate::i18n::localized!(cx, " Separate windows: {windows}.", " 独立窗口：{windows} 个。"));
+                }
+                if ssh > 0 {
+                    text.push_str(&crate::i18n::localized!(cx, " Only unchanged SSH routes will reconnect. Review older or changed routes in the SSH launcher. Post-login commands will not run.", " 仅重新连接路径未变的 SSH 会话。旧版或有变动的连接需在 SSH 列表中核对。不会执行登录后命令。"));
+                }
+                if files > 0 {
+                    text.push_str(&crate::i18n::localized!(cx, " Local files: {files}. Files reopen from disk without unsaved edits.", " 本地文件：{files} 个。从磁盘重新打开，不包含未保存的编辑。"));
+                }
+                if remote > 0 {
+                    text.push_str(&crate::i18n::localized!(cx, " SFTP tabs: {remote}. Choose which files to read after connecting.", " SFTP 标签：{remote} 个。连接后再选择要读取的文件。"));
+                }
+                if plugins > 0 {
+                    text.push_str(&crate::i18n::localized!(cx, " Plugin tabs: {plugins}. Actions and monitoring stay off until you review them.", " 插件标签：{plugins} 个。操作和监控需重新审阅后才能启动。"));
+                }
+                ("Restore your workspace?", text, if self.opening_files() { "Opening local files…" } else { "Restore" }, "Start empty")
             }
             Dialog::Close(id)=>{
                 let title=self.tabs.iter().find(|t|t.id==id).map(|t|t.session.read(cx).title.as_str()).unwrap_or("Terminal");
-                ("Close session?",format!("Closing {title} will end its session and may stop running processes."),"Close session","Cancel")
+                ("Close session?",crate::i18n::localized!(cx, "Closing {title} will end its session and may stop running processes.","关闭“{title}”将结束会话，正在运行的进程可能会停止。"),"Close session","Cancel")
             }
-            Dialog::Quit=>("Quit VibeShell?","This will close all active sessions. The layout will be saved, not running processes.".into(),"Quit","Cancel"),
-            Dialog::SaveFailed=>("Save failed","Quit using the previously saved layout? Recent layout changes will be lost.".into(),"Quit anyway","Cancel"),
+            Dialog::Quit if !self.detached_windows.is_empty() => (
+                "Quit VibeShell?",
+                crate::i18n::localized!(cx, "Sessions in the main window will close. Separate windows will stay open. The layout will be saved.", "主窗口中的会话将关闭，独立窗口会保持打开。工作区布局将保存。"),
+                "Quit",
+                "Cancel",
+            ),
+            Dialog::Quit=>("Quit VibeShell?",tr(cx, "This will close all active sessions. The layout will be saved, not running processes.").into(),"Quit","Cancel"),
+            Dialog::SaveFailed=>("Save failed",tr(cx, "Quit using the previously saved layout? Recent layout changes will be lost.").into(),"Quit anyway","Cancel"),
             _=>unreachable!(),
+        };
+        let detachable = match dialog {
+            Dialog::Close(id)
+                if self.tabs.iter().any(|t| {
+                    t.id == id
+                        && t.session.read(cx).connected.is_some()
+                        && matches!(t.session.read(cx).target, Target::Saved(_))
+                }) =>
+            {
+                Some(id)
+            }
+            _ => None,
         };
         backdrop.child(
             card.w(px(440.))
+                .aria_label(tr(cx, heading))
+                .aria_description(body.clone())
                 .gap_4()
                 .p_5()
                 .child(
                     div()
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_size(px(17.))
-                        .child(heading),
+                        .child(tr(cx, heading)),
                 )
                 .child(div().text_color(p.fg_dark).child(body))
+                .when(detachable.is_some(), |d| d.child(div().text_color(p.fg_dark).child(tr(cx, "Detach to leave the shell running. Reattach in CLI & MCP before quitting VibeShell."))))
                 .child(
                     div()
                         .flex()
                         .gap_2()
                         .justify_end()
-                        .child(button(cancel, p, false).on_click(cx.listener(
+                        .when_some(detachable, |row, id| row.child(button(cx, "Detach",p,false)
+                            .debug_selector(|| "detach-session".into())
+                            .on_click(cx.listener(move |s,_,w,cx| s.detach_tab(id,w,cx)))))
+                        .child(button(cx, cancel, p, false).on_click(cx.listener(
                             move |this, _, window, cx| {
                                 if dialog == Dialog::Restore {
+                                    if this.opening_files() { return; }
                                     this.restore = None;
                                     this.changed(cx);
                                 }
@@ -425,7 +274,7 @@ impl Workspace {
                             },
                         )))
                         .child(
-                            button(confirm, p, true)
+                            button(cx, confirm, p, true)
                                 .debug_selector(move || format!("dialog-confirm-{confirm}"))
                                 .on_click(cx.listener(move |this, _, window, cx| {
                                     if this.dialog != Some(dialog) {

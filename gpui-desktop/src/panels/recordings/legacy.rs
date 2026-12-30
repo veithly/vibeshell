@@ -1,5 +1,6 @@
 //! Deliberately separate from capture and the modern history's Delete action.
 use super::{Backend, Context, Div, Palette, Panels, button, transcript};
+use crate::i18n::tr;
 use crate::panels::Page;
 use gpui::{PathPromptOptions, Window, div, prelude::*, px};
 use std::sync::Arc;
@@ -22,7 +23,13 @@ impl Panels {
     // Session panels (including a local shell without an SSH owner) do
     // not retain or carry a folder choice across tabs or a tear-out.
     pub(crate) fn set_recording_history(&mut self, backend: Backend, cx: &mut Context<Self>) {
-        self.set_recordings(backend, None, "Local recording history".into(), cx);
+        self.set_recordings(
+            backend,
+            None,
+            tr(cx, "Local recording history").into(),
+            super::Action::List,
+            cx,
+        );
         self.recordings.history = true;
     }
 
@@ -156,13 +163,13 @@ impl View {
     pub(super) fn render(&self, p: Palette, cx: &Context<Panels>) -> Div {
         let mut pane = div().size_full().id("recording-copy").overflow_y_scroll().p_3()
             .child(button(cx, p, "Close export", |this, _, _| this.recordings.hide()))
-            .child(div().py_2().child("Legacy copy · read-only · original timing unavailable"))
+            .child(div().py_2().child(tr(cx, "Legacy copy · read-only · original timing unavailable")))
             .child(div().pb_2().text_color(p.fg_dark).child(
                 concat!("One row per file. Start is from its UTC filename. ",
                 "No host or completion data; same-second captures may have overwritten earlier output.")
             ));
         match self {
-            View::Waiting => pane = pane.child("Waiting for recording copy…"),
+            View::Waiting => pane = pane.child(tr(cx, "Waiting for recording copy…")),
             View::Summary {
                 export,
                 index,
@@ -178,9 +185,9 @@ impl View {
                         }
                     }))
                     .child(div().py_2().child(export.slots()[*index].label()))
-                    .child("SHA-256 · whole file")
+                    .child(tr(cx, "SHA-256 · whole file"))
                     .child(div().text_size(px(12.)).child(format!("{}\n{}", &digest[..32], &digest[32..])))
-                    .child(div().py_2().text_color(p.fg_dark).child("Final screen · 100 × 36 · first 256 KiB"))
+                    .child(div().py_2().text_color(p.fg_dark).child(tr(cx, "Final screen · 100 × 36 · first 256 KiB")))
                     .child(div().p_2().text_size(px(12.)).bg(p.bg_dark).child(screen.clone()));
             }
             View::Instructions | View::Error(_) | View::List(_) => {
@@ -194,7 +201,8 @@ impl View {
                     }
                     View::List(source) => {
                         if source.slots().is_empty() {
-                            pane = pane.child(div().py_2().child("No matching legacy logs."));
+                            pane =
+                                pane.child(div().py_2().child(tr(cx, "No matching legacy logs.")));
                         }
                         for (index, item) in source.slots().iter().enumerate() {
                             let entry = div()
@@ -214,7 +222,7 @@ impl View {
                                     ),
                                 )
                             } else {
-                                entry.child("Over 2 MiB · preview unavailable")
+                                entry.child(tr(cx, "Over 2 MiB · preview unavailable"))
                             });
                         }
                     }

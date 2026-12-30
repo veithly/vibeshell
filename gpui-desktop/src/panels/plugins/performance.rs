@@ -3,6 +3,7 @@
 use super::super::paths::size_label;
 use super::{Panels, PluginEntry, PluginRecord, PluginSource, Plugins, Prompt, chip, row};
 use super::{PluginExecutionResult, Target, stack};
+use crate::i18n::tr;
 use crate::theme::Palette;
 use gpui::{Context, Div, prelude::*};
 use gpui::{FontWeight, div, px, relative};
@@ -59,14 +60,14 @@ impl Plugins {
             .as_str()
             .unwrap_or("manual")
             .to_string();
-        let mut control = row().child("Monitor interval");
+        let mut control = row().child(tr(cx, "Monitor interval"));
         for (i, choice) in ["manual", "5s", "10s", "30s", "1m", "5m"]
             .into_iter()
             .enumerate()
         {
             control = control.child(chip(
                 ("interval", i),
-                choice.into(),
+                tr(cx, choice).into(),
                 active == choice,
                 p,
                 cx,
@@ -103,6 +104,7 @@ impl Panels {
             return;
         }
         let approved = review.command().to_string();
+        let lifetime = review.lifetime();
         let generation = s.generation;
         s.monitor = Some(cx.spawn(async move |weak, cx| {
             loop {
@@ -130,7 +132,11 @@ impl Panels {
                     // Re-check the grants, exact selected record, identity and
                     // command on every tick, even after a window handoff.
                     match s.prepare(cx) {
-                        Ok(review) if !review.guarded() && review.command() == approved => {
+                        Ok(review)
+                            if review.lifetime() == lifetime
+                                && !review.guarded()
+                                && review.command() == approved =>
+                        {
                             s.prompt = Some(Prompt::Review(review));
                             this.execute_review(cx);
                             cx.notify();
@@ -245,14 +251,14 @@ impl Snapshot {
         }
     }
 
-    pub(super) fn render(&self, p: Palette, docked: bool) -> Div {
+    pub(super) fn render(&self, cx: &gpui::App, p: Palette, docked: bool) -> Div {
         let s = &self.status;
         let stamp = s.collected_at.rem_euclid(86400);
         let section = |name: &'static str| {
             div()
                 .font_weight(FontWeight::SEMIBOLD)
                 .text_color(p.fg)
-                .child(name)
+                .child(tr(cx, name))
         };
         let card = || {
             stack()
@@ -267,15 +273,19 @@ impl Snapshot {
         let mut memory = card()
             .child(section("Memory"))
             .child(meter(mem.usage_percent, p))
-            .child(format!(
+            .child(crate::i18n::localized!(
+                cx,
                 "Used   {} / {}",
+                "已用   {} / {}",
                 size_label(mem.used),
                 size_label(mem.total)
             ));
         if mem.swap_total > 0 {
             memory = memory.child(div().debug_selector(|| "performance-swap".into()).child(
-                format!(
+                crate::i18n::localized!(
+                    cx,
                     "Swap   {} / {}",
+                    "交换区   {} / {}",
                     size_label(mem.swap_used),
                     size_label(mem.swap_total)
                 ),
@@ -283,7 +293,7 @@ impl Snapshot {
         }
         let mut disks = card().child(section("Disk"));
         if s.disks.is_empty() {
-            disks = disks.child("No disk data available");
+            disks = disks.child(tr(cx, "No disk data available"));
         }
         for disk in s.disks.iter().take(24) {
             disks = disks
@@ -294,8 +304,10 @@ impl Snapshot {
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .child(disk.mount_point.clone()),
                         )
-                        .child(format!(
+                        .child(crate::i18n::localized!(
+                            cx,
                             "{} / {} used · {} free",
+                            "已用 {} / {} · 可用 {}",
                             size_label(disk.used),
                             size_label(disk.total),
                             size_label(disk.available)
@@ -304,11 +316,11 @@ impl Snapshot {
                 .child(meter(disk.usage_percent, p));
         }
         if s.disks.len() > 24 {
-            disks = disks.child("Showing 24 volumes. Copy output for all volumes.");
+            disks = disks.child(tr(cx, "Showing 24 volumes. Copy output for all volumes."));
         }
         let mut network = card().child(section("Network"));
         if s.network.is_empty() {
-            network = network.child("No interface data available");
+            network = network.child(tr(cx, "No interface data available"));
         }
         for link in s.network.iter().take(24) {
             let (rx, tx, unit, kind) = match self.rates.get(&link.interface) {
@@ -323,7 +335,7 @@ impl Snapshot {
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .child(link.interface.clone()),
                         )
-                        .child(div().text_color(p.fg_dark).child(kind)),
+                        .child(div().text_color(p.fg_dark).child(tr(cx, kind))),
                 )
                 .child(
                     row()
@@ -341,7 +353,10 @@ impl Snapshot {
                 );
         }
         if s.network.len() > 24 {
-            network = network.child("Showing 24 interfaces. Copy output for all counters.");
+            network = network.child(tr(
+                cx,
+                "Showing 24 interfaces. Copy output for all counters.",
+            ));
         }
         let title = stack().child(
             row()
@@ -350,13 +365,17 @@ impl Snapshot {
                         .font_weight(FontWeight::SEMIBOLD)
                         .child(s.hostname.clone()),
                 )
-                .child(format!(
+                .child(crate::i18n::localized!(
+                    cx,
                     "Up {}h {}m",
+                    "已运行 {} 小时 {} 分",
                     s.uptime_seconds / 3600,
                     s.uptime_seconds / 60 % 60
                 ))
-                .child(div().text_color(p.fg_dark).child(format!(
+                .child(div().text_color(p.fg_dark).child(crate::i18n::localized!(
+                    cx,
                     "Updated {:02}:{:02}:{:02} UTC",
+                    "更新于 {:02}:{:02}:{:02} UTC",
                     stamp / 3600,
                     stamp / 60 % 60,
                     stamp % 60
@@ -367,19 +386,20 @@ impl Snapshot {
             cards
                 .child(
                     card()
-                        .child(
-                            row()
-                                .child(section("CPU"))
-                                .child(format!("{} cores", s.cpu.core_count)),
-                        )
+                        .child(row().child(section("CPU")).child(crate::i18n::localized!(
+                            cx,
+                            "{} cores",
+                            "{} 核",
+                            s.cpu.core_count
+                        )))
                         .child(meter(s.cpu.usage_percent, p))
-                        .child(
-                            div()
-                                .debug_selector(|| "performance-load".into())
-                                .child(format!(
-                                    "Load (1 / 5 / 15m)   {one:.2}   {five:.2}   {quarter:.2}"
-                                )),
-                        ),
+                        .child(div().debug_selector(|| "performance-load".into()).child(
+                            crate::i18n::localized!(
+                                cx,
+                                "Load (1 / 5 / 15m)   {one:.2}   {five:.2}   {quarter:.2}",
+                                "负载（1 / 5 / 15 分钟）  {one:.2}   {five:.2}   {quarter:.2}"
+                            ),
+                        )),
                 )
                 .child(memory)
                 .child(disks)

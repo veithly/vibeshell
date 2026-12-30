@@ -223,20 +223,24 @@ fn expand_file(
 }
 
 fn parse_directive(line: &str) -> Option<(String, String)> {
-    let words = split_words(line);
-    let first = words.first()?;
-    if let Some((key, first_value)) = first.split_once('=') {
-        let mut values = Vec::new();
-        if !first_value.is_empty() {
-            values.push(first_value.to_string());
+    let (key, values) = directive_words(line)?;
+    Some((key, values.join(" ")))
+}
+
+/// The file picker needs original argument boundaries for multi-host lines;
+/// joining and lexing again would turn quoted spaces into extra aliases.
+pub(crate) fn directive_words(line: &str) -> Option<(String, Vec<String>)> {
+    let mut words = split_words(line).into_iter();
+    let first = words.next()?;
+    if let Some((key, value)) = first.split_once('=') {
+        let mut args = Vec::new();
+        if !value.is_empty() {
+            args.push(value.to_owned());
         }
-        values.extend(words.iter().skip(1).cloned());
-        return Some((key.to_ascii_lowercase(), values.join(" ")));
+        args.extend(words);
+        return Some((key.to_ascii_lowercase(), args));
     }
-    Some((
-        first.to_ascii_lowercase(),
-        words.iter().skip(1).cloned().collect::<Vec<_>>().join(" "),
-    ))
+    Some((first.to_ascii_lowercase(), words.collect()))
 }
 
 fn split_words(value: &str) -> Vec<String> {
@@ -308,7 +312,7 @@ fn split_words(value: &str) -> Vec<String> {
     words
 }
 
-fn strip_unquoted_comment(line: &str) -> String {
+pub(crate) fn strip_unquoted_comment(line: &str) -> String {
     let mut result = String::new();
     let mut quote = None;
     let mut escaped = false;

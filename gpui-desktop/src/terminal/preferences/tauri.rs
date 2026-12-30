@@ -25,6 +25,14 @@ struct Values {
     terminal_background_opacity: f32,
 }
 
+pub(crate) fn stage(dir: &Path, legacy: TauriUiPreferences) -> Result<(), String> {
+    let mut settings = Preferences::default();
+    let mut values = Values::snapshot(&settings);
+    values.patch(legacy);
+    values.apply(&mut settings);
+    settings.save(&PreferenceStore(Ok(dir.to_owned())))
+}
+
 impl Values {
     fn snapshot(p: &Preferences) -> Self {
         Self {

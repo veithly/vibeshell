@@ -1,6 +1,8 @@
 //! Read-only binary previews and text documents. The only input is the approved byte sequence;
 //! never resolve a URL or path mentioned in a document or archive entry.
 mod archive;
+#[cfg(target_os = "macos")]
+pub(super) mod movie;
 #[cfg(any(target_os = "macos", all(windows, feature = "windows-pdf")))]
 mod pdf;
 mod raster;
@@ -11,16 +13,17 @@ use super::{
     Context, Div, Document, Entity, FileKind, PageId, Palette, Path, Window, Workspace, button,
     div, px,
 };
+use crate::i18n::tr;
 use archive::Archive;
 use gpui::{ImageSource, RenderImage, prelude::*, uniform_list};
 use gpui_base::{
-    input::{Editor, Input, InputEvent, InputState},
+    input::{Editor, Input, InputState},
     text::TextView,
 };
 use raster::Raster;
 use std::sync::{Arc, OnceLock};
 
-pub(super) const INPUT_LIMIT: usize = 16 * 1024 * 1024;
+pub(super) const INPUT_LIMIT: usize = vibeshell_native_core::PreviewKind::Binary.limit();
 
 pub(super) struct Loaded {
     pub text: String,
@@ -36,10 +39,13 @@ pub(super) enum Mode {
 
 pub(super) enum Preview {
     Text,
+    TextPrefix,
     Markdown(Mode),
     Raster(Raster),
     Archive(Archive),
     Wave(wave::Wave),
+    #[cfg(target_os = "macos")]
+    Movie(movie::Movie),
     #[cfg(any(target_os = "macos", all(windows, feature = "windows-pdf")))]
     Pdf(pdf::Pdf),
 }
@@ -61,9 +67,27 @@ pub(super) fn from_bytes(path: &Path, bytes: Vec<u8>) -> Result<Loaded, String> 
     decode(path, FileKind::for_path(path), bytes)
 }
 
+/// Large text is intentionally a distinct, non-saveable document, including
+/// Markdown. Trim only an incomplete UTF-8 codepoint at the byte boundary.
+pub(super) fn text_prefix(mut bytes: Vec<u8>) -> Result<Loaded, String> {
+    if let Err(e) = std::str::from_utf8(&bytes)
+        && e.error_len().is_none()
+    {
+        bytes.truncate(e.valid_up_to());
+    }
+    Ok(Loaded {
+        text: super::io::utf8(bytes)?,
+        preview: Preview::TextPrefix,
+    })
+}
+
 pub(super) fn decode(path: &Path, kind: FileKind, bytes: Vec<u8>) -> Result<Loaded, String> {
-    if bytes.len() > INPUT_LIMIT {
-        return Err("Preview input exceeds 16 MiB.".into());
+    let limit = kind.preview_kind().limit();
+    if bytes.len() > limit {
+        return Err(format!(
+            "Preview input exceeds {} MiB.",
+            limit / (1024 * 1024)
+        ));
     }
     let preview = match kind {
         FileKind::Raster => Preview::Raster(Raster::decode(&bytes)?),
@@ -73,6 +97,8 @@ pub(super) fn decode(path: &Path, kind: FileKind, bytes: Vec<u8>) -> Result<Load
         FileKind::Wave => Preview::Wave(wave::Wave::decode(&bytes)?),
         #[cfg(any(target_os = "macos", all(windows, feature = "windows-pdf")))]
         FileKind::Pdf => Preview::Pdf(pdf::Pdf::decode(bytes)?),
+        #[cfg(target_os = "macos")]
+        FileKind::Movie => return Err("MP4 requires a staged file.".into()),
         FileKind::Unsupported => return Err(FileKind::NO_VIEWER.into()),
         FileKind::Text => return Ok(text(path, super::io::utf8(bytes)?)),
     };
@@ -88,28 +114,47 @@ impl Preview {
             Self::Raster(raster) => raster.memory(),
             Self::Archive(archive) => archive.memory,
             Self::Wave(wave) => wave.memory(),
+            #[cfg(target_os = "macos")]
+            Self::Movie(_) => movie::BUDGET,
             #[cfg(any(target_os = "macos", all(windows, feature = "windows-pdf")))]
             Self::Pdf(pdf) => pdf.memory(),
             _ => 0,
         }
     }
 
-    pub(super) fn is_binary(&self) -> bool {
+    pub(super) fn read_only(&self) -> bool {
         !matches!(self, Self::Text | Self::Markdown(_))
     }
 
     pub(super) fn has_editor(&self) -> bool {
-        !self.is_binary() && !matches!(self, Self::Markdown(Mode::Preview))
+        matches!(
+            self,
+            Self::Text | Self::TextPrefix | Self::Markdown(Mode::Source | Mode::Split)
+        )
     }
 
     pub(super) fn release(self, window: &mut Window, cx: &mut Context<Workspace>) {
         let image = match self {
             Self::Raster(raster) => raster.image,
+            #[cfg(target_os = "macos")]
+            Self::Movie(movie) => match movie.image {
+                Some(image) => image,
+                None => return,
+            },
             #[cfg(any(target_os = "macos", all(windows, feature = "windows-pdf")))]
             Self::Pdf(pdf) => pdf.image,
             _ => return,
         };
         cx.drop_image(image, Some(window));
+    }
+
+    pub(super) fn suspend(&mut self) {
+        match self {
+            Self::Raster(raster) => raster.playing = None,
+            #[cfg(any(target_os = "macos", all(windows, feature = "windows-pdf")))]
+            Self::Pdf(pdf) => pdf.pending = None,
+            _ => {}
+        }
     }
 
     pub(super) fn search(
@@ -125,12 +170,6 @@ impl Preview {
                 .placeholder("Filter paths…")
                 .autocorrect(false)
         });
-        cx.subscribe(&filter, |_, _, event: &InputEvent, cx| {
-            if matches!(event, InputEvent::Change) {
-                cx.notify();
-            }
-        })
-        .detach();
         Some(filter)
     }
 }
@@ -182,7 +221,7 @@ fn markdown(doc: &Document, mode: Mode, p: Palette, cx: &Context<Workspace>) -> 
         ("Preview", "preview-mode", Mode::Preview),
     ] {
         bar = bar.child(
-            button(name, p, mode == next)
+            button(cx, name, p, mode == next)
                 .debug_selector(move || selector.into())
                 .on_click(cx.listener(move |s, _, w, cx| {
                     if let Some(tab) = s.documents.tabs.iter_mut().find(|d| d.id == id) {
@@ -202,7 +241,7 @@ fn markdown(doc: &Document, mode: Mode, p: Palette, cx: &Context<Workspace>) -> 
             div()
                 .text_sm()
                 .text_color(p.fg_dark)
-                .child("Offline · links and embeds disabled"),
+                .child(tr(cx, "Offline · links and embeds disabled")),
         );
         let source = doc.editor.read(cx).value();
         let view = div()
@@ -215,9 +254,10 @@ fn markdown(doc: &Document, mode: Mode, p: Palette, cx: &Context<Workspace>) -> 
             .p_3()
             .bg(p.bg);
         let view = if source.len() > 256 * 1024 {
-            view.child(
+            view.child(tr(
+                cx,
                 "Live preview is limited to 256 KiB. Use Source to edit the entire document.",
-            )
+            ))
         } else {
             view.child(
                 TextView::markdown(("markdown", id), source.to_string())
@@ -242,7 +282,7 @@ fn markdown(doc: &Document, mode: Mode, p: Palette, cx: &Context<Workspace>) -> 
 fn directory(doc: &Document, archive: &Archive, p: Palette, cx: &Context<Workspace>) -> Div {
     let id = doc.id;
     let Some(filter) = &doc.filter else {
-        return div().child("Archive search unavailable.");
+        return div().child(tr(cx, "Archive search unavailable."));
     };
     let indices = archive.matches(&filter.read(cx).value());
     let count = indices.len();
@@ -325,18 +365,20 @@ fn directory(doc: &Document, archive: &Archive, p: Palette, cx: &Context<Workspa
         .min_h_0()
         .child(header)
         .when(count == 0, |d| {
-            d.child(div().p_3().child("No matching entries."))
+            d.child(div().p_3().child(tr(cx, "No matching entries.")))
         })
         .child(div().flex_1().min_h_0().child(list))
 }
 
 pub(super) fn content(doc: &Document, p: Palette, cx: &Context<Workspace>) -> Div {
     match &doc.preview {
-        Preview::Text => editor(doc),
+        Preview::Text | Preview::TextPrefix => editor(doc),
         Preview::Markdown(mode) => markdown(doc, *mode, p, cx),
         Preview::Archive(archive) => directory(doc, archive, p, cx),
         Preview::Raster(raster) => div().flex_1().min_h_0().child(raster.view(doc.id, p, cx)),
         Preview::Wave(wave) => wave.view(doc.id, p, cx),
+        #[cfg(target_os = "macos")]
+        Preview::Movie(movie) => movie.view(doc.id, p, cx),
         #[cfg(any(target_os = "macos", all(windows, feature = "windows-pdf")))]
         Preview::Pdf(pdf) => pdf.view(doc.id, p, cx),
     }

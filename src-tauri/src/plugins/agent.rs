@@ -34,6 +34,7 @@ pub fn describe(db: &Database, id: &str, reference: bool) -> Result<Value, Strin
 }
 
 pub struct PreparedAction {
+    pub(crate) lifetime: PluginLifetime,
     pub command: String,
     pub stdin: Option<String>,
     pub requires_confirmation: bool,
@@ -46,8 +47,8 @@ pub fn prepare(
     request: &PluginExecuteRequest,
     is_local: bool,
 ) -> Result<PreparedAction, String> {
-    let installation = db
-        .plugin_installation_get(&request.plugin_id)
+    let (installation, lifetime) = db
+        .plugin_state(&request.plugin_id)
         .map_err(|e| e.to_string())?
         .ok_or_else(|| format!("Plugin is not installed: {}", request.plugin_id))?;
     if !installation.enabled {
@@ -89,6 +90,7 @@ pub fn prepare(
             return Err("Server Performance exposes only status with no inputs or sudo".into());
         }
         return Ok(PreparedAction {
+            lifetime,
             command: crate::services::session::REMOTE_STATUS_COMMAND.into(),
             stdin: None,
             requires_confirmation: false,
@@ -130,6 +132,7 @@ pub fn prepare(
         || (config.enabled
             && crate::mcp::guard::classify_command(&command, &config).requires_approval);
     Ok(PreparedAction {
+        lifetime,
         command,
         stdin,
         requires_confirmation,
@@ -151,10 +154,25 @@ pub async fn execute(
     source: &str,
     reviewed_command: Option<&str>,
 ) -> Result<PluginExecutionResult, String> {
+    execute_bound(db, manager, request, source, reviewed_command, None).await
+}
+
+/// Native reviews bind both the exact rendered command and the grant that
+/// allowed it. Other callers retain their existing approval contract.
+pub(crate) async fn execute_bound(
+    db: &Database,
+    manager: &SessionManager,
+    request: PluginExecuteRequest,
+    source: &str,
+    reviewed_command: Option<&str>,
+    reviewed_lifetime: Option<PluginLifetime>,
+) -> Result<PluginExecutionResult, String> {
     use crate::mcp::server::{AgentActivityEvent, AgentActivityStatus};
     let local = is_local(manager, &request.session_id).await;
     let prepared = prepare(db, &request, local)?;
-    if reviewed_command.is_some_and(|reviewed| reviewed != prepared.command) {
+    if reviewed_command.is_some_and(|reviewed| reviewed != prepared.command)
+        || reviewed_lifetime.is_some_and(|reviewed| reviewed != prepared.lifetime)
+    {
         return Err(
             "Plugin changed while approval was pending; review the current action again".into(),
         );
@@ -183,7 +201,16 @@ pub async fn execute(
         .map_err(|e| e.to_string())?;
     let started = Instant::now();
     let outcome: Result<String, String> = async {
+        // Both acquiring the session and opening its exec channel can wait.
+        // Keep the original review's grant through transport submission.
+        let check_grant = || -> anyhow::Result<()> {
+            if let Some(expected) = reviewed_lifetime {
+                db.check_plugin_lifetime(&request.plugin_id, expected)?;
+            }
+            Ok(())
+        };
         if local {
+            check_grant().map_err(|e| e.to_string())?;
             if prepared.native_status {
                 let status = tokio::task::spawn_blocking(
                     crate::services::session::collect_local_server_status,
@@ -205,10 +232,11 @@ pub async fn execute(
             .get(&request.session_id)
             .await
             .ok_or("Session not found")?;
+        check_grant().map_err(|e| e.to_string())?;
         // The SSH client bounds output and timeout without piping through head,
         // which would mask the action's failure exit status.
         let output = session
-            .exec_command_with_stdin(&prepared.command, prepared.stdin.as_deref())
+            .exec_command_checked(&prepared.command, prepared.stdin.as_deref(), &check_grant)
             .await
             .map_err(|e| e.to_string())?;
         if prepared.native_status {

@@ -15,7 +15,7 @@ use std::{
 };
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
-mod folder;
+pub(super) mod folder;
 
 const COPYING: u8 = 0;
 const CANCELED: u8 = 1;

@@ -7,6 +7,7 @@ use uuid::Uuid;
 
 use super::crypto::CredentialScope;
 use super::sync::{self, SyncEntityKind};
+use crate::plugins::PluginLifetime;
 use crate::storage::models::{
     AuthType, CommandHistoryEntry, CommandSnippet, ConnectionKind, DatabaseConnection,
     PluginInstallation, Recording, Server, TunnelConfig, TunnelType,
@@ -15,6 +16,122 @@ use crate::storage::models::{
 pub struct Database {
     pub(super) conn: Mutex<Connection>,
     pub(crate) credentials: CredentialScope,
+}
+
+/// A file importer can propose only inert SSH endpoints, never server IDs,
+/// automatic actions, paths, trust decisions or credential references.
+#[derive(Clone)]
+pub struct ImportEndpoint {
+    pub name: String,
+    pub host: String,
+    pub username: String,
+    pub port: u16,
+}
+
+#[derive(Default)]
+pub struct ImportInventory {
+    names: std::collections::HashSet<String>,
+    addresses: std::collections::HashSet<(String, u16, String)>,
+}
+
+impl ImportInventory {
+    // Compare IP literals by address, never by DNS lookup. Keep the exact
+    // reviewed spelling for display and storage.
+    fn host_key(host: &str) -> String {
+        match host.parse::<std::net::IpAddr>() {
+            Ok(ip) => ip.to_string(),
+            Err(_) => host.to_ascii_lowercase(),
+        }
+    }
+
+    fn read(conn: &Connection) -> Result<Self> {
+        let mut known = Self::default();
+        // A credential can outlive its profile. Login looks up by name, so
+        // even a credential-less insert must never inherit such a login.
+        let mut names = conn.prepare("SELECT server_name FROM server_credentials")?;
+        for name in names.query_map([], |row| row.get::<_, String>(0))? {
+            known.names.insert(name?.to_lowercase());
+        }
+        let mut query = conn.prepare("SELECT name,host,port,username,id FROM servers")?;
+        let mut rows = query.query([])?;
+        while let Some(row) = rows.next()? {
+            known.names.insert(row.get::<_, String>(0)?.to_lowercase());
+            known.names.insert(row.get::<_, String>(4)?.to_lowercase());
+            known.addresses.insert((
+                Self::host_key(row.get_ref(1)?.as_str()?),
+                row.get(2)?,
+                row.get(3)?,
+            ));
+        }
+        Ok(known)
+    }
+
+    pub fn reserve(&mut self, endpoint: &ImportEndpoint) -> bool {
+        let name = endpoint.name.to_lowercase();
+        let address = (
+            Self::host_key(&endpoint.host),
+            endpoint.port,
+            endpoint.username.clone(),
+        );
+        if self.names.contains(&name) || !self.addresses.insert(address) {
+            return false;
+        }
+        self.names.insert(name);
+        true
+    }
+}
+
+impl Database {
+    pub fn import_inventory(&self) -> Result<ImportInventory> {
+        ImportInventory::read(&self.conn.lock().unwrap())
+    }
+
+    /// Recheck all collisions under the writer lock. New profiles and the
+    /// normal sync outbox are committed together or not at all.
+    pub fn import_direct_profiles(&self, endpoints: &[&ImportEndpoint], tag: &str) -> Result<()> {
+        anyhow::ensure!((1..=512).contains(&endpoints.len()));
+        anyhow::ensure!(matches!(
+            tag,
+            "import:openssh" | "import:putty" | "import:tabby"
+        ));
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let mut known = ImportInventory::read(&tx)?;
+        let now = Utc::now().timestamp();
+        for endpoint in endpoints {
+            anyhow::ensure!(known.reserve(endpoint));
+            let spec = crate::services::server::AddServerSpec {
+                name: endpoint.name.clone(),
+                host: endpoint.host.clone(),
+                port: endpoint.port,
+                username: endpoint.username.clone(),
+                auth_type: "password".into(),
+                ..Default::default()
+            };
+            crate::services::server::validate_server_fields(&spec).map_err(anyhow::Error::msg)?;
+            let server = Server {
+                id: Uuid::new_v4().to_string(),
+                name: spec.name,
+                host: spec.host,
+                port: spec.port,
+                username: spec.username,
+                tags: vec![tag.into()],
+                connection_kind: ConnectionKind::Ssh,
+                auth_type: AuthType::Password,
+                teleport_proxy: None,
+                credential_id: None,
+                group_id: None,
+                jump_host_id: None,
+                post_login_command: None,
+                agent_forwarding: false,
+                created_at: now,
+                updated_at: now,
+            };
+            Self::insert_server_row(&tx, &server)?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
 }
 
 fn row_to_database_connection(row: &rusqlite::Row<'_>) -> rusqlite::Result<DatabaseConnection> {
@@ -33,8 +150,10 @@ fn row_to_database_connection(row: &rusqlite::Row<'_>) -> rusqlite::Result<Datab
     })
 }
 
-fn row_to_plugin_installation(row: &rusqlite::Row<'_>) -> rusqlite::Result<PluginInstallation> {
-    Ok(PluginInstallation {
+fn row_to_plugin_installation(
+    row: &rusqlite::Row<'_>,
+) -> rusqlite::Result<(PluginInstallation, PluginLifetime)> {
+    let installation = PluginInstallation {
         plugin_id: row.get(0)?,
         version: row.get(1)?,
         manifest_json: row.get(2)?,
@@ -44,7 +163,24 @@ fn row_to_plugin_installation(row: &rusqlite::Row<'_>) -> rusqlite::Result<Plugi
         settings_json: row.get(6)?,
         installed_at: row.get(7)?,
         updated_at: row.get(8)?,
+    };
+    Ok((installation, row_to_plugin_lifetime(row)?))
+}
+
+fn row_to_plugin_lifetime(row: &rusqlite::Row<'_>) -> rusqlite::Result<PluginLifetime> {
+    Ok(PluginLifetime {
+        instance: row.get("instance")?,
+        grant_epoch: row.get("grant_epoch")?,
+        accepts_legacy_bookmark: row.get("accepts_legacy_bookmark")?,
     })
+}
+
+fn plugin_lifetime(conn: &Connection, id: &str) -> Result<PluginLifetime> {
+    Ok(conn.query_row(
+        "SELECT instance, grant_epoch, accepts_legacy_bookmark FROM plugin_lifetimes WHERE plugin_id = ?1",
+        [id],
+        row_to_plugin_lifetime,
+    )?)
 }
 
 impl Database {
@@ -210,6 +346,32 @@ impl Database {
                 updated_at INTEGER NOT NULL
             );
 
+            -- Device-local only: keep the portable installation schema intact.
+            -- Full manifest writes (including sync and identical imports) are
+            -- replacements. Grant-only updates retain the bookmark identity.
+            CREATE TABLE IF NOT EXISTS plugin_lifetimes (
+                plugin_id TEXT PRIMARY KEY REFERENCES plugin_installations(plugin_id) ON DELETE CASCADE,
+                instance BLOB NOT NULL DEFAULT (randomblob(16)),
+                grant_epoch INTEGER NOT NULL DEFAULT 0,
+                accepts_legacy_bookmark INTEGER NOT NULL DEFAULT 0
+            );
+            CREATE TRIGGER IF NOT EXISTS plugin_lifetime_insert
+            AFTER INSERT ON plugin_installations BEGIN
+                INSERT INTO plugin_lifetimes(plugin_id) VALUES (NEW.plugin_id);
+            END;
+            CREATE TRIGGER IF NOT EXISTS plugin_lifetime_replace
+            AFTER UPDATE OF manifest_json, source, version ON plugin_installations BEGIN
+                UPDATE plugin_lifetimes SET instance = randomblob(16), accepts_legacy_bookmark = 0
+                WHERE plugin_id = NEW.plugin_id;
+            END;
+            CREATE TRIGGER IF NOT EXISTS plugin_lifetime_grants
+            AFTER UPDATE OF enabled, granted_permissions_json ON plugin_installations BEGIN
+                UPDATE plugin_lifetimes SET grant_epoch = grant_epoch + 1
+                WHERE plugin_id = NEW.plugin_id;
+            END;
+            INSERT OR IGNORE INTO plugin_lifetimes(plugin_id, accepts_legacy_bookmark)
+                SELECT plugin_id, 1 FROM plugin_installations;
+
             CREATE TABLE IF NOT EXISTS database_connections (
                 id TEXT PRIMARY KEY,
                 name TEXT NOT NULL,
@@ -304,10 +466,6 @@ impl Database {
     /// A host-key acceptance additionally reserves the writer slot until the
     /// reviewed key is persisted, so another window cannot change the route
     /// between the final identity check and trust. No network I/O in inspect.
-    #[allow(
-        dead_code,
-        reason = "Only GPUI calls this shared helper to review SSH routes"
-    )]
     pub(crate) fn with_server_route<T>(
         &self,
         id: &str,
@@ -389,8 +547,6 @@ impl Database {
         server.created_at = now;
         server.updated_at = now;
 
-        // Serialize tags to JSON
-        let tags_json = serde_json::to_string(&server.tags)?;
         let auth_type_str = auth_type_to_string(&server.auth_type);
 
         let tx = if expected_jump.is_some() {
@@ -486,6 +642,16 @@ impl Database {
             )?;
             server.credential_id = Some(id);
         }
+        Self::insert_server_row(&tx, server)?;
+        tx.commit()?;
+        // Caller state is not updated on any failure.
+        *target = staged;
+        Ok(())
+    }
+
+    fn insert_server_row(tx: &rusqlite::Transaction<'_>, server: &Server) -> Result<()> {
+        let tags_json = serde_json::to_string(&server.tags)?;
+        let auth_type_str = auth_type_to_string(&server.auth_type);
         tx.execute(
             r#"INSERT INTO servers
                (id, name, host, port, username, auth_type, credential_id, group_id, tags, created_at, updated_at,
@@ -511,10 +677,7 @@ impl Database {
             ],
         )?;
 
-        sync::record_server_upsert(&tx, server, server.created_at, server.updated_at)?;
-        tx.commit()?;
-        // Caller state is not updated on any failure.
-        *target = staged;
+        sync::record_server_upsert(tx, server, server.created_at, server.updated_at)?;
         Ok(())
     }
 
@@ -629,11 +792,13 @@ impl Database {
                     .transpose()?,
             }
             .filter(|value| !value.is_empty());
-            let key_path = update
-                .key_path
-                .clone()
-                .or(old_path)
-                .filter(|value| !value.is_empty());
+            // Some empty explicitly clears a prior path (used when a pasted
+            // key replaces a file-backed key); omitted key_path preserves it.
+            let key_path = match &update.key_path {
+                Some(value) => Some(value.clone()),
+                None => old_path,
+            }
+            .filter(|value| !value.is_empty());
             if auth_type_str == "password" && secret.is_empty() {
                 anyhow::bail!(
                     "A non-empty password is required; existing credentials were not changed"
@@ -643,7 +808,12 @@ impl Database {
                 if secret.trim().is_empty() && key_path.is_none() {
                     anyhow::bail!("A private key or key path is required");
                 }
-                if !secret.trim().is_empty() {
+                // A reviewed passphrase-only patch intentionally preserves the
+                // existing key bytes. Do not decode those bytes with the new
+                // passphrase here: changing or clearing the metadata is the
+                // user's explicit operation, while replacement-key validation
+                // remains mandatory when credential bytes are supplied.
+                if update.credential.is_some() && !secret.trim().is_empty() {
                     russh::keys::decode_secret_key(&secret, phrase.as_deref())
                         .map_err(|_| anyhow::anyhow!("Private key or passphrase is invalid; existing credentials were not changed"))?;
                 }
@@ -706,8 +876,35 @@ impl Database {
 
     /// Delete a server by its ID
     pub fn server_delete(&self, id: &str) -> Result<()> {
+        self.delete_server(id, None)
+    }
+
+    /// A native confirmation refers to the exact saved row, not the current
+    /// contents of the edit fields. Never turn another route into a direct SSH
+    /// connection as a side effect of deleting its jump host.
+    pub fn server_delete_reviewed(&self, reviewed: &Server) -> Result<()> {
+        self.delete_server(&reviewed.id, Some(reviewed))
+    }
+
+    fn delete_server(&self, id: &str, reviewed: Option<&Server>) -> Result<()> {
         let mut conn = self.conn.lock().unwrap();
         let tx = conn.transaction()?;
+        if let Some(expected) = reviewed {
+            let current = tx
+                .query_row("SELECT * FROM servers WHERE id=?1", [id], |row| {
+                    self.row_to_server(row)
+                })
+                .optional()?;
+            anyhow::ensure!(
+                current.as_ref() == Some(expected),
+                "Profile changed. Reopen it before removing."
+            );
+            anyhow::ensure!(
+                !tx.prepare("SELECT 1 FROM servers WHERE jump_host_id=?1")?
+                    .exists([id])?,
+                "This server is a jump host. Change the dependent routes before removing it."
+            );
+        }
         tx.execute("DELETE FROM server_credentials WHERE server_name = (SELECT name FROM servers WHERE id = ?1)", [id])?;
         sync::detach_server_references(&tx, id, true)?;
         tx.execute("DELETE FROM servers WHERE id = ?1", [id])?;
@@ -1103,15 +1300,113 @@ impl Database {
         event: &crate::mcp::server::AgentActivityEvent,
         origin: Option<&str>,
     ) -> Result<()> {
+        self.record_input_activity(event, origin, None, None)
+    }
+
+    /// Bind native history to the endpoint used by the authenticated PTY,
+    /// never a later lookup of a possibly renamed or retargeted profile.
+    /// This field stays inside the encrypted payload, not CLI / MCP events.
+    pub(crate) fn record_input_activity(
+        &self,
+        event: &crate::mcp::server::AgentActivityEvent,
+        origin: Option<&str>,
+        endpoint: Option<&crate::session::session::DocumentEndpoint>,
+        route_revision: Option<[u8; 32]>,
+    ) -> Result<()> {
         if event.summary.len() > 256 * 1024 {
             anyhow::bail!("Agent command exceeds the 256 KiB audit limit");
         }
-        let payload = encrypt_credential_value(&self.credentials, &serde_json::to_string(event)?)?;
+        #[derive(serde::Serialize)]
+        struct Entry<'a> {
+            #[serde(flatten)]
+            event: &'a crate::mcp::server::AgentActivityEvent,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            endpoint: Option<&'a crate::session::session::DocumentEndpoint>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            route_revision: Option<[u8; 32]>,
+        }
+        let payload = encrypt_credential_value(
+            &self.credentials,
+            &serde_json::to_string(&Entry {
+                event,
+                endpoint,
+                route_revision,
+            })?,
+        )?;
         self.conn.lock().unwrap().execute(
             "INSERT INTO agent_activity (payload, origin) VALUES (?1, ?2)",
             rusqlite::params![payload, origin],
         )?;
         Ok(())
+    }
+
+    /// Return only verified, single-line user input. Old audit records without
+    /// endpoint data may only be reused within their original live session.
+    pub fn recent_keyboard_commands(
+        &self,
+        session_id: &str,
+        endpoint: Option<&crate::session::session::DocumentEndpoint>,
+        route_revision: Option<[u8; 32]>,
+    ) -> Result<Vec<String>> {
+        use crate::mcp::server::{AgentActivityEvent, AgentActivityStatus};
+        #[derive(serde::Deserialize)]
+        struct Entry {
+            #[serde(flatten)]
+            event: AgentActivityEvent,
+            #[serde(default)]
+            endpoint: Option<crate::session::session::DocumentEndpoint>,
+            #[serde(default)]
+            route_revision: Option<[u8; 32]>,
+        }
+        let mut recent = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+        // Never keep the SQLite connection locked during decryption or JSON parsing.
+        let payloads = {
+            let conn = self.conn.lock().unwrap();
+            let mut query = conn.prepare(
+                "SELECT payload FROM agent_activity WHERE origin='user' AND length(payload)<65536
+                 ORDER BY sequence DESC LIMIT 1000",
+            )?;
+            let rows = query.query_map([], |row| row.get::<_, String>(0))?;
+            rows.collect::<rusqlite::Result<Vec<_>>>()?
+        };
+        for encrypted in &payloads {
+            if !encrypted.starts_with(CREDENTIAL_ENC_PREFIX) {
+                continue;
+            }
+            let item: Entry =
+                serde_json::from_str(&decrypt_credential_value(&self.credentials, encrypted)?)?;
+            let e = item.event;
+            let same_session = e.session_id.as_deref() == Some(session_id);
+            let same_route = endpoint.is_some()
+                && item.endpoint.as_ref() == endpoint
+                && route_revision.is_some()
+                && item.route_revision == route_revision;
+            if e.tool != "input"
+                || e.status != AgentActivityStatus::Succeeded
+                || !(same_session || same_route)
+            {
+                continue;
+            }
+            let text = e.summary;
+            if !crate::mcp::guard::printable_command(&text)
+                || matches!(
+                    text.as_str(),
+                    "[sensitive input omitted]"
+                        | "[interactive input: final command unavailable]"
+                        | "[input not echoed]"
+                )
+            {
+                continue;
+            }
+            if seen.insert(text.clone()) {
+                recent.push(text);
+            }
+            if recent.len() >= 100 {
+                break;
+            }
+        }
+        Ok(recent)
     }
 
     pub fn agent_activity_list(
@@ -2081,11 +2376,20 @@ impl Database {
     }
 
     pub fn plugin_installation_list(&self) -> Result<Vec<PluginInstallation>> {
+        Ok(self
+            .plugin_catalog()?
+            .into_iter()
+            .map(|(installation, _)| installation)
+            .collect())
+    }
+
+    pub(crate) fn plugin_catalog(&self) -> Result<Vec<(PluginInstallation, PluginLifetime)>> {
         let conn = self.conn.lock().unwrap();
         let mut stmt = conn.prepare(
             "SELECT plugin_id, version, manifest_json, source, enabled, \
-             granted_permissions_json, settings_json, installed_at, updated_at \
-             FROM plugin_installations ORDER BY installed_at ASC",
+             granted_permissions_json, settings_json, installed_at, updated_at, \
+             instance, grant_epoch, accepts_legacy_bookmark \
+             FROM plugin_installations JOIN plugin_lifetimes USING(plugin_id) ORDER BY installed_at ASC",
         )?;
 
         let records = stmt
@@ -2096,11 +2400,21 @@ impl Database {
     }
 
     pub fn plugin_installation_get(&self, plugin_id: &str) -> Result<Option<PluginInstallation>> {
+        Ok(self
+            .plugin_state(plugin_id)?
+            .map(|(installation, _)| installation))
+    }
+
+    pub(crate) fn plugin_state(
+        &self,
+        plugin_id: &str,
+    ) -> Result<Option<(PluginInstallation, PluginLifetime)>> {
         let conn = self.conn.lock().unwrap();
         let result = conn.query_row(
             "SELECT plugin_id, version, manifest_json, source, enabled, \
-             granted_permissions_json, settings_json, installed_at, updated_at \
-             FROM plugin_installations WHERE plugin_id = ?1",
+             granted_permissions_json, settings_json, installed_at, updated_at, \
+             instance, grant_epoch, accepts_legacy_bookmark \
+             FROM plugin_installations JOIN plugin_lifetimes USING(plugin_id) WHERE plugin_id = ?1",
             [plugin_id],
             row_to_plugin_installation,
         );
@@ -2112,7 +2426,16 @@ impl Database {
         }
     }
 
+    /// A full row is a new installation, even if its portable fields match.
+    /// Enabling/disabling instead uses the grant-only transaction below.
     pub fn plugin_installation_upsert(&self, installation: &PluginInstallation) -> Result<()> {
+        self.replace_plugin(installation).map(drop)
+    }
+
+    pub(crate) fn replace_plugin(
+        &self,
+        installation: &PluginInstallation,
+    ) -> Result<PluginLifetime> {
         let mut conn = self.conn.lock().unwrap();
         let tx = conn.transaction()?;
         tx.execute(
@@ -2142,7 +2465,45 @@ impl Database {
         )?;
 
         sync::record_plugin_installation_upsert(&tx, installation)?;
+        let lifetime = plugin_lifetime(&tx, &installation.plugin_id)?;
         tx.commit()?;
+        Ok(lifetime)
+    }
+
+    pub(crate) fn update_plugin_grants(
+        &self,
+        installation: &PluginInstallation,
+        expected: PluginLifetime,
+    ) -> Result<PluginLifetime> {
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction()?;
+        let id = &installation.plugin_id;
+        anyhow::ensure!(
+            plugin_lifetime(&tx, id)? == expected,
+            "Plugin changed. Review it again."
+        );
+        tx.execute(
+            "UPDATE plugin_installations SET enabled = ?2, granted_permissions_json = ?3, \
+             updated_at = ?4 WHERE plugin_id = ?1",
+            rusqlite::params![
+                id,
+                installation.enabled,
+                installation.granted_permissions_json,
+                installation.updated_at
+            ],
+        )?;
+        sync::record_current_upsert(&tx, SyncEntityKind::PluginInstallation, id)?;
+        let lifetime = plugin_lifetime(&tx, id)?;
+        tx.commit()?;
+        Ok(lifetime)
+    }
+
+    pub(crate) fn check_plugin_lifetime(&self, id: &str, expected: PluginLifetime) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        anyhow::ensure!(
+            plugin_lifetime(&conn, id)? == expected,
+            "Plugin changed. Review it again."
+        );
         Ok(())
     }
 
@@ -2189,6 +2550,30 @@ impl Database {
             )
             .optional()?;
         Ok(value)
+    }
+
+    /// Recheck the exact settings record under the same transaction as the
+    /// update. A background CLI edit must not be applied to a stale endpoint.
+    pub(crate) fn replace_setting(
+        &self,
+        key: &str,
+        expected: Option<&str>,
+        value: &str,
+    ) -> Result<()> {
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let current = tx
+            .query_row("SELECT value FROM settings WHERE key=?1", [key], |r| {
+                r.get::<_, String>(0)
+            })
+            .optional()?;
+        anyhow::ensure!(
+            current.as_deref() == expected,
+            "Saved settings changed. Reload and review before saving."
+        );
+        tx.execute("INSERT INTO settings (key,value) VALUES (?1,?2) ON CONFLICT(key) DO UPDATE SET value=excluded.value",[key,value])?;
+        tx.commit()?;
+        Ok(())
     }
 
     /// Upsert a value into the generic key-value `settings` table.
@@ -2884,21 +3269,19 @@ mod tests {
         };
 
         db.plugin_installation_upsert(&installation).unwrap();
-        let stored = db
-            .plugin_installation_get("example.plugin")
-            .unwrap()
-            .unwrap();
+        let (stored, initial) = db.plugin_state("example.plugin").unwrap().unwrap();
         assert_eq!(stored, installation);
 
         let mut enabled = stored;
         enabled.enabled = true;
-        db.plugin_installation_upsert(&enabled).unwrap();
+        let granted = db.update_plugin_grants(&enabled, initial).unwrap();
+        assert_eq!(granted.instance, initial.instance);
+        assert_ne!(granted.grant_epoch, initial.grant_epoch);
+        assert!(db.update_plugin_grants(&installation, initial).is_err());
         db.plugin_installation_update_settings("example.plugin", r#"{"rows":50}"#)
             .unwrap();
-        let updated = db
-            .plugin_installation_get("example.plugin")
-            .unwrap()
-            .unwrap();
+        let (updated, after_settings) = db.plugin_state("example.plugin").unwrap().unwrap();
+        assert_eq!(granted, after_settings);
         assert!(updated.enabled);
         assert_eq!(updated.settings_json, r#"{"rows":50}"#);
         assert_eq!(db.plugin_installation_list().unwrap().len(), 1);
@@ -2908,5 +3291,9 @@ mod tests {
             .plugin_installation_get("example.plugin")
             .unwrap()
             .is_none());
+        db.plugin_installation_upsert(&installation).unwrap();
+        let (_, installed_again) = db.plugin_state("example.plugin").unwrap().unwrap();
+        assert_ne!(initial.instance, installed_again.instance);
+        assert!(db.update_plugin_grants(&enabled, initial).is_err());
     }
 }

@@ -42,6 +42,18 @@ impl OutputReplayBuffer {
     pub fn snapshot(&self) -> Vec<Vec<u8>> {
         self.chunks.iter().cloned().collect()
     }
+
+    /// Return the whole gap or nothing. An older, evicted prefix must not
+    /// be replaced by a partial terminal escape sequence.
+    pub(crate) fn gap_before(&self, pending: usize, missed: usize) -> Option<Vec<u8>> {
+        let end = self.chunks.len().checked_sub(pending)?;
+        let start = end.checked_sub(missed)?;
+        let mut bytes = Vec::new();
+        for chunk in self.chunks.range(start..end) {
+            bytes.extend_from_slice(chunk);
+        }
+        Some(bytes)
+    }
 }
 
 #[cfg(test)]

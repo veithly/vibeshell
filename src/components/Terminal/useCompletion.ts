@@ -1,4 +1,5 @@
 import { useState, useCallback, useRef, useEffect, useMemo } from 'react';
+import catalog from './completionCatalog.json';
 import { getCommandSuggestions, getCompletionQuery, getHistorySuggestions } from './completionData';
 import type { CompletionItem, CompletionType } from './CompletionPopup';
 import {
@@ -14,27 +15,7 @@ const AUTO_TRIGGER_MIN_CHARS = 2;
 // don't run the full O(n*m) scan on every keypress and block the main thread.
 const LOCAL_COMPLETION_DEBOUNCE_MS = 90;
 
-const COMMON_ENV_VARS = [
-  { name: 'HOME', description: 'User home directory' },
-  { name: 'USER', description: 'Current username' },
-  { name: 'PATH', description: 'Executable search path' },
-  { name: 'PWD', description: 'Present working directory' },
-  { name: 'SHELL', description: 'Current shell' },
-  { name: 'TERM', description: 'Terminal type' },
-  { name: 'EDITOR', description: 'Default text editor' },
-  { name: 'LANG', description: 'System language' },
-  { name: 'LC_ALL', description: 'Locale setting' },
-  { name: 'HOSTNAME', description: 'System hostname' },
-  { name: 'DISPLAY', description: 'X display server' },
-  { name: 'SSH_AUTH_SOCK', description: 'SSH agent socket' },
-  { name: 'SSH_CLIENT', description: 'SSH client info' },
-  { name: 'SSH_CONNECTION', description: 'SSH connection info' },
-  { name: 'LOGNAME', description: 'Login name' },
-  { name: 'TMPDIR', description: 'Temporary directory' },
-  { name: 'XDG_CONFIG_HOME', description: 'XDG config directory' },
-  { name: 'XDG_DATA_HOME', description: 'XDG data directory' },
-  { name: 'XDG_CACHE_HOME', description: 'XDG cache directory' },
-];
+const COMMON_ENV_VARS = catalog.environment;
 
 export interface CompletionState {
   visible: boolean;

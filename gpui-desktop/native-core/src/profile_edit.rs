@@ -49,8 +49,22 @@ impl Backend {
         })
     }
 
+    pub fn remove_profile(&self, edit: &ProfileEdit) -> Result<(), String> {
+        crate::backend::runtime()?
+            .block_on(self.sessions.remove_reviewed_profile(&edit.server))
+            .map_err(|e| e.to_string())
+    }
+
     pub fn update_profile(&self, edit: ProfileEdit, spec: AddServerSpec) -> Result<(), String> {
-        validate_server_fields(&spec)?;
+        // The shared add-server validator rejects a passphrase without a new
+        // key, which is correct for creation but not for reviewed edits. A
+        // passphrase-only patch deliberately retains the existing key bytes.
+        let mut validation = spec.clone();
+        if validation.credential.is_none() {
+            validation.passphrase = None;
+            validation.key_path = None;
+        }
+        validate_server_fields(&validation)?;
         let db = self.database();
         let old = edit.server;
         if old.is_teleport() != (spec.connection_kind.as_deref() == Some("teleport"))
@@ -61,8 +75,8 @@ impl Backend {
         {
             return Err("Create a new profile to change its connection type.".into());
         }
-        if spec.credential_id.is_some() || spec.jump_host_id.is_some() {
-            return Err("Unexpected profile references.".into());
+        if spec.credential_id.is_some() {
+            return Err("Unexpected credential reference.".into());
         }
         let mut next = old.clone();
         next.name = spec.name.trim().into();
@@ -91,7 +105,16 @@ impl Backend {
                 })
                 .transpose()?;
         }
-        if spec.jump_host != edit.jump {
+        if let Some(id) = spec.jump_host_id {
+            let jump = db
+                .server_get(&id)
+                .map_err(|e| e.to_string())?
+                .ok_or("Jump host no longer exists.")?;
+            if jump.id == old.id || jump.is_teleport() || jump.jump_host_id.is_some() {
+                return Err("Choose a different direct SSH jump host.".into());
+            }
+            next.jump_host_id = Some(jump.id);
+        } else if spec.jump_host != edit.jump {
             next.jump_host_id = spec
                 .jump_host
                 .map(|name| resolve_server_id(db, &name))
@@ -114,12 +137,19 @@ impl Backend {
                     .into(),
             );
         }
-        let credentials = spec.credential.map(|credential| CredentialUpdate {
-            credential: Some(credential),
-            // A replacement key without a passphrase must not inherit one.
-            passphrase: Some(spec.passphrase.unwrap_or_default()),
-            key_path: Some(spec.key_path.unwrap_or_default()),
-        });
+        // A passphrase-only edit is a real credential patch: credential=None
+        // retains the existing key bytes while Some("") clears its passphrase.
+        // The same patch shape carries an explicitly pasted key and path clear.
+        let credentials =
+            if spec.credential.is_some() || spec.passphrase.is_some() || spec.key_path.is_some() {
+                Some(CredentialUpdate {
+                    credential: spec.credential,
+                    passphrase: spec.passphrase,
+                    key_path: spec.key_path,
+                })
+            } else {
+                None
+            };
         db.server_update_reviewed(&next, credentials.as_ref(), Some(&old))
             .map_err(|e| e.to_string())
     }
@@ -173,6 +203,72 @@ mod tests {
                 .credential,
             " new "
         );
+    }
+
+    #[test]
+    fn removing_requires_the_same_server_and_never_downgrades_another_route() {
+        let root = tempfile::tempdir().unwrap();
+        let b = Backend::open_at(root.path()).unwrap();
+        let jump = b.add_profile(fixture("Gateway")).unwrap();
+        let old = b.edit_profile(&jump.id).unwrap();
+        b.update_profile(old.clone(), fixture("Gateway v2"))
+            .unwrap();
+        assert!(b.remove_profile(&old).is_err());
+        let current = b.edit_profile(&jump.id).unwrap();
+        let mut target = fixture("Private");
+        target.jump_host_id = Some(jump.id.clone());
+        let app = b.add_profile(target).unwrap();
+        assert!(b
+            .remove_profile(&current)
+            .unwrap_err()
+            .contains("jump host"));
+        let app = b.edit_profile(&app.id).unwrap();
+        assert_eq!(app.server.jump_host_id, Some(jump.id));
+        b.remove_profile(&app).unwrap();
+        b.remove_profile(&current).unwrap();
+        assert!(b.database().credential_get("Gateway v2").unwrap().is_none());
+        assert!(b.profiles().unwrap().is_empty());
+    }
+
+    #[test]
+    fn passphrase_only_edit_and_explicit_clear_preserve_key_atomically() {
+        let temp = tempfile::tempdir().unwrap();
+        let b = Backend::open_at(temp.path()).unwrap();
+        let mut initial = fixture("Key");
+        initial.auth_type = "key_with_passphrase".into();
+        initial.credential =
+            Some(include_str!("../../../src-tauri/tests/fixtures/server-add-test-key").into());
+        initial.passphrase = Some(" phrase ".into());
+        initial.key_path = Some("/tmp/original-key".into());
+        let server = b.add_profile(initial).unwrap();
+        let edit = b.edit_profile(&server.id).unwrap();
+        let mut change = fixture("Key");
+        change.credential = None;
+        change.auth_type = "key_with_passphrase".into();
+        change.passphrase = Some("new phrase".into());
+        b.update_profile(edit, change).unwrap();
+        let saved = b.database().credential_get("Key").unwrap().unwrap();
+        assert_eq!(saved.passphrase.as_deref(), Some("new phrase"));
+        assert_eq!(
+            saved.credential,
+            include_str!("../../../src-tauri/tests/fixtures/server-add-test-key")
+        );
+        assert_eq!(saved.key_path.as_deref(), Some("/tmp/original-key"));
+
+        let edit = b.edit_profile(&server.id).unwrap();
+        let mut clear = fixture("Key");
+        clear.credential = None;
+        clear.auth_type = "key_with_passphrase".into();
+        clear.passphrase = Some(String::new());
+        clear.key_path = Some(String::new());
+        b.update_profile(edit, clear).unwrap();
+        let saved = b.database().credential_get("Key").unwrap().unwrap();
+        assert_eq!(saved.passphrase, None);
+        assert_eq!(
+            saved.credential,
+            include_str!("../../../src-tauri/tests/fixtures/server-add-test-key")
+        );
+        assert_eq!(saved.key_path, None);
     }
 
     #[test]

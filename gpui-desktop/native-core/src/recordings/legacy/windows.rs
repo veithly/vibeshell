@@ -13,13 +13,13 @@ use windows_sys::Win32::Storage::FileSystem::{
     FILE_READ_ATTRIBUTES, FILE_SHARE_READ, FILE_SHARE_WRITE,
 };
 
-pub(super) struct Directory {
+pub(crate) struct Directory {
     path: PathBuf,
     handle: File,
     _ancestors: Vec<File>,
 }
 
-pub(super) fn stamp(file: &File, directory: bool) -> Result<Stamp> {
+pub(crate) fn stamp(file: &File, directory: bool) -> Result<Stamp> {
     let mut info = MaybeUninit::<BY_HANDLE_FILE_INFORMATION>::uninit();
     // SAFETY: file owns the live handle. The API initializes the structure
     // on nonzero return; no dereference is performed on failure.
@@ -56,12 +56,12 @@ fn directory_handle(path: &Path) -> Result<File> {
 }
 
 impl Directory {
-    pub(super) fn root(path: &Path) -> Result<Self> {
+    pub(crate) fn root(path: &Path) -> Result<Self> {
         let mut parts = path.components();
         let Some(Component::Prefix(prefix)) = parts.next() else {
             anyhow::bail!("invalid drive")
         };
-        let Prefix::Disk(letter) = prefix.kind() else {
+        let (Prefix::Disk(letter) | Prefix::VerbatimDisk(letter)) = prefix.kind() else {
             anyhow::bail!("not a local disk")
         };
         let drive = [letter as u16, 58, 92, 0];
@@ -90,11 +90,11 @@ impl Directory {
         })
     }
 
-    pub(super) fn stamp(&self) -> Result<Stamp> {
+    pub(crate) fn stamp(&self) -> Result<Stamp> {
         stamp(&self.handle, true)
     }
 
-    pub(super) fn names(&self, budget: &mut usize) -> Result<Vec<String>> {
+    pub(crate) fn names(&self, budget: &mut usize) -> Result<Vec<String>> {
         let mut names = Vec::new();
         for entry in std::fs::read_dir(&self.path)? {
             consume(budget)?;
@@ -106,7 +106,7 @@ impl Directory {
     }
 
     // Callers retain the parent handles while opening these validated names.
-    pub(super) fn child(&self, name: &str) -> Result<Self> {
+    pub(crate) fn child(&self, name: &str) -> Result<Self> {
         let path = self.path.join(name);
         let handle = directory_handle(&path)?;
         Ok(Self {
@@ -116,7 +116,7 @@ impl Directory {
         })
     }
 
-    pub(super) fn file(&self, name: &str) -> Result<File> {
+    pub(crate) fn file(&self, name: &str) -> Result<File> {
         Ok(OpenOptions::new()
             .read(true)
             .share_mode(FILE_SHARE_READ)

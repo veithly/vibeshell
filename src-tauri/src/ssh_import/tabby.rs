@@ -156,11 +156,11 @@ pub(super) fn parse(path: &Path, warnings: &mut Vec<String>) -> Result<Vec<Impor
     Ok(candidates)
 }
 
-fn yaml_get<'a>(value: &'a Value, key: &str) -> Option<&'a Value> {
+pub(crate) fn yaml_get<'a>(value: &'a Value, key: &str) -> Option<&'a Value> {
     value.as_mapping()?.get(Value::String(key.to_string()))
 }
 
-fn yaml_string(value: &Value, key: &str) -> Option<String> {
+pub(crate) fn yaml_string(value: &Value, key: &str) -> Option<String> {
     match yaml_get(value, key)? {
         Value::String(value) => Some(value.clone()),
         Value::Number(value) => Some(value.to_string()),
@@ -169,7 +169,7 @@ fn yaml_string(value: &Value, key: &str) -> Option<String> {
     }
 }
 
-fn yaml_u16(value: &Value, key: &str) -> Option<u16> {
+pub(crate) fn yaml_u16(value: &Value, key: &str) -> Option<u16> {
     yaml_get(value, key)
         .and_then(Value::as_u64)
         .and_then(|value| u16::try_from(value).ok())

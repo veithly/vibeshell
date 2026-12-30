@@ -1,6 +1,7 @@
 //! Optional secondary pane bound to the same Panels entity and approved
 //! session. No worker, timer or extra connection belongs to this view.
 use super::{Panels, Plugins, Prompt, button, performance::is_status_reader};
+use crate::i18n::tr;
 use crate::{Workspace, panels::Page, theme::Palette};
 use gpui::{
     App, Context, CursorStyle, Div, FocusHandle, FontWeight, KeyDownEvent, MouseButton,
@@ -85,19 +86,24 @@ impl Workspace {
                 cx.notify();
             });
         }
-        for tab in &self.tabs {
+        let sidebars = self.tabs.iter().filter_map(|tab| {
             let session = tab.session.read(cx);
-            if session.panel != Some(Page::Plugins) {
+            (session.panel == Some(Page::Plugins)).then(|| (tab.id, session.panels.clone()))
+        });
+        let pages = self
+            .plugin_pages
+            .iter()
+            .filter_map(|(&id, page)| Some((id, page.panel()?.clone())));
+        let dock = self
+            .session_dock
+            .as_ref()
+            .map(|dock| (dock.page, dock.panel.clone()));
+        let panels: Vec<_> = sidebars.chain(pages).chain(dock).collect();
+        for (id, panel) in panels {
+            if !hidden && Some(id) == self.active && self.dialog.is_none() {
                 continue;
             }
-            let panel = session.panels.clone();
             let s = &panel.read(cx).plugins;
-            if !hidden
-                && Some(tab.id) == self.active
-                && !(s.db_profiles.open && self.dialog.is_some())
-            {
-                continue;
-            }
             if s.monitor.is_some()
                 || s.prompt.is_some()
                 || s.busy.is_some()
@@ -206,7 +212,7 @@ impl Panels {
                     .id("performance-resize")
                     .debug_selector(|| "performance-resize".into())
                     .role(Role::Splitter)
-                    .aria_label("Resize performance panel with Up or Down")
+                    .aria_label(tr(cx, "Resize performance panel with Up or Down"))
                     .track_focus(grip)
                     .h(px(8.))
                     .w_full()
@@ -265,8 +271,10 @@ impl Panels {
                     .overflow_hidden()
                     .text_ellipsis()
                     .font_weight(FontWeight::SEMIBOLD)
-                    .child(format!(
+                    .child(crate::i18n::localized!(
+                        cx,
                         "Performance · {}",
+                        "性能 · {}",
                         s.target
                             .as_ref()
                             .map(|t| t.title.as_str())
@@ -303,12 +311,13 @@ impl Panels {
             body = body.child(div().text_color(p.red).child(reason.clone()));
         }
         if let Some(snapshot) = &s.snapshot {
-            body = body.child(snapshot.render(p, true));
+            body = body.child(snapshot.render(cx, p, true));
         } else {
-            body = body.child(
+            body = body.child(tr(
+                cx,
                 s.busy
                     .unwrap_or("Paused. Review the action before reading metrics."),
-            );
+            ));
         }
         pane.child(body)
     }

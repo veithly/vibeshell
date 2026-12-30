@@ -1,5 +1,5 @@
 use super::{Panels, PluginManifest, Prompt, button, grants, row, stack, tag};
-use crate::theme::Palette;
+use crate::{i18n::tr, theme::Palette};
 use directories::UserDirs;
 use gpui::{Context, Div, PathPromptOptions, prelude::*};
 use std::{
@@ -67,6 +67,19 @@ impl Panels {
                 }
                 s.busy = None;
                 match result {
+                    Ok(Some(m))
+                        if s.records.iter().any(|record| {
+                            record.source == super::PluginSource::Builtin
+                                && record.manifest.id == m.id
+                        }) =>
+                    {
+                        s.notice = Some(Err(crate::i18n::localized!(
+                            cx,
+                            "Cannot import “{}”. This ID belongs to a built-in plugin.",
+                            "无法导入“{}”：该 ID 已被内置插件使用。",
+                            m.id
+                        )));
+                    }
                     Ok(Some(m)) => s.prompt = Some(Prompt::Import(m)),
                     Ok(None) => (),
                     Err(e) => s.notice = Some(Err(e)),
@@ -90,14 +103,14 @@ impl Panels {
             .any(|r| r.manifest.id == manifest.id);
         stack()
             .child(format!("{}  ·  {}", manifest.name, manifest.id))
-            .child(format!("{}  ·  {}", manifest.author, tag(manifest)))
+            .child(format!("{}  ·  {}", manifest.author, tag(cx, manifest)))
             .child(manifest.description.clone())
-            .child(grants(manifest))
-            .child(if replace {
+            .child(grants(cx, manifest))
+            .child(tr(cx, if replace {
                 "Replace this plugin? Its permissions will be revoked. Preferences are preserved."
             } else {
                 "Imported plugins start disabled with no grants. Nothing will run."
-            })
+            }))
             .child(
                 row()
                     .child(button(cx, p, "Cancel", |this, _, _| {
@@ -112,7 +125,7 @@ impl Panels {
                             } else {
                                 "Import disabled"
                             },
-                            |this, _, _| {
+                            |this, _, cx| {
                                 let s = &mut this.plugins;
                                 let Some(Prompt::Import(m)) = s.prompt.take() else {
                                     return;
@@ -121,7 +134,19 @@ impl Panels {
                                     .map_err(|e| e.to_string())
                                     .and_then(|json| s.host()?.import_plugin(&json))
                                 {
-                                    Ok(r) => s.refresh(Some(&r.manifest.id)),
+                                    Ok(r) => {
+                                        if let Some(previous) = s
+                                            .records
+                                            .iter()
+                                            .find(|old| old.manifest.id == r.manifest.id)
+                                            .and_then(|old| old.lifetime)
+                                        {
+                                            cx.set_global(super::RevokedInstance(
+                                                previous.instance,
+                                            ));
+                                        }
+                                        s.refresh(Some(&r.manifest.id));
+                                    }
                                     Err(e) => s.notice = Some(Err(e)),
                                 }
                             },

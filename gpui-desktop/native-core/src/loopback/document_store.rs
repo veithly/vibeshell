@@ -94,15 +94,68 @@ impl Handler for SharedFiles {
         }
         self.inner.lock().await.open(id, path, flags, attrs).await
     }
-    pass!(read(path: String, offset: u64, len: u32) -> Data);
+    pass!(stat(path: String) -> Attrs);
+    async fn read(
+        &mut self,
+        id: u32,
+        path: String,
+        offset: u64,
+        len: u32,
+    ) -> Result<Data, StatusCode> {
+        // Failure controls for the read-only movie route. Preserve all
+        // metadata so only an exact read plus an explicit EOF can pass.
+        if offset > 0 && path == "/fixture/paused.mp4" && self.wait_on_next_observation {
+            self.wait_on_next_observation = false;
+            self.traffic.movie_paused.notify_one();
+            self.traffic.resume_observation.notified().await;
+        }
+        if offset > 0 && path == "/fixture/short.mp4" {
+            return Err(StatusCode::Eof);
+        }
+        if len == 1 && path == "/fixture/extra.mp4" {
+            return Ok(Data { id, data: vec![1] });
+        }
+        self.inner.lock().await.read(id, path, offset, len).await
+    }
     pass!(close(path: String) -> Status);
-    pass!(remove(path: String) -> Status);
-    pass!(rename(from: String, to: String) -> Status);
+    async fn remove(&mut self, id: u32, path: String) -> Result<Status, StatusCode> {
+        self.traffic.removals.lock().unwrap().push(path.clone());
+        if self.traffic.delete_samples && path == "/fixture/locked.txt" {
+            return Err(StatusCode::PermissionDenied);
+        }
+        let result = self.inner.lock().await.remove(id, path.clone()).await;
+        if self.traffic.delete_samples && path == "/fixture/drop.txt" {
+            self.channel.0.close(self.channel.1).await.unwrap();
+            return std::future::pending().await;
+        }
+        result
+    }
+    async fn rmdir(&mut self, id: u32, path: String) -> Result<Status, StatusCode> {
+        self.traffic.removals.lock().unwrap().push(path.clone());
+        self.inner.lock().await.rmdir(id, path).await
+    }
+    async fn rename(&mut self, id: u32, from: String, to: String) -> Result<Status, StatusCode> {
+        let reply = self
+            .inner
+            .lock()
+            .await
+            .rename(id, from.clone(), to.clone())
+            .await?;
+        if from.contains("/.vibeshell-") {
+            self.modes.insert(to, 0o600);
+        }
+        Ok(reply)
+    }
     async fn realpath(&mut self, id: u32, path: String) -> Result<Name, StatusCode> {
         if path == "/fixture/observe-paused.txt" && self.wait_on_next_observation {
             self.wait_on_next_observation = false;
             self.traffic.resume_observation.notified().await;
         }
+        let path = if path == "/fixture/swapped.mp4" {
+            "/fixture/other.mp4".into()
+        } else {
+            path
+        };
         self.inner.lock().await.realpath(id, path).await
     }
     pass!(opendir(path: String) -> Handle);
@@ -132,6 +185,9 @@ impl Handler for SharedFiles {
         let mut inner = self.inner.lock().await;
         let stat = inner.fstat(id, path.clone()).await?;
         let mut result = self.attrs(&path, stat);
+        if path == "/fixture/replaced.mp4" {
+            result.attrs.uid = Some(503);
+        }
         if path.contains("/.vibeshell-") {
             if inner.files.contains_key("/fixture/owner.txt") {
                 result.attrs.uid = Some(503);

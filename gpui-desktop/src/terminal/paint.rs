@@ -35,6 +35,18 @@ fn cell_colors(cell: &vt100::Cell, p: Palette) -> (u32, Option<u32>) {
     }
 }
 
+fn preedit_width(text: &str, remaining: u16) -> u16 {
+    use unicode_width::UnicodeWidthStr;
+    text.width().max(1).min(usize::from(remaining)) as u16
+}
+
+#[test]
+fn ime_underline_uses_terminal_columns_not_scalar_count() {
+    assert_eq!(preedit_width("拼音", 80), 4);
+    assert_eq!(preedit_width("e\u{301}中", 80), 3);
+    assert_eq!(preedit_width("输入", 2), 2);
+}
+
 impl Terminal {
     pub(super) fn cursor(&self) -> Position {
         // VT keeps an implicit wrap-pending position one column past the edge.
@@ -103,6 +115,107 @@ impl Terminal {
             window,
             cx,
         );
+    }
+
+    fn paint_suggestions(&self, window: &mut Window, cx: &mut App) {
+        use unicode_width::UnicodeWidthStr;
+        let Some(menu) = self.active_menu() else {
+            return;
+        };
+        let p = self.palette;
+        let (cols, rows) = self.dimensions();
+        let (row, col) = self.cursor();
+        let suffix = &menu.items[menu.selected];
+        let predicted = menu.predicted == Some(menu.selected);
+        // Keep the live caret intact. Paint only in blank cells, never in
+        // the parser, selection, clipboard, replay, or IME text store.
+        use unicode_segmentation::UnicodeSegmentation;
+        let block = self.cursor_style == "block" && self.cursor_visible;
+        let (caret, rest) = if block {
+            suffix.split_at(suffix.graphemes(true).next().unwrap_or_default().len())
+        } else {
+            ("", suffix.as_str())
+        };
+        let caret_width = caret.width() as u16;
+        for (text, x, inverted) in [(caret, col, true), (rest, col + caret_width, false)] {
+            if text.is_empty() {
+                continue;
+            }
+            self.span(
+                self.cell_bounds((row, x), text.width() as u16),
+                text.into(),
+                Style {
+                    fg: if inverted {
+                        p.bg
+                    } else if predicted {
+                        p.accent
+                    } else {
+                        p.fg
+                    },
+                    italic: !inverted,
+                    dim: !inverted && !predicted,
+                    ..Default::default()
+                },
+                window,
+                cx,
+            );
+        }
+        if !menu.expanded {
+            return;
+        }
+        let below = rows - row - 1;
+        let count = menu.items.len().min(5).min(usize::from(row.max(below)));
+        if count == 0 {
+            return;
+        }
+        let top = if below >= count as u16 {
+            row + 1
+        } else {
+            row - count as u16
+        };
+        let start = menu
+            .selected
+            .saturating_sub(count / 2)
+            .min(menu.items.len() - count);
+        let prefix = menu.line.prefix();
+        let width = menu
+            .items
+            .iter()
+            .enumerate()
+            .map(|(i, s)| {
+                (prefix.width() + s.width() + if menu.predicted == Some(i) { 5 } else { 0 }) as u16
+            })
+            .max()
+            .unwrap_or(0)
+            .saturating_add(2)
+            .max(14)
+            .min(cols);
+        let left = col
+            .saturating_sub(prefix.width() as u16 + 1)
+            .min(cols - width);
+        for (i, item) in menu.items.iter().enumerate().skip(start).take(count) {
+            let y = top + (i - start) as u16;
+            let selected = i == menu.selected;
+            let bg = if selected { p.accent } else { p.selection };
+            window.paint_quad(fill(self.cell_bounds((y, left), width), rgb(bg)));
+            self.span(
+                self.cell_bounds((y, left + 1), width - 1),
+                if menu.predicted == Some(i)
+                    && prefix.width() + item.width() + 7 <= usize::from(width)
+                {
+                    format!("{prefix}{item}   AI")
+                } else {
+                    format!("{prefix}{item}")
+                },
+                Style {
+                    fg: if selected { p.bg } else { p.fg },
+                    bold: selected,
+                    ..Default::default()
+                },
+                window,
+                cx,
+            );
+        }
     }
 
     pub(super) fn paint(&self, window: &mut Window, cx: &mut App) {
@@ -205,9 +318,12 @@ impl Terminal {
                 rgb(p.accent),
             ));
         }
+        if focused && window.is_window_active() {
+            self.paint_suggestions(window, cx);
+        }
         if focused && !self.preedit.is_empty() {
             let text = self.preedit.replace(['\n', '\r'], " ");
-            let width = (text.chars().count() as u16).min(cols - cursor.1);
+            let width = preedit_width(&text, cols.saturating_sub(cursor.1));
             self.span(
                 self.cell_bounds(cursor, width),
                 text,

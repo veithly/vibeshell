@@ -51,6 +51,10 @@ pub fn connect(server_name: &str, command: &[String], wait: bool, force_new: boo
     }
     eprintln!("Press Ctrl+] to detach. Session continues in the background.\r");
     let result = terminal::run_interactive(&session_id);
-    eprintln!("\nReattach: vibeshell ssh-session {alias}\nRun a command: vibeshell ssh-session {alias} -- <command>");
+    eprintln!(
+        "\nReattach: {} ssh-session {alias}\nRun a command: {} ssh-session {alias} -- <command>",
+        crate::client(),
+        crate::client()
+    );
     result
 }

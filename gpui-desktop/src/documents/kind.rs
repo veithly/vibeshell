@@ -10,12 +10,23 @@ pub(crate) enum FileKind {
     Tar,
     TarGz,
     Wave,
+    #[cfg(target_os = "macos")]
+    Movie,
     #[cfg(any(target_os = "macos", all(windows, feature = "windows-pdf")))]
     Pdf,
     Unsupported,
 }
 
 impl FileKind {
+    pub(super) fn preview_kind(self) -> vibeshell_native_core::PreviewKind {
+        use vibeshell_native_core::PreviewKind;
+        match self {
+            Self::Text => PreviewKind::Text,
+            Self::Zip | Self::Tar | Self::TarGz => PreviewKind::Archive,
+            _ => PreviewKind::Binary,
+        }
+    }
+
     pub(crate) const NO_VIEWER: &str = "This file format has no native viewer yet.";
 
     pub(crate) fn for_path(path: &Path) -> Self {
@@ -40,11 +51,15 @@ impl FileKind {
             "pdf" => Self::Pdf,
             #[cfg(not(any(target_os = "macos", all(windows, feature = "windows-pdf"))))]
             "pdf" => Self::Unsupported,
+            #[cfg(target_os = "macos")]
+            "mp4" => Self::Movie,
+            #[cfg(not(target_os = "macos"))]
+            "mp4" => Self::Unsupported,
             // Binary media and containers recognized by the old workspace,
             // including formats without a GPUI decoder. Never edit as source.
-            "mp3" | "mp4" | "mov" | "mkv" | "ogg" | "webm" | "m4a" | "flac" | "avi" | "aac"
-            | "3gp" | "m4v" | "oga" | "ogv" | "opus" | "avif" | "ico" | "tbz2" | "txz" | "gz"
-            | "bz2" | "xz" | "7z" | "rar" => Self::Unsupported,
+            "mp3" | "mov" | "mkv" | "ogg" | "webm" | "m4a" | "flac" | "avi" | "aac" | "3gp"
+            | "m4v" | "oga" | "ogv" | "opus" | "avif" | "ico" | "tbz2" | "txz" | "gz" | "bz2"
+            | "xz" | "7z" | "rar" => Self::Unsupported,
             // SVG stays editable source. Unknown extensions must still pass
             // the usual size, NUL and UTF-8 checks.
             _ => Self::Text,
@@ -64,7 +79,12 @@ mod tests {
         let pdf = FileKind::Unsupported;
         assert_eq!(FileKind::for_remote("/fixture/a.PDF\\"), FileKind::Text);
         assert_eq!(FileKind::for_remote("/fixture/a\\b.PDF"), pdf);
+        #[cfg(target_os = "macos")]
+        let mp4 = FileKind::Movie;
+        #[cfg(not(target_os = "macos"))]
+        let mp4 = FileKind::Unsupported;
         for (kind, names) in [
+            (mp4, &["a.Mp4", ".MP4"][..]),
             (
                 FileKind::Raster,
                 &["a.PnG", "a.jpg", "a.JPEG", "a.gif", "a.WeBp", "a.bmp"][..],
@@ -76,7 +96,7 @@ mod tests {
             (FileKind::Wave, &["a.WAV", "a.wave"]),
             (
                 FileKind::Unsupported,
-                &["a.Mp4", "a.AVIF", "a.Opus", "a.GZ", "a.tar.xz", "a.7Z"],
+                &["a.AVIF", "a.Opus", "a.GZ", "a.tar.xz", "a.7Z"],
             ),
             (
                 FileKind::Text,

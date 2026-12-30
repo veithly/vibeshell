@@ -49,7 +49,7 @@ impl DbEngine {
 
 /// Connection coordinates. `password` is the decrypted plaintext, held only
 /// in memory while an operation runs.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct DbEndpoint {
     pub engine: DbEngine,
     pub host: String,
@@ -209,7 +209,7 @@ pub async fn run_query(
     }
 }
 
-async fn pg_connect(endpoint: &DbEndpoint) -> Result<tokio_postgres::Client> {
+pub(crate) async fn pg_connect(endpoint: &DbEndpoint) -> Result<tokio_postgres::Client> {
     let mut config = PgConfig::new();
     config
         .host(&endpoint.host)
@@ -237,8 +237,8 @@ async fn pg_connect(endpoint: &DbEndpoint) -> Result<tokio_postgres::Client> {
         .await
         .map_err(|error| anyhow!("PostgreSQL connection failed: {error}"))?;
     tokio::spawn(async move {
-        if let Err(error) = connection.await {
-            log::debug!("[DbConn] PostgreSQL connection task ended: {error}");
+        if connection.await.is_err() {
+            log::debug!("[DbConn] PostgreSQL connection task ended with an error");
         }
     });
     Ok(client)
@@ -294,7 +294,7 @@ async fn pg_query(
         .map_err(|_| anyhow!("PostgreSQL query timed out after 15s"))?
 }
 
-async fn mysql_connect(
+pub(crate) async fn mysql_connect(
     endpoint: &DbEndpoint,
 ) -> Result<(mysql_async::Conn, crate::network::TcpBridge)> {
     let bridge = crate::network::TcpBridge::start(&endpoint.host, endpoint.port).await?;

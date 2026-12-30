@@ -1,4 +1,4 @@
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, Mutex};
 
 use anyhow::{anyhow, bail, Context, Result};
 use async_trait::async_trait;
@@ -120,8 +120,34 @@ struct UnlockedVault {
     key: Arc<VaultKey>,
 }
 
+/// Process-local identity of one authorization, even across same-vault reentry.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct VaultAuthorization(Uuid);
+
+impl Default for VaultAuthorization {
+    fn default() -> Self {
+        Self(Uuid::new_v4())
+    }
+}
+
+// No Debug or serialization: commands and pairing results can carry secrets.
+pub enum VaultCommand {
+    Create(SyncProviderConfig),
+    Join(String),
+    Lock,
+    Sync,
+}
+
+pub enum VaultReceipt {
+    Paired(CloudSyncPairingInfo),
+    Locked,
+    Synced(CloudSyncReport),
+}
+
 #[derive(Default)]
 struct RuntimeStatus {
+    authorization: VaultAuthorization,
+    vault: Option<UnlockedVault>,
     syncing: bool,
     last_success_at: Option<i64>,
     last_error: Option<String>,
@@ -135,7 +161,6 @@ struct PreparedUpload {
 pub struct CloudSyncManager {
     database: Arc<Database>,
     transport: Arc<dyn SyncTransport>,
-    vault: RwLock<Option<UnlockedVault>>,
     runtime: Mutex<RuntimeStatus>,
     sync_lock: tokio::sync::Mutex<()>,
 }
@@ -152,7 +177,6 @@ impl CloudSyncManager {
         Self {
             database,
             transport,
-            vault: RwLock::new(None),
             runtime: Mutex::new(RuntimeStatus::default()),
             sync_lock: tokio::sync::Mutex::new(()),
         }
@@ -163,6 +187,7 @@ impl CloudSyncManager {
         gist_id: Option<String>,
         token: String,
     ) -> Result<CloudSyncPairingInfo> {
+        let _guard = self.sync_lock.lock().await;
         self.create_vault_with_provider(SyncProviderConfig::GithubGist { gist_id, token })
             .await
     }
@@ -173,8 +198,9 @@ impl CloudSyncManager {
         username: String,
         password: String,
     ) -> Result<CloudSyncPairingInfo> {
+        let _guard = self.sync_lock.lock().await;
         self.create_vault_with_provider(SyncProviderConfig::WebDav {
-            endpoint: endpoint.trim().trim_end_matches('/').to_string(),
+            endpoint,
             username,
             password,
         })
@@ -183,9 +209,11 @@ impl CloudSyncManager {
 
     async fn create_vault_with_provider(
         &self,
-        provider: SyncProviderConfig,
+        mut provider: SyncProviderConfig,
     ) -> Result<CloudSyncPairingInfo> {
-        let _guard = self.sync_lock.lock().await;
+        if let SyncProviderConfig::WebDav { endpoint, .. } = &mut provider {
+            *endpoint = endpoint.trim().trim_end_matches('/').to_string();
+        }
         provider.validate()?;
         let vault_id = Uuid::new_v4().to_string();
         let provider = self.transport.initialize(&provider, &vault_id).await?;
@@ -211,6 +239,10 @@ impl CloudSyncManager {
 
     pub async fn join_vault(&self, pairing_code: &str) -> Result<CloudSyncPairingInfo> {
         let _guard = self.sync_lock.lock().await;
+        self.join_locked(pairing_code)
+    }
+
+    fn join_locked(&self, pairing_code: &str) -> Result<CloudSyncPairingInfo> {
         let bundle = decode_pairing_bundle(pairing_code)?;
         bundle.provider.validate()?;
         if matches!(
@@ -237,11 +269,16 @@ impl CloudSyncManager {
 
     pub async fn lock(&self) {
         let _guard = self.sync_lock.lock().await;
-        *self.vault.write().expect("cloud sync vault lock poisoned") = None;
+        self.lock_vault();
+    }
+
+    fn lock_vault(&self) {
         let mut runtime = self
             .runtime
             .lock()
             .expect("cloud sync status lock poisoned");
+        runtime.vault = None;
+        runtime.authorization = VaultAuthorization::default();
         runtime.syncing = false;
         runtime.last_error = None;
         runtime.conflicts = 0;
@@ -256,15 +293,15 @@ impl CloudSyncManager {
     }
 
     pub fn status(&self) -> CloudSyncStatus {
-        let vault = self
-            .vault
-            .read()
-            .expect("cloud sync vault lock poisoned")
-            .clone();
+        self.authorized_status().1
+    }
+
+    pub fn authorized_status(&self) -> (VaultAuthorization, CloudSyncStatus) {
         let runtime = self
             .runtime
             .lock()
             .expect("cloud sync status lock poisoned");
+        let vault = &runtime.vault;
         let (pending_changes, pending_error) =
             match self.database.cloud_sync().pending_change_count() {
                 Ok(count) => (count, None),
@@ -275,7 +312,7 @@ impl CloudSyncManager {
                     )),
                 ),
             };
-        CloudSyncStatus {
+        let status = CloudSyncStatus {
             unlocked: vault.is_some(),
             syncing: runtime.syncing,
             provider: vault.as_ref().map(|value| value.provider.kind()),
@@ -285,25 +322,83 @@ impl CloudSyncManager {
             conflicts: runtime.conflicts,
             last_success_at: runtime.last_success_at,
             last_error: runtime.last_error.clone().or(pending_error),
+        };
+        (runtime.authorization, status)
+    }
+
+    /// Keep the immediate copy action atomic with revocation. The callback
+    /// must not call back into this manager.
+    pub fn with_current_authorization(
+        &self,
+        expected: VaultAuthorization,
+        action: impl FnOnce(),
+    ) -> bool {
+        let runtime = self
+            .runtime
+            .lock()
+            .expect("cloud sync status lock poisoned");
+        if runtime.authorization != expected {
+            return false;
         }
+        action();
+        true
+    }
+
+    /// Queued UI actions must check the reviewed authorization after taking
+    /// the same gate used by the unbound desktop and CLI entry points.
+    pub async fn run_authorized(
+        &self,
+        expected: VaultAuthorization,
+        command: VaultCommand,
+    ) -> Result<(VaultAuthorization, VaultReceipt)> {
+        let _guard = self.sync_lock.lock().await;
+        if self
+            .runtime
+            .lock()
+            .expect("cloud sync status lock poisoned")
+            .authorization
+            != expected
+        {
+            bail!("Cloud sync authorization changed");
+        }
+        let receipt = match command {
+            VaultCommand::Create(provider) => {
+                VaultReceipt::Paired(self.create_vault_with_provider(provider).await?)
+            }
+            VaultCommand::Join(code) => VaultReceipt::Paired(self.join_locked(&code)?),
+            VaultCommand::Lock => {
+                self.lock_vault();
+                VaultReceipt::Locked
+            }
+            VaultCommand::Sync => VaultReceipt::Synced(self.sync_locked().await?),
+        };
+        let authorization = self
+            .runtime
+            .lock()
+            .expect("cloud sync status lock poisoned")
+            .authorization;
+        Ok((authorization, receipt))
     }
 
     pub async fn sync_now(&self) -> Result<CloudSyncReport> {
         let _guard = self.sync_lock.lock().await;
-        let vault = self
-            .vault
-            .read()
-            .expect("cloud sync vault lock poisoned")
-            .clone()
-            .ok_or_else(|| anyhow!("Cloud sync is locked; enter a pairing code first"))?;
-        {
+        self.sync_locked().await
+    }
+
+    async fn sync_locked(&self) -> Result<CloudSyncReport> {
+        let vault = {
             let mut runtime = self
                 .runtime
                 .lock()
                 .expect("cloud sync status lock poisoned");
+            let vault = runtime
+                .vault
+                .clone()
+                .ok_or_else(|| anyhow!("Cloud sync is locked; enter a pairing code first"))?;
             runtime.syncing = true;
             runtime.last_error = None;
-        }
+            vault
+        };
 
         let result = self.run_sync(&vault).await;
         let mut runtime = self
@@ -323,15 +418,16 @@ impl CloudSyncManager {
     }
 
     fn set_unlocked(&self, bundle: PairingBundle, key: VaultKey) {
-        *self.vault.write().expect("cloud sync vault lock poisoned") = Some(UnlockedVault {
-            provider: bundle.provider,
-            vault_id: bundle.vault_id,
-            key: Arc::new(key),
-        });
         let mut runtime = self
             .runtime
             .lock()
             .expect("cloud sync status lock poisoned");
+        runtime.vault = Some(UnlockedVault {
+            provider: bundle.provider,
+            vault_id: bundle.vault_id,
+            key: Arc::new(key),
+        });
+        runtime.authorization = VaultAuthorization::default();
         runtime.last_success_at = None;
         runtime.last_error = None;
         runtime.conflicts = 0;
@@ -621,6 +717,39 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn queued_sync_rechecks_authorization_under_lock_after_same_vault_rejoin() {
+        let transport = Arc::new(MemoryTransport::default());
+        let (_dir, database) = database();
+        let manager = CloudSyncManager::with_transport(database, transport.clone());
+        let paired = create_test_vault(&manager).await;
+        let (old, _) = manager.authorized_status();
+        let gate = manager.sync_lock.lock().await;
+        let queued = manager.run_authorized(old, VaultCommand::Sync);
+        tokio::pin!(queued);
+        tokio::select! {
+            biased;
+            _ = &mut queued => panic!("sync bypassed the gate"),
+            _ = tokio::task::yield_now() => {}
+        }
+        manager.lock_vault();
+        manager.join_locked(&paired.pairing_code).unwrap();
+        drop(gate);
+        assert!(queued.await.is_err());
+        assert!(transport.envelopes.lock().await.is_empty());
+        assert!(!manager.with_current_authorization(old, || panic!("stale copy")));
+        assert!(manager
+            .run_authorized(old, VaultCommand::Lock)
+            .await
+            .is_err());
+        assert!(manager.status().unlocked);
+        assert!(manager.status().last_success_at.is_none());
+        assert!(manager
+            .run_authorized(manager.authorized_status().0, VaultCommand::Sync)
+            .await
+            .is_ok());
+    }
+
+    #[tokio::test]
     async fn pairing_codes_round_trip_and_reject_invalid_provider_config() {
         let (_dir, database) = database();
         let manager =
@@ -838,9 +967,10 @@ mod tests {
         };
         database.snippet_add(&mut snippet).unwrap();
         let vault = manager
+            .runtime
+            .lock()
+            .expect("cloud sync status lock poisoned")
             .vault
-            .read()
-            .expect("vault lock should not be poisoned")
             .clone()
             .unwrap();
 

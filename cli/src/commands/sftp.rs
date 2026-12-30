@@ -2,91 +2,57 @@ use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
 use anyhow::{anyhow, bail, Context, Result};
-use vibeshell_core::commands::sftp::{SftpEntry, SftpFileContent};
-use vibeshell_core::ipc::{IpcMessage, IpcSessionInfo};
+use vibeshell_core::ipc::IpcMessage;
+use vibeshell_core::services::sftp::{SftpEntry, SftpFileContent};
 use vibeshell_core::sftp::{DirectoryTransferMode, DirectoryTransferSummary, TransferProgress};
 
-use crate::ipc_support;
+use crate::ipc_support::FileSession;
 
 pub fn connect(server_name: Option<&str>, session_id: Option<&str>, args: &[String]) -> Result<()> {
-    let (sid, owns_session) = if let Some(existing_id) = session_id {
-        // Use existing session - don't create a new one
-        (existing_id.to_string(), false)
+    let target = session_id
+        .or(server_name)
+        .ok_or_else(|| anyhow!("Either server name or --session is required"))?;
+    let mut session = FileSession::open(target, session_id.is_some())?;
+    let home = init_sftp(&mut session)?;
+    let mut cwd = home.clone();
+    if args.is_empty() {
+        let display = server_name
+            .map(str::to_owned)
+            .unwrap_or_else(|| format!("session {}", session.id()));
+        run_repl(&display, &mut session, &home, &mut cwd)
     } else {
-        let name =
-            server_name.ok_or_else(|| anyhow!("Either server name or --session is required"))?;
-        if let Some(info) = find_reusable_session(name)? {
-            (info.id, false)
-        } else {
-            (create_session(name)?, true)
-        }
-    };
-
-    let result = (|| -> Result<()> {
-        let home = init_sftp(&sid)?;
-        let mut cwd = home.clone();
-        let display_name = if let Some(name) = server_name {
-            name.to_string()
-        } else {
-            format!("session {}", sid)
-        };
-
-        if args.is_empty() {
-            run_repl(&display_name, &sid, &home, &mut cwd)
-        } else {
-            run_direct_command(&sid, &home, &mut cwd, args)
-        }
-    })();
-
-    // Only kill session if we created it
-    if owns_session {
-        let _ = ipc_support::send(&IpcMessage::KillSession {
-            session_id: sid.clone(),
-        });
-    }
-
-    result
-}
-
-fn find_reusable_session(server_name: &str) -> Result<Option<IpcSessionInfo>> {
-    match ipc_support::send(&IpcMessage::ListSessions)? {
-        IpcMessage::SessionList { sessions } => Ok(sessions
-            .into_iter()
-            .filter(|info| info.server_name == server_name)
-            .filter(|info| info.state == "connected")
-            .min_by_key(|info| info.created_at)),
-        IpcMessage::Error { message } => bail!("Error listing sessions: {}", message),
-        _ => bail!("Unexpected response from background service"),
+        run_direct_command(&mut session, &home, &mut cwd, args)
     }
 }
 
-fn create_session(server_name: &str) -> Result<String> {
-    match ipc_support::send(&IpcMessage::CreateSession {
-        server_name: server_name.to_string(),
+fn init_sftp(session: &mut FileSession) -> Result<String> {
+    match session.send(&IpcMessage::SftpInit {
+        session_id: session.id().to_owned(),
     })? {
-        IpcMessage::SessionCreated { session_id } => Ok(session_id),
-        IpcMessage::Error { message } => {
-            bail!("Error connecting to server '{}': {}", server_name, message);
-        }
-        _ => bail!("Unexpected response from background service"),
-    }
-}
-
-fn init_sftp(session_id: &str) -> Result<String> {
-    match ipc_support::send(&IpcMessage::SftpInit {
-        session_id: session_id.to_string(),
-    })? {
-        IpcMessage::Ok => pwd(session_id),
+        IpcMessage::Ok => pwd(session),
         IpcMessage::Error { message } => bail!("Failed to initialize SFTP: {}", message),
         _ => bail!("Unexpected response from background service"),
     }
 }
 
-fn run_repl(server_name: &str, session_id: &str, home: &str, cwd: &mut String) -> Result<()> {
+fn sync_usage() -> &'static str {
+    if crate::GPUI_PROFILE.get().is_some() {
+        "sync <local-dir> [remote-dir]"
+    } else {
+        "sync <local-dir> [remote-dir] [--delete]"
+    }
+}
+
+fn run_repl(
+    server_name: &str,
+    session: &mut FileSession,
+    home: &str,
+    cwd: &mut String,
+) -> Result<()> {
     println!("Connected to '{}' via SFTP.", server_name);
     println!("Remote directory: {}", cwd);
     println!(
-        "Commands: pwd, ls [path], cd <path>, get <remote> [local], put <local> [remote], sync <local-dir> [remote-dir] [--delete], cat <path>, mkdir <path>, rm <path>, mv <old> <new>, help, quit"
+        "Commands: pwd, ls [path], cd <path>, get <remote> [local], put <local> [remote], {}, cat <path>, mkdir <path>, rm <path>, mv <old> <new>, help, quit", sync_usage()
     );
 
     let stdin = io::stdin();
@@ -119,7 +85,7 @@ fn run_repl(server_name: &str, session_id: &str, home: &str, cwd: &mut String) -
             break;
         }
 
-        if let Err(error) = run_direct_command(session_id, home, cwd, &parts) {
+        if let Err(error) = run_direct_command(session, home, cwd, &parts) {
             eprintln!("Error: {}", error);
         }
     }
@@ -128,7 +94,7 @@ fn run_repl(server_name: &str, session_id: &str, home: &str, cwd: &mut String) -
 }
 
 fn run_direct_command(
-    session_id: &str,
+    session: &mut FileSession,
     home: &str,
     cwd: &mut String,
     args: &[String],
@@ -150,14 +116,14 @@ fn run_direct_command(
         "ls" => {
             let target =
                 resolve_remote_arg(args.get(1).map(|v| v.as_str()).unwrap_or("."), home, cwd)?;
-            let entries = list_dir(session_id, &target, true)?;
+            let entries = list_dir(session, &target, true)?;
             print_entries(&entries);
             Ok(())
         }
         "cd" => {
             let target = required_arg(args, 1, "Usage: cd <path>")?;
             let target = resolve_remote_arg(target, home, cwd)?;
-            list_dir(session_id, &target, false)?;
+            list_dir(session, &target, false)?;
             *cwd = target;
             println!("{}", cwd);
             Ok(())
@@ -165,7 +131,7 @@ fn run_direct_command(
         "cat" => {
             let target = required_arg(args, 1, "Usage: cat <path>")?;
             let target = resolve_remote_arg(target, home, cwd)?;
-            let content = read_file(session_id, &target)?;
+            let content = read_file(session, &target)?;
             print!("{}", content.content);
             if !content.content.ends_with('\n') {
                 println!();
@@ -178,16 +144,16 @@ fn run_direct_command(
         "mkdir" => {
             let target = required_arg(args, 1, "Usage: mkdir <path>")?;
             let target = resolve_remote_arg(target, home, cwd)?;
-            expect_ok(ipc_support::send(&IpcMessage::SftpMkdir {
-                session_id: session_id.to_string(),
+            expect_ok(session.send(&IpcMessage::SftpMkdir {
+                session_id: session.id().to_owned(),
                 path: target.to_string(),
             })?)
         }
         "rm" => {
             let target = required_arg(args, 1, "Usage: rm <path>")?;
             let target = resolve_remote_arg(target, home, cwd)?;
-            expect_ok(ipc_support::send(&IpcMessage::SftpDelete {
-                session_id: session_id.to_string(),
+            expect_ok(session.send(&IpcMessage::SftpDelete {
+                session_id: session.id().to_owned(),
                 path: target.to_string(),
                 recursive: true,
             })?)
@@ -197,8 +163,8 @@ fn run_direct_command(
             let new_path = required_arg(args, 2, "Usage: mv <old> <new>")?;
             let old_path = resolve_remote_arg(old_path, home, cwd)?;
             let new_path = resolve_remote_arg(new_path, home, cwd)?;
-            expect_ok(ipc_support::send(&IpcMessage::SftpRename {
-                session_id: session_id.to_string(),
+            expect_ok(session.send(&IpcMessage::SftpRename {
+                session_id: session.id().to_owned(),
                 old_path: old_path.to_string(),
                 new_path: new_path.to_string(),
             })?)
@@ -208,7 +174,7 @@ fn run_direct_command(
             let remote = resolve_remote_arg(remote, home, cwd)?;
             let local_path = prepare_download_local_path(&remote, args.get(2).map(String::as_str))?;
             let local = local_path.to_string_lossy().to_string();
-            let progress = download_file(session_id, &remote, &local)?;
+            let progress = download_file(session, &remote, &local)?;
             println!(
                 "Downloaded {} -> {} ({} bytes)",
                 remote, local, progress.transferred_bytes
@@ -224,7 +190,7 @@ fn run_direct_command(
             let local_path = local_path.to_string_lossy().to_string();
             if Path::new(&local_path).is_dir() {
                 let summary = upload_directory(
-                    session_id,
+                    session,
                     &local_path,
                     &remote,
                     DirectoryTransferMode::Upload,
@@ -232,7 +198,7 @@ fn run_direct_command(
                 )?;
                 print_directory_summary(&summary);
             } else {
-                let progress = upload_file(session_id, &local_path, &remote)?;
+                let progress = upload_file(session, &local_path, &remote)?;
                 println!(
                     "Uploaded {} -> {} ({} bytes)",
                     local_path, remote, progress.transferred_bytes
@@ -241,7 +207,7 @@ fn run_direct_command(
             Ok(())
         }
         "sync" => {
-            let local = required_arg(args, 1, "Usage: sync <local-dir> [remote-dir] [--delete]")?;
+            let local = required_arg(args, 1, &format!("Usage: {}", sync_usage()))?;
             let local_path = prepare_upload_local_path(local)?;
             if !local_path.is_dir() {
                 bail!("Local sync path must be a directory: {}", local_path.display());
@@ -251,7 +217,7 @@ fn run_direct_command(
             let remote = resolve_remote_arg(&remote, home, cwd)?;
             let local_path = local_path.to_string_lossy().to_string();
             let summary = upload_directory(
-                session_id,
+                session,
                 &local_path,
                 &remote,
                 DirectoryTransferMode::Sync,
@@ -395,9 +361,9 @@ fn normalize_remote_path(path: &str) -> String {
     }
 }
 
-fn list_dir(session_id: &str, path: &str, preserve_cwd: bool) -> Result<Vec<SftpEntry>> {
-    match ipc_support::send(&IpcMessage::SftpListDir {
-        session_id: session_id.to_string(),
+fn list_dir(session: &mut FileSession, path: &str, preserve_cwd: bool) -> Result<Vec<SftpEntry>> {
+    match session.send(&IpcMessage::SftpListDir {
+        session_id: session.id().to_owned(),
         path: path.to_string(),
         preserve_cwd,
     })? {
@@ -407,9 +373,9 @@ fn list_dir(session_id: &str, path: &str, preserve_cwd: bool) -> Result<Vec<Sftp
     }
 }
 
-fn pwd(session_id: &str) -> Result<String> {
-    match ipc_support::send(&IpcMessage::SftpPwd {
-        session_id: session_id.to_string(),
+fn pwd(session: &mut FileSession) -> Result<String> {
+    match session.send(&IpcMessage::SftpPwd {
+        session_id: session.id().to_owned(),
     })? {
         IpcMessage::SftpPath { path } => Ok(path),
         IpcMessage::Error { message } => bail!("{}", message),
@@ -417,9 +383,9 @@ fn pwd(session_id: &str) -> Result<String> {
     }
 }
 
-fn read_file(session_id: &str, path: &str) -> Result<SftpFileContent> {
-    match ipc_support::send(&IpcMessage::SftpReadFile {
-        session_id: session_id.to_string(),
+fn read_file(session: &mut FileSession, path: &str) -> Result<SftpFileContent> {
+    match session.send(&IpcMessage::SftpReadFile {
+        session_id: session.id().to_owned(),
         path: path.to_string(),
         max_size: Some(1024 * 1024),
         as_binary: Some(false),
@@ -448,6 +414,9 @@ fn parse_directory_command_options(
     while index < args.len() {
         let value = &args[index];
         if value == "--delete" {
+            if crate::GPUI_PROFILE.get().is_some() {
+                bail!("Desktop sync keeps remote-only files. Omit --delete.");
+            }
             options.delete_extra = true;
         } else if value == "--no-gitignore" {
             options.respect_gitignore = Some(false);
@@ -477,9 +446,9 @@ fn parse_directory_command_options(
     Ok((remote, options))
 }
 
-fn download_file(session_id: &str, remote: &str, local: &str) -> Result<TransferProgress> {
-    match ipc_support::send(&IpcMessage::SftpDownloadFile {
-        session_id: session_id.to_string(),
+fn download_file(session: &mut FileSession, remote: &str, local: &str) -> Result<TransferProgress> {
+    match session.send(&IpcMessage::SftpDownloadFile {
+        session_id: session.id().to_owned(),
         remote_path: remote.to_string(),
         local_path: local.to_string(),
     })? {
@@ -489,9 +458,9 @@ fn download_file(session_id: &str, remote: &str, local: &str) -> Result<Transfer
     }
 }
 
-fn upload_file(session_id: &str, local: &str, remote: &str) -> Result<TransferProgress> {
-    match ipc_support::send(&IpcMessage::SftpUploadFile {
-        session_id: session_id.to_string(),
+fn upload_file(session: &mut FileSession, local: &str, remote: &str) -> Result<TransferProgress> {
+    match session.send(&IpcMessage::SftpUploadFile {
+        session_id: session.id().to_owned(),
         local_path: local.to_string(),
         remote_path: remote.to_string(),
     })? {
@@ -502,14 +471,14 @@ fn upload_file(session_id: &str, local: &str, remote: &str) -> Result<TransferPr
 }
 
 fn upload_directory(
-    session_id: &str,
+    session: &mut FileSession,
     local: &str,
     remote: &str,
     mode: DirectoryTransferMode,
     options: DirectoryCommandOptions,
 ) -> Result<DirectoryTransferSummary> {
-    match ipc_support::send(&IpcMessage::SftpUploadDirectory {
-        session_id: session_id.to_string(),
+    match session.send(&IpcMessage::SftpUploadDirectory {
+        session_id: session.id().to_owned(),
         local_path: local.to_string(),
         remote_path: remote.to_string(),
         mode,
@@ -637,7 +606,7 @@ fn print_help() {
     println!("cd <path>");
     println!("get <remote> [local]");
     println!("put <local-file-or-dir> [remote] [--exclude <pattern>] [--no-gitignore]");
-    println!("sync <local-dir> [remote-dir] [--delete] [--exclude <pattern>] [--no-gitignore]");
+    println!("{} [--exclude <pattern>] [--no-gitignore]", sync_usage());
     println!("cat <path>");
     println!("mkdir <path>");
     println!("rm <path>");

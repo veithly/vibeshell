@@ -1,6 +1,7 @@
 //! Explicit group-only picker → review → apply. No profile, credentials or
 //! network operation is opened by the importer.
 use super::*;
+use crate::i18n::tr;
 use crate::panels::Page;
 use std::sync::Arc;
 use vibeshell_native_core::profile_import::GroupImport;
@@ -163,12 +164,12 @@ impl State {
     ) -> gpui::Stateful<Div> {
         match &self.stage {
             Stage::Idle => pane,
-            Stage::Picking => pane.child("Choose a closed Tauri database copy."),
-            Stage::Applying => pane.child("Importing groups…"),
+            Stage::Picking => pane.child(tr(cx, "Choose a closed Tauri database copy.")),
+            Stage::Applying => pane.child(tr(cx, "Importing groups…")),
             Stage::Review(review) => {
                 let rows = review.rows();
                 let mut view = pane.child(format!("Review {} SSH groups", rows.len()))
-                    .child("Only names, parents and colors are copied. No profiles, credentials or existing groups are changed.")
+                    .child(tr(cx, "Only names, parents and colors are copied. No profiles, credentials or existing groups are changed."))
                     .child(row().flex_none()
                         .when(!rows.is_empty(), |r| r.child(button(cx, p, "Import reviewed groups", |this, w, cx| this.apply_group_import(w, cx))))
                         .child(button(cx, p, "Cancel group import", |this, _, _| {

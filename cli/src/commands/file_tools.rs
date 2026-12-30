@@ -5,12 +5,11 @@ use std::path::PathBuf;
 
 use anyhow::{anyhow, bail, Context, Result};
 use clap::Args;
-use vibeshell_core::commands::sftp::{SftpEntry, SftpFileContent};
-use vibeshell_core::ipc::{IpcMessage, IpcSessionInfo};
+use vibeshell_core::ipc::IpcMessage;
 use vibeshell_core::remote_tools::{build_remote_rg_command, RemoteSearchOptions};
+use vibeshell_core::services::sftp::{SftpEntry, SftpFileContent};
 
-use crate::ipc_support;
-use crate::session_alias;
+use crate::ipc_support::FileSession;
 
 #[derive(Args, Clone, Debug, Default)]
 pub struct ContentInputArgs {
@@ -70,8 +69,8 @@ pub fn get_content(
     path: &str,
     max_bytes: u64,
 ) -> Result<()> {
-    with_sftp_session(target, target_is_session, |session_id| {
-        let content = read_file(session_id, path, max_bytes)?;
+    with_sftp_session(target, target_is_session, |session| {
+        let content = read_file(session, path, max_bytes)?;
         print!("{}", content.content);
         if !content.content.ends_with('\n') {
             println!();
@@ -93,8 +92,8 @@ pub fn add_file(
     parents: bool,
 ) -> Result<()> {
     let content = content_input.resolve()?;
-    with_sftp_session(target, target_is_session, |session_id| {
-        add_remote_file(session_id, path, &content, overwrite, parents)?;
+    with_sftp_session(target, target_is_session, |session| {
+        add_remote_file(session, path, &content, overwrite, parents)?;
         println!("Added {} ({} bytes)", path, content.len());
         Ok(())
     })
@@ -114,13 +113,13 @@ pub fn edit_file(
         bail!("Use either a content source or --replace/--with, not both");
     }
 
-    with_sftp_session(target, target_is_session, |session_id| {
-        ensure_existing_file(session_id, path)?;
+    with_sftp_session(target, target_is_session, |session| {
+        ensure_existing_file(session, path)?;
 
         if replace_mode {
             let old_text = old_text.ok_or_else(|| anyhow!("Missing --replace <old-text>"))?;
             let new_text = new_text.ok_or_else(|| anyhow!("Missing --with <new-text>"))?;
-            let current = read_file(session_id, path, 10 * 1024 * 1024)?;
+            let current = read_file(session, path, 10 * 1024 * 1024)?;
             if current.truncated {
                 bail!(
                     "Refusing to edit truncated content from {} ({} bytes)",
@@ -131,13 +130,13 @@ pub fn edit_file(
 
             let (updated, replacements) =
                 replace_text(&current.content, old_text, new_text, replace_all)?;
-            write_file(session_id, path, &updated)?;
+            write_file(session, path, &updated)?;
             println!("Edited {} ({} replacement(s))", path, replacements);
             return Ok(());
         }
 
         let content = content_input.resolve()?;
-        write_file(session_id, path, &content)?;
+        write_file(session, path, &content)?;
         println!("Edited {} ({} bytes)", path, content.len());
         Ok(())
     })
@@ -155,109 +154,37 @@ pub fn rg(
     globs: Vec<String>,
     max_results: usize,
 ) -> Result<()> {
-    with_session(target, target_is_session, |session_id| {
-        let mut options = RemoteSearchOptions::new(pattern, path.unwrap_or("."));
-        options.ignore_case = ignore_case;
-        options.fixed_strings = fixed_strings;
-        options.hidden = hidden;
-        options.globs = globs;
-        options.max_results = max_results;
+    let mut session = FileSession::open(target, target_is_session)?;
+    let mut options = RemoteSearchOptions::new(pattern, path.unwrap_or("."));
+    options.ignore_case = ignore_case;
+    options.fixed_strings = fixed_strings;
+    options.hidden = hidden;
+    options.globs = globs;
+    options.max_results = max_results;
 
-        let command = build_remote_rg_command(&options);
-        let output = ipc_support::exec_isolated(session_id, &command)?;
-        print!("{}", output);
-        if !output.is_empty() && !output.ends_with('\n') {
-            println!();
-        }
-        std::io::stdout().flush()?;
-        Ok(())
-    })
-}
-
-struct SessionLease {
-    session_id: String,
-    owns_session: bool,
+    let command = build_remote_rg_command(&options);
+    let output = session.exec_isolated(&command)?;
+    print!("{}", output);
+    if !output.is_empty() && !output.ends_with('\n') {
+        println!();
+    }
+    std::io::stdout().flush()?;
+    Ok(())
 }
 
 fn with_sftp_session<T>(
     target: &str,
     target_is_session: bool,
-    action: impl FnOnce(&str) -> Result<T>,
+    action: impl FnOnce(&mut FileSession) -> Result<T>,
 ) -> Result<T> {
-    with_session(target, target_is_session, |session_id| {
-        init_sftp(session_id)?;
-        action(session_id)
-    })
+    let mut session = FileSession::open(target, target_is_session)?;
+    init_sftp(&mut session)?;
+    action(&mut session)
 }
 
-fn with_session<T>(
-    target: &str,
-    target_is_session: bool,
-    action: impl FnOnce(&str) -> Result<T>,
-) -> Result<T> {
-    let lease = acquire_session(target, target_is_session)?;
-    let result = action(&lease.session_id);
-
-    if lease.owns_session {
-        let _ = ipc_support::send(&IpcMessage::KillSession {
-            session_id: lease.session_id.clone(),
-        });
-        let _ = session_alias::remove_by_session_id(&lease.session_id);
-    }
-
-    result
-}
-
-fn acquire_session(target: &str, target_is_session: bool) -> Result<SessionLease> {
-    if target_is_session {
-        let session_id = session_alias::resolve(target).unwrap_or_else(|| target.to_string());
-        return Ok(SessionLease {
-            session_id,
-            owns_session: false,
-        });
-    }
-
-    if let Some(info) = find_reusable_session(target)? {
-        return Ok(SessionLease {
-            session_id: info.id,
-            owns_session: false,
-        });
-    }
-
-    let session_id = create_session(target)?;
-    Ok(SessionLease {
-        session_id,
-        owns_session: true,
-    })
-}
-
-fn find_reusable_session(server_name: &str) -> Result<Option<IpcSessionInfo>> {
-    match ipc_support::send(&IpcMessage::ListSessions)? {
-        IpcMessage::SessionList { sessions } => Ok(sessions
-            .into_iter()
-            .filter(|info| info.server_name == server_name)
-            .filter(|info| info.state == "connected")
-            .min_by_key(|info| info.created_at)),
-        IpcMessage::Error { message } => bail!("Error listing sessions: {}", message),
-        _ => bail!("Unexpected response from background service"),
-    }
-}
-
-fn create_session(server_name: &str) -> Result<String> {
-    match ipc_support::send(&IpcMessage::CreateSession {
-        server_name: server_name.to_string(),
-    })? {
-        IpcMessage::SessionCreated { session_id } => Ok(session_id),
-        IpcMessage::Error { message } => {
-            bail!("Error connecting to server '{}': {}", server_name, message);
-        }
-        _ => bail!("Unexpected response from background service"),
-    }
-}
-
-fn init_sftp(session_id: &str) -> Result<()> {
-    match ipc_support::send(&IpcMessage::SftpInit {
-        session_id: session_id.to_string(),
+fn init_sftp(session: &mut FileSession) -> Result<()> {
+    match session.send(&IpcMessage::SftpInit {
+        session_id: session.id().to_owned(),
     })? {
         IpcMessage::Ok => Ok(()),
         IpcMessage::Error { message } => bail!("Failed to initialize SFTP: {}", message),
@@ -265,9 +192,9 @@ fn init_sftp(session_id: &str) -> Result<()> {
     }
 }
 
-fn read_file(session_id: &str, path: &str, max_bytes: u64) -> Result<SftpFileContent> {
-    match ipc_support::send(&IpcMessage::SftpReadFile {
-        session_id: session_id.to_string(),
+fn read_file(session: &mut FileSession, path: &str, max_bytes: u64) -> Result<SftpFileContent> {
+    match session.send(&IpcMessage::SftpReadFile {
+        session_id: session.id().to_owned(),
         path: path.to_string(),
         max_size: Some(max_bytes),
         as_binary: Some(false),
@@ -278,9 +205,9 @@ fn read_file(session_id: &str, path: &str, max_bytes: u64) -> Result<SftpFileCon
     }
 }
 
-fn write_file(session_id: &str, path: &str, content: &str) -> Result<()> {
-    match ipc_support::send(&IpcMessage::SftpWriteFile {
-        session_id: session_id.to_string(),
+fn write_file(session: &mut FileSession, path: &str, content: &str) -> Result<()> {
+    match session.send(&IpcMessage::SftpWriteFile {
+        session_id: session.id().to_owned(),
         path: path.to_string(),
         content: content.to_string(),
     })? {
@@ -291,14 +218,14 @@ fn write_file(session_id: &str, path: &str, content: &str) -> Result<()> {
 }
 
 fn add_remote_file(
-    session_id: &str,
+    session: &mut FileSession,
     path: &str,
     content: &str,
     overwrite: bool,
     parents: bool,
 ) -> Result<()> {
-    match ipc_support::send(&IpcMessage::SftpAddFile {
-        session_id: session_id.to_string(),
+    match session.send(&IpcMessage::SftpAddFile {
+        session_id: session.id().to_owned(),
         path: path.to_string(),
         content: content.to_string(),
         overwrite,
@@ -310,9 +237,9 @@ fn add_remote_file(
     }
 }
 
-fn ensure_existing_file(session_id: &str, path: &str) -> Result<SftpEntry> {
-    match ipc_support::send(&IpcMessage::SftpStat {
-        session_id: session_id.to_string(),
+fn ensure_existing_file(session: &mut FileSession, path: &str) -> Result<SftpEntry> {
+    match session.send(&IpcMessage::SftpStat {
+        session_id: session.id().to_owned(),
         path: path.to_string(),
     })? {
         IpcMessage::SftpStatResult { entry } if entry.is_directory => {

@@ -1,6 +1,8 @@
-//! Standalone, main-window document tabs. They share the tab rail and
-//! keyboard navigation with sessions, not their transports or snapshot.
+//! File pages share the workspace layout and tab rail. Their editors, draft
+//! state and SFTP queues move together, independently of terminal ownership.
 mod draft;
+mod handoff;
+pub(super) use handoff::Reservation;
 mod io;
 mod kind;
 #[cfg(any(target_os = "macos", all(windows, feature = "windows-pdf")))]
@@ -8,6 +10,10 @@ pub(super) mod pdf_worker;
 mod preview;
 mod recovery;
 mod remote;
+mod restore;
+pub(crate) use restore::{Bookmark, RestoredFiles};
+pub(crate) const MAX_FILES: usize = io::MAX_TABS;
+use crate::i18n::tr;
 pub(crate) use kind::FileKind;
 use remote::{Remote, SaveOutcome};
 
@@ -23,25 +29,35 @@ use std::{
     sync::Arc,
 };
 
-use crate::{
-    Workspace, button, icon, launcher::tool, layout::PageId, terminal::Preferences, theme::Palette,
-};
+use crate::{Workspace, button, layout::PageId, terminal::Preferences, theme::Palette};
 use gpui::{
-    App, Context, Div, Entity, MouseButton, PathPromptOptions, Role, Stateful, Window, div,
-    prelude::*, px,
+    App, Context, Div, Entity, PathPromptOptions, Window, WindowHandle, div, prelude::*, px,
 };
 use gpui_base::input::{EditorState, InputEvent, InputState};
 
 #[derive(Default)]
 pub(super) struct Documents {
     tabs: Vec<Document>,
+    bookmarks: std::collections::BTreeMap<PageId, restore::Bookmark>,
     opening: bool,
+    #[cfg(target_os = "macos")]
+    player: Option<preview::movie::Player>,
+    #[cfg(target_os = "macos")]
+    movie_read: Option<remote::PendingMovie>,
     shelf: recovery::Shelf,
-    launch_paths: Vec<PathBuf>,
+    pending_opens: PendingOpens,
+    // Main window only. These are existing editors, never requests to read disk.
+    pending_selections: Vec<FileSelection>,
     next_check: u64,
 }
 
-struct Document {
+struct FileSelection {
+    path: PathBuf,
+    focus: bool,
+}
+
+pub(super) struct Document {
+    bindings: Vec<gpui::Subscription>,
     id: PageId,
     path: PathBuf,
     remote: Option<Remote>,
@@ -56,6 +72,8 @@ struct Document {
     filter: Option<Entity<InputState>>,
     dirty: bool,
     saving: bool,
+    pending_growth: usize,
+    detached_charge: Option<std::rc::Rc<std::cell::Cell<usize>>>,
     discard: bool,
     error: Option<String>,
 }
@@ -72,6 +90,7 @@ impl Document {
 
     fn retained(&self) -> usize {
         self.original.len()
+            + self.pending_growth
             + self.preview.memory()
             + self.remote_attempt.as_ref().map_or(0, |a| a.bytes.len())
     }
@@ -106,9 +125,48 @@ impl Document {
     }
 }
 
+#[derive(Default)]
+struct PendingOpens {
+    paths: Vec<PathBuf>,
+    // Each FIFO index appears once. Picking a queued path renews its
+    // selection without moving the file or consuming another slot.
+    selection_order: Vec<usize>,
+}
+
+impl PendingOpens {
+    fn enqueue(&mut self, path: PathBuf) -> Option<usize> {
+        if let Some(index) = self.paths.iter().position(|p| p == &path) {
+            return Some(index);
+        }
+        let index = self.paths.len();
+        if index == io::MAX_TABS {
+            return None;
+        }
+        self.paths.push(path);
+        self.selection_order.push(index);
+        Some(index)
+    }
+
+    fn confirm_picker(&mut self, paths: Vec<PathBuf>) {
+        let mut picked = Vec::new();
+        for path in paths {
+            if let Some(index) = self.enqueue(path)
+                && !picked.contains(&index)
+            {
+                picked.push(index);
+            }
+        }
+        self.selection_order.retain(|i| !picked.contains(i));
+        self.selection_order.extend(picked);
+    }
+}
+
 impl Documents {
     pub(super) fn ids(&self) -> impl Iterator<Item = PageId> + '_ {
-        self.tabs.iter().map(|tab| tab.id)
+        self.tabs
+            .iter()
+            .map(|tab| tab.id)
+            .chain(self.bookmarks.keys().copied())
     }
 
     pub(super) fn pending(&self) -> Option<PageId> {
@@ -125,23 +183,50 @@ impl Documents {
 
 impl Workspace {
     pub(super) fn page_ids(&self) -> impl Iterator<Item = PageId> + '_ {
-        self.tabs
-            .iter()
-            .map(|tab| tab.id)
-            .chain(self.documents.ids())
+        self.page_order.iter().copied()
     }
 
     pub(super) fn allocate_page(&mut self) -> PageId {
         let mut id = self.next_id;
-        while self.page_ids().any(|existing| existing == id) || self.detached.contains_key(&id) {
+        while self.page_ids().any(|existing| existing == id)
+            || self.detached.contains_key(&id)
+            || self
+                .opening_windows
+                .values()
+                .any(|w| w.tabs.iter().any(|t| t.id == id))
+        {
             id = id.wrapping_add(1);
         }
         self.next_id = id.wrapping_add(1);
         id
     }
 
+    /// Only a real local document can inherit a previously selected terminal.
+    /// Pending restore bookmarks and stale remote files must stay unbound.
+    pub(super) fn document_terminal(&self, id: PageId, cx: &App) -> Option<gpui::EntityId> {
+        let doc = self.documents.tabs.iter().find(|d| d.id == id)?;
+        let Some(remote) = &doc.remote else {
+            return self.last_terminal;
+        };
+        self.tabs.iter().find_map(|tab| {
+            let session = tab.session.read(cx);
+            (!session.ended && session.connected.as_ref() == Some(&remote.id)
+                && matches!(&session.target, vibeshell_native_core::Target::Saved(profile) if profile == &remote.profile))
+                .then(|| tab.session.entity_id())
+        })
+    }
+
     pub(super) fn has_active_document(&self) -> bool {
         self.documents.ids().any(|id| Some(id) == self.active)
+    }
+
+    pub(super) fn can_save_active(&self) -> bool {
+        self.documents.tabs.iter().any(|d| {
+            Some(d.id) == self.active
+                && !d.preview.read_only()
+                && !d.saving
+                && d.remote_attempt.is_none()
+        })
     }
 
     pub(super) fn active_editor(&self) -> Option<&Entity<EditorState>> {
@@ -159,8 +244,7 @@ impl Workspace {
         }
     }
 
-    /// Explicit cold-start paths only. Never run a command, handle a URL,
-    /// or consume file associations from another running instance.
+    /// argv supplies literal paths, never shell commands or URLs.
     pub(super) fn queue_documents(
         &mut self,
         cwd: &Path,
@@ -168,88 +252,166 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.owner.is_some() {
-            return;
-        }
-        self.documents.launch_paths = args
+        let paths = args
             .into_iter()
             .filter(|arg| {
                 let text = arg.to_string_lossy();
                 !text.is_empty() && !text.starts_with('-') && !text.contains("://")
             })
-            .map(|arg| cwd.join(arg))
-            .collect();
-        self.open_launch_documents(window, cx);
+            .map(|arg| cwd.join(arg));
+        self.queue_local_paths(paths, window, cx);
     }
 
-    pub(super) fn open_launch_documents(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        // Restore first, so saved session IDs never collide with document IDs.
-        if self.dialog.is_none() && !self.documents.launch_paths.is_empty() {
-            let paths = std::mem::take(&mut self.documents.launch_paths);
-            self.load_documents(Some(paths), window, cx);
-        }
-    }
-
-    pub(super) fn pick_documents(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.load_documents(None, window, cx);
-    }
-
-    fn load_documents(
+    pub(super) fn queue_local_paths(
         &mut self,
-        paths: Option<Vec<PathBuf>>,
+        paths: impl IntoIterator<Item = PathBuf>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.owner.is_some() || self.dialog.is_some() || self.documents.opening {
+        if self.owner.is_some() {
+            return;
+        }
+        for path in paths {
+            if self.documents.pending_opens.enqueue(path).is_none() {
+                break;
+            }
+        }
+        self.open_launch_documents(window, cx);
+    }
+
+    pub(super) fn file_review_active(&self, cx: &App) -> bool {
+        self.dialog.is_some()
+            || self.current().is_some_and(|tab| {
+                let session = tab.read(cx);
+                session.challenge.is_some() || session.panels.read(cx).has_agent_link()
+            })
+            || self
+                .documents
+                .tabs
+                .iter()
+                .any(|d| Some(d.id) == self.active && (d.discard || d.confirm_remote.is_some()))
+    }
+
+    fn local_open_blocked(&self, cx: &App) -> bool {
+        self.documents.opening
+            || self.opening.is_some()
+            || !self.opening_windows.is_empty()
+            || self.file_review_active(cx)
+    }
+
+    fn active_child_review(&self, cx: &App) -> bool {
+        let active = cx.active_window();
+        self.detached_windows
+            .values()
+            .filter_map(|w| w.upgrade())
+            .any(|child| {
+                let s = child.read(cx);
+                Some(s.window_handle) == active && s.file_review_active(cx)
+            })
+    }
+
+    fn local_page(&self, path: &Path) -> Option<PageId> {
+        self.documents
+            .tabs
+            .iter()
+            .find(|t| t.remote.is_none() && t.path == path)
+            .map(|t| t.id)
+    }
+
+    fn next_file_selection(&self, cx: &App) -> Option<(usize, WindowHandle<Self>, PageId)> {
+        if self.documents.pending_selections.is_empty()
+            || self.local_open_blocked(cx)
+            || self.active_child_review(cx)
+        {
+            return None;
+        }
+        self.documents
+            .pending_selections
+            .iter()
+            .enumerate()
+            .find_map(|(index, request)| {
+                let (target, id) = self
+                    .windows(cx)
+                    .find_map(|s| s.local_page(&request.path).map(|id| (s, id)))?;
+                if target.local_open_blocked(cx) {
+                    return None;
+                }
+                Some((index, target.window_handle.downcast::<Self>()?, id))
+            })
+    }
+
+    fn resume_file_selections(&self, cx: &mut Context<Self>) {
+        // During render these reads subscribe the main window to the target
+        // and the active review. A dismissal or a Return wakes it without a
+        // timer, another disk read, or a redraw loop while the child is busy.
+        if self.next_file_selection(cx).is_none() {
+            return;
+        }
+        let Some(main) = self.window_handle.downcast::<Self>() else {
+            return;
+        };
+        cx.defer(move |cx| {
+            // Re-resolve after deferral. activate() notifies the main workspace,
+            // so release its borrow after claiming each request exactly once.
+            while let Ok(Some((target, id, focus))) = main.update(cx, |s, _, cx| {
+                let (index, target, id) = s.next_file_selection(cx)?;
+                let request = s.documents.pending_selections.remove(index);
+                Some((target, id, request.focus))
+            }) {
+                let _ = target.update(cx, |s, w, cx| {
+                    s.activate(id, w, cx);
+                    if focus && !w.is_window_active() {
+                        w.activate_window();
+                    }
+                });
+            }
+        });
+    }
+
+    pub(super) fn open_launch_documents(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // Restoration and first-frame transfers settle the page IDs and
+        // reservations. Never take a batch while the shared loader is busy.
+        if self.documents.pending_opens.paths.is_empty() {
+            self.resume_file_selections(cx);
+            return;
+        }
+        if self.local_open_blocked(cx) {
             return;
         }
         self.cancel_gesture(cx);
         self.documents.opening = true;
-        let picker = paths.is_none().then(|| {
-            cx.prompt_for_paths(PathPromptOptions {
-                files: true,
-                directories: false,
-                multiple: true,
-                prompt: Some("Open files".into()),
-            })
-        });
-        cx.spawn_in(window, async move |this, cx| {
-            let selection = if let Some(picker) = picker {
-                match picker.await {
-                    Ok(Ok(selected)) => Ok(selected),
-                    _ => Err("The system file picker is unavailable."),
-                }
-            } else {
-                Ok(paths)
-            };
-            let result = match selection {
-                Ok(Some(paths)) => {
-                    let Ok((open, used)) = this.read_with(cx, |s, _| {
-                        let tabs = &s.documents.tabs;
-                        (
-                            tabs.iter()
-                                .filter(|t| t.remote.is_none())
-                                .map(|t| t.path.clone())
-                                .collect(),
-                            tabs.iter().map(Document::retained).sum(),
-                        )
-                    }) else {
-                        return;
-                    };
-                    Ok(Some(
-                        cx.background_spawn(async move { io::load(paths, open, used) })
-                            .await,
-                    ))
-                }
-                Ok(None) => Ok(None),
-                Err(error) => Err(error),
-            };
-            let _ = this.update_in(cx, |this, window, cx| {
-                this.documents.opening = false;
-                match result {
-                    Ok(Some(batch)) => this.open_documents(batch, window, cx),
-                    Ok(None) => (),
-                    Err(error) => this.notice = Some(error.into()),
+        let pending = std::mem::take(&mut self.documents.pending_opens);
+        let open = self
+            .documents
+            .tabs
+            .iter()
+            .filter(|t| t.remote.is_none())
+            .map(|t| t.path.clone())
+            .chain(
+                self.reservations()
+                    .filter_map(|r| r.local_path().map(Path::to_owned)),
+            )
+            .collect();
+        let used = self.document_bytes();
+        let zh = crate::i18n::chinese(cx);
+        cx.spawn_in(window, async move |weak, cx| {
+            let (pending, batch) = cx
+                .background_spawn(async move {
+                    let batch = io::read_batch(pending.paths.clone(), open, used, false, zh);
+                    (pending, batch)
+                })
+                .await;
+            let _ = weak.update_in(cx, |s, window, cx| {
+                s.documents.opening = false;
+                if s.local_open_blocked(cx) {
+                    // A review started during I/O. Do not change the layout,
+                    // replace its notice, or retain decoded bytes behind it.
+                    // Only OS/launch paths can arrive while the loader is busy.
+                    let later = std::mem::replace(&mut s.documents.pending_opens, pending);
+                    s.queue_local_paths(later.paths, window, cx);
+                } else {
+                    s.open_documents(batch, pending.selection_order, window, cx);
+                    s.open_launch_documents(window, cx);
                 }
                 cx.notify();
             });
@@ -257,41 +419,138 @@ impl Workspace {
         .detach();
     }
 
-    fn open_documents(&mut self, batch: io::Batch, window: &mut Window, cx: &mut Context<Self>) {
-        let mut selected = None;
-        for (path, text) in batch.files {
-            if let Some(tab) = self
-                .documents
-                .tabs
-                .iter()
-                .find(|t| t.remote.is_none() && t.path == path)
+    pub(super) fn pick_documents(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.local_open_blocked(cx) {
+            return;
+        }
+        if self.owner.is_some() {
+            // A menu invoked in a child still belongs to its main workspace.
+            // Never use the child as a fallback if the parent has closed.
+            if let Some(parent) = self.parent_workspace().and_then(|p| p.upgrade())
+                && let Some(main) = parent.read(cx).window_handle.downcast::<Workspace>()
             {
-                selected = Some(tab.id);
+                cx.defer(move |cx| {
+                    let _ = main.update(cx, |s, w, cx| {
+                        if s.owner.is_none() && !s.local_open_blocked(cx) {
+                            w.activate_window();
+                            s.pick_documents(w, cx);
+                        }
+                    });
+                });
+            }
+            return;
+        }
+        self.cancel_gesture(cx);
+        self.documents.opening = true;
+        let picker = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: true,
+            prompt: Some(tr(cx, "Open files").into()),
+        });
+        cx.spawn_in(window, async move |weak, cx| {
+            let selection = picker.await;
+            let _ = weak.update_in(cx, |s, window, cx| {
+                s.documents.opening = false;
+                let paths = match selection {
+                    Ok(Ok(selected)) => selected.unwrap_or_default(),
+                    _ => {
+                        s.notice = Some(tr(cx, "The system file picker is unavailable.").into());
+                        Vec::new()
+                    }
+                };
+                s.documents.pending_opens.confirm_picker(paths);
+                // Cancellation must also release OS requests queued meanwhile.
+                s.open_launch_documents(window, cx);
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    fn open_documents(
+        &mut self,
+        batch: io::Batch,
+        selection_order: Vec<usize>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        enum Target {
+            Main(PageId),
+            Detached(PathBuf),
+        }
+
+        // Install pages in arrival order. Failed reads and editors closed
+        // during I/O leave empty slots, never a shifted selection.
+        let mut targets: Vec<_> = selection_order.iter().map(|_| None).collect();
+        for (path, text, index) in batch.files {
+            if let Some(id) = self.local_page(&path) {
+                targets[index] = Some(Target::Main(id));
                 continue;
             }
-            // A duplicate may have closed during asynchronous loading.
+            if self.reservations().any(|r| r.local_path() == Some(&path)) {
+                targets[index] = Some(Target::Detached(path));
+                continue;
+            }
             let Some(loaded) = text else { continue };
             // Other tabs can grow while a background decoder is running.
-            let used: usize = self.documents.tabs.iter().map(Document::retained).sum();
-            if self.documents.tabs.len() >= io::MAX_TABS
+            let used = self.document_bytes();
+            if self.document_count() >= io::MAX_TABS
                 || used + loaded.text.len() + loaded.preview.memory() > io::BATCH_LIMIT
             {
                 self.notice = Some("Close some files before opening another document.".into());
                 break;
             }
             let id = self.insert_document(path, loaded, None, window, cx);
-            selected = Some(id);
+            targets[index] = Some(Target::Main(id));
         }
-        // Do not move focus out of a dialog that opened during a long read.
-        if self.dialog.is_none()
-            && let Some(id) = selected
+        let mut selected = None;
+        let mut focus_child = None;
+        for target in selection_order
+            .into_iter()
+            .filter_map(|i| targets[i].take())
         {
+            match target {
+                Target::Main(id) => {
+                    selected = Some(id);
+                    focus_child = None;
+                }
+                Target::Detached(path) => focus_child = Some(path),
+            }
+        }
+        // A mixed batch still needs a selection in the main window even
+        // when the last request is for a document in a detached split.
+        if let Some(id) = selected {
+            // A waiting editor may already have returned. In that case this
+            // newer selection supersedes it in the same window, not elsewhere.
+            let tabs = &self.documents.tabs;
+            self.documents.pending_selections.retain(|request| {
+                !tabs
+                    .iter()
+                    .any(|t| t.remote.is_none() && t.path == request.path)
+            });
             self.activate(id, window, cx);
+        }
+        if selected.is_some() || focus_child.is_some() {
+            // A later batch owns foreground activation. Older requests may
+            // still select their editors when their windows become ready.
+            for request in &mut self.documents.pending_selections {
+                request.focus = false;
+            }
+        }
+        if let Some(path) = focus_child {
+            self.notice = Some(tr(cx, "This file is open in a separate window.").into());
+            let pending = &mut self.documents.pending_selections;
+            pending.retain(|request| request.path != path);
+            pending.push(FileSelection { path, focus: true });
+        } else if selected.is_some() && !window.is_window_active() && !self.active_child_review(cx)
+        {
+            window.activate_window();
         }
         if batch.error.is_some() {
             self.notice = batch.error;
         }
-        cx.notify();
     }
 
     fn insert_document(
@@ -302,12 +561,28 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> PageId {
+        let id = self.allocate_page();
+        self.install_document(id, path, loaded, remote, window, cx);
+        self.insert_new_page(id);
+        self.groups.push(crate::workspace::single(id));
+        self.changed(cx);
+        id
+    }
+
+    fn install_document(
+        &mut self,
+        id: PageId,
+        path: PathBuf,
+        loaded: preview::Loaded,
+        remote: Option<Remote>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let preview::Loaded {
             text: original,
             preview,
         } = loaded;
         let wrap = cx.global::<Preferences>().wrap;
-        let id = self.allocate_page();
         let editor = cx.new(|cx| {
             EditorState::new(window, cx)
                 .default_value(original.clone())
@@ -316,19 +591,11 @@ impl Workspace {
                 .folding(false)
                 .autocorrect(false)
         });
-        cx.subscribe(&editor, move |this, editor, event: &InputEvent, cx| {
-            if matches!(event, InputEvent::Change)
-                && let Some(doc) = this.documents.tabs.iter_mut().find(|d| d.id == id)
-                && !doc.preview.is_binary()
-            {
-                doc.dirty = editor.read(cx).value().as_ref() != doc.original;
-                doc.discard = false;
-                doc.confirm_remote = None;
-                cx.notify();
-            }
-        })
-        .detach();
-        self.documents.tabs.push(Document {
+        if matches!(preview, preview::Preview::TextPrefix) {
+            editor.update(cx, |state, cx| state.set_readonly(true, cx));
+        }
+        let mut doc = Document {
+            bindings: Vec::new(),
             id,
             path,
             remote,
@@ -341,21 +608,34 @@ impl Workspace {
             editor,
             dirty: false,
             saving: false,
+            pending_growth: 0,
+            detached_charge: None,
             discard: false,
             error: None,
-        });
-        id
+        };
+        doc.bind(self, cx);
+        self.documents.tabs.push(doc);
     }
 
     pub(super) fn save_document(&mut self, cx: &mut Context<Self>) {
         self.save_reviewed(None, cx)
     }
 
+    fn retained_across_windows(&self, cx: &App) -> usize {
+        self.parent_workspace()
+            .and_then(|owner| owner.upgrade())
+            .map_or_else(
+                || self.document_bytes(),
+                |owner| owner.read(cx).document_bytes(),
+            )
+    }
+
     fn save_reviewed(&mut self, confirmed: Option<Review>, cx: &mut Context<Self>) {
         if self.dialog.is_some() {
             return;
         }
-        let held: usize = self.documents.tabs.iter().map(Document::retained).sum();
+        // A detached editor still consumes the main workspace's file budget.
+        let held = self.retained_across_windows(cx);
         let Some(tab) = self
             .documents
             .tabs
@@ -364,7 +644,7 @@ impl Workspace {
         else {
             return;
         };
-        if tab.preview.is_binary() || tab.saving {
+        if tab.preview.read_only() || tab.saving {
             return;
         }
         if tab.remote_attempt.is_some() {
@@ -387,12 +667,19 @@ impl Workspace {
         }
         tab.confirm_remote = None;
         let remote = tab.remote.clone();
-        if remote.is_some()
-            && (edited.len() > crate::panels::paths::MAX_EDIT_BYTES
-                || held + edited.len() > io::BATCH_LIMIT)
-        {
+        // A remote attempt must retain both versions until verification.
+        let growth = if remote.is_some() {
+            edited.len()
+        } else {
+            edited.len().saturating_sub(tab.original.len())
+        };
+        if edited.len() > crate::panels::paths::MAX_EDIT_BYTES || held + growth > io::BATCH_LIMIT {
             tab.error = Some(
-                "Cannot hold this save for verification (1 MiB per attempt, 32 MiB total).".into(),
+                tr(
+                    cx,
+                    "Save limit: 4 MiB per file and 96 MiB across all windows.",
+                )
+                .into(),
             );
             cx.notify();
             return;
@@ -402,6 +689,10 @@ impl Workspace {
             bytes: edited.clone(),
             checking: None,
         });
+        if remote.is_none() {
+            tab.pending_growth = growth;
+        }
+        tab.update_charge();
         tab.saving = true;
         tab.observation = None;
         tab.error = None;
@@ -434,6 +725,7 @@ impl Workspace {
             let _ = this.update(cx, |this, cx| {
                 if let Some(doc) = this.documents.tabs.iter_mut().find(|d| d.id == id) {
                     doc.saving = false;
+                    doc.pending_growth = 0;
                     if !matches!(&result, Ok(SaveOutcome::Unconfirmed(_))) {
                         doc.remote_attempt = None;
                     }
@@ -457,6 +749,7 @@ impl Workspace {
                             doc.error = Some(message)
                         }
                     }
+                    doc.update_charge();
                     cx.notify();
                 }
             });
@@ -472,10 +765,26 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.documents.bookmarks.remove(&id).is_some() {
+            #[cfg(target_os = "macos")]
+            if self
+                .documents
+                .movie_read
+                .as_ref()
+                .is_some_and(|job| job.bookmark == Some(id))
+            {
+                self.documents.cancel_movie();
+            }
+            self.remove_file_page(id, window, cx);
+            return;
+        }
         let Some(index) = self.documents.tabs.iter().position(|d| d.id == id) else {
             return;
         };
         let tab = &mut self.documents.tabs[index];
+        if self.owner.is_some() || self.opening == Some(id) {
+            return;
+        }
         if tab.saving {
             self.notice = Some("Wait for the document to finish saving.".into());
             cx.notify();
@@ -490,104 +799,87 @@ impl Workspace {
             self.activate(id, window, cx);
             return;
         }
+        if tab.remote.is_none() {
+            self.documents
+                .pending_selections
+                .retain(|request| request.path != tab.path);
+        }
+        #[cfg(target_os = "macos")]
+        if self.active == Some(id) {
+            self.stop_movie();
+        }
         self.documents
             .tabs
             .remove(index)
             .preview
             .release(window, cx);
+        self.remove_file_page(id, window, cx);
+    }
+
+    fn remove_file_page(&mut self, id: PageId, window: &mut Window, cx: &mut Context<Self>) {
+        self.page_order.retain(|page| *page != id);
+        let sibling = self.remove_from_group(id);
         if self.active == Some(id) {
-            self.active = self
-                .documents
-                .tabs
-                .get(index)
-                .or(self.documents.tabs.last())
-                .map(|d| d.id)
-                .or_else(|| self.tabs.last().map(|t| t.id));
+            self.active = sibling.or_else(|| self.page_order.last().copied());
             self.reveal_active();
             self.refocus(window, cx);
         }
-        cx.notify();
+        self.changed(cx);
     }
 
-    pub(super) fn document_tab(&self, id: PageId, p: Palette, cx: &Context<Self>) -> Stateful<Div> {
-        let doc = self
-            .documents
-            .tabs
-            .iter()
-            .find(|d| d.id == id)
-            .expect("tab from document list");
-        let title = if let Some(remote) = &doc.remote {
-            format!(
-                "{} · {}",
-                remote.title,
-                remote.path.rsplit('/').next().unwrap_or_default()
-            )
+    pub(super) fn document_label(&self, id: PageId) -> (String, bool) {
+        let doc = self.documents.tabs.iter().find(|d| d.id == id);
+        let title = if let Some(bookmark) = self.documents.bookmarks.get(&id) {
+            bookmark.title()
+        } else if let Some(remote) = doc.and_then(|d| d.remote.as_ref()) {
+            remote
+                .path
+                .rsplit('/')
+                .next()
+                .unwrap_or_default()
+                .to_string()
         } else {
-            doc.path
+            doc.expect("tab from document list")
+                .path
                 .file_name()
                 .unwrap_or_default()
                 .to_string_lossy()
                 .into_owned()
         };
-        div()
-            .id(("document-tab", id))
-            .debug_selector(move || format!("document-tab-{id}"))
-            .role(Role::Tab)
-            .aria_label(title.clone())
-            .h(px(36.))
-            .rounded(px(12.))
-            .border_1()
-            .border_color(gpui::transparent_black())
-            .flex()
-            .flex_none()
-            .items_center()
-            .gap(px(6.))
-            .px(px(8.))
-            .cursor_pointer()
-            .when(self.active == Some(id), |d| {
-                d.bg(p.bg).border_color(p.bg_hl).shadow_sm()
-            })
-            .hover(move |d| d.bg(p.bg_hl))
-            .child(icon::icon(icon::DOCUMENT, 15., p.fg_dark))
-            .child(div().w(px(112.)).truncate().child(title))
-            .when(doc.dirty || doc.remote_attempt.is_some(), |d| {
-                d.child(div().size(px(7.)).rounded_full().bg(p.accent))
-            })
-            .on_click(cx.listener(move |s, _, w, cx| s.activate(id, w, cx)))
-            .child(
-                tool("Close file", icon::CLOSE, p)
-                    .size(px(20.))
-                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                    .on_click(cx.listener(move |s, _, w, cx| {
-                        cx.stop_propagation();
-                        s.close_document(id, false, w, cx);
-                    })),
-            )
+        (
+            title,
+            doc.is_some_and(|d| d.dirty || d.remote_attempt.is_some()),
+        )
     }
 
-    pub(super) fn document_view(&self, p: Palette, cx: &Context<Self>) -> Option<Div> {
-        let doc = self
-            .documents
-            .tabs
-            .iter()
-            .find(|d| Some(d.id) == self.active)?;
-        let id = doc.id;
-        let mut header = div().flex().items_center().gap_2().p_2().flex_none().child(
-            div().flex_1().min_w_0().truncate().child(
-                doc.remote
-                    .as_ref()
-                    .map(Remote::label)
-                    .unwrap_or_else(|| doc.path.display().to_string()),
-            ),
-        );
+    pub(super) fn document_view(&self, id: PageId, p: Palette, cx: &Context<Self>) -> Option<Div> {
+        if let Some(bookmark) = self.documents.bookmarks.get(&id) {
+            return Some(self.bookmark_view(id, bookmark, p, cx));
+        }
+        let doc = self.documents.tabs.iter().find(|d| d.id == id)?;
+        let mut header = div()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap_2()
+            .p_2()
+            .flex_none()
+            .child(
+                div().flex_1().min_w_0().truncate().child(
+                    doc.remote
+                        .as_ref()
+                        .map(Remote::label)
+                        .unwrap_or_else(|| doc.path.display().to_string()),
+                ),
+            );
         if doc.saving {
-            header = header.child("Saving…");
+            header = header.child(tr(cx, "Saving…"));
         } else if doc.needs_attention() {
             if doc.discard {
                 header = header
                     .when(doc.dirty && draft::root(cx).is_some(), |h| {
                         h.child(
-                            button("Keep draft & close", p, false)
+                            button(cx, "Keep draft & close", p, false)
                                 .debug_selector(|| "keep-draft".into())
                                 .on_click(cx.listener(move |s, _, w, cx| {
                                     if s.active == Some(id) {
@@ -603,6 +895,7 @@ impl Workspace {
                     })
                     .child(
                         button(
+                            cx,
                             if doc.remote_attempt.is_some() {
                                 "Close without checking"
                             } else {
@@ -618,7 +911,7 @@ impl Workspace {
                         ),
                     )
                     .child(
-                        button("Keep editing", p, false)
+                        button(cx, "Keep editing", p, false)
                             .debug_selector(|| "keep-editing-document".into())
                             .on_click(cx.listener(move |s, _, w, cx| {
                                 if let Some(d) = s.documents.tabs.iter_mut().find(|d| d.id == id) {
@@ -631,11 +924,16 @@ impl Workspace {
             }
             if let Some(attempt) = &doc.remote_attempt {
                 if !doc.discard {
-                    header = if attempt.checking.is_some() {
-                        header.child("Checking remote file…")
+                    header = if self.owner.is_some() {
+                        header.child(tr(
+                            cx,
+                            "Return the file to the main window to check the remote save.",
+                        ))
+                    } else if attempt.checking.is_some() {
+                        header.child(tr(cx, "Checking remote file…"))
                     } else {
                         header.child(
-                            button("Check remote file", p, true)
+                            button(cx, "Check remote file", p, true)
                                 .debug_selector(|| "check-remote-document".into())
                                 .on_click(cx.listener(move |s, _, w, cx| {
                                     if s.active == Some(id) {
@@ -651,6 +949,7 @@ impl Workspace {
                 header = header
                     .child(
                         button(
+                            cx,
                             if direct {
                                 "Overwrite in place"
                             } else {
@@ -675,7 +974,7 @@ impl Workspace {
                         })),
                     )
                     .child(
-                        button("Cancel", p, false)
+                        button(cx, "Cancel", p, false)
                             .debug_selector(|| "cancel-remote-save".into())
                             .on_click(cx.listener(move |s, _, _, cx| {
                                 if let Some(doc) = s.documents.tabs.iter_mut().find(|t| t.id == id)
@@ -687,24 +986,27 @@ impl Workspace {
                     );
             } else {
                 header = header.child(
-                    button("Save", p, true)
+                    button(cx, "Save", p, true)
                         .debug_selector(|| "save-document".into())
-                        .on_click(cx.listener(|s, _, w, cx| {
-                            s.save_document(cx);
-                            s.refocus(w, cx)
+                        .on_click(cx.listener(move |s, _, w, cx| {
+                            if s.active == Some(id) && s.dialog.is_none() {
+                                s.save_document(cx);
+                                s.refocus(w, cx)
+                            }
                         })),
                 );
             }
         } else {
-            header = header.child(
-                div()
-                    .text_color(p.fg_dark)
-                    .child(if doc.preview.is_binary() {
-                        "Read only"
-                    } else {
-                        "UTF-8"
-                    }),
-            );
+            header = header.child(div().text_color(p.fg_dark).child(tr(
+                cx,
+                if matches!(doc.preview, preview::Preview::TextPrefix) {
+                    "Read only · first 4 MiB"
+                } else if doc.preview.read_only() {
+                    "Read only"
+                } else {
+                    "UTF-8"
+                },
+            )));
         }
         Some(
             div()

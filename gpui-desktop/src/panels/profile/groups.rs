@@ -1,6 +1,7 @@
 //! Group changes are local metadata operations, never connection attempts.
 //! Save profile membership separately; a group rename retains the original ID.
 use super::*;
+use crate::i18n::tr;
 use vibeshell_native_core::storage::{Database, Group, GroupCard};
 
 mod import;
@@ -244,9 +245,9 @@ impl Manager {
                 );
         }
         if let Some(edit) = &self.editing {
-            return pane.child(item("Group name",&edit.name,p))
-                .child(item("Parent group",&edit.parent,p)).child(item("Group color",&edit.color,p))
-                .child("Parent: exact group name or blank for top level. Color: #RRGGBB or blank for default.")
+            return pane.child(item(cx,"Group name",&edit.name,p))
+                .child(item(cx,"Parent group",&edit.parent,p)).child(item(cx,"Group color",&edit.color,p))
+                .child(tr(cx, "Parent: exact group name or blank for top level. Color: #RRGGBB or blank for default."))
                 .child(row().child(button(cx,p,"Save group",|this,w,cx|this.apply_group(w,cx))).child(cancel));
         }
         pane=pane.child(row().flex_none()
@@ -259,9 +260,9 @@ impl Manager {
             }))
             .when(self.in_profile,|r|r.child(button(cx,p,"Back to profile",|this,_,_|{this.back_to_profile();}))
                 .child(button(cx,p,"No group",|this,w,cx|this.choose_group(None,w,cx)))))
-            .child("Only empty groups can be deleted. Group changes are saved immediately; save the profile to change its membership.");
+            .child(tr(cx, "Only empty groups can be deleted. Group changes are saved immediately; save the profile to change its membership."));
         if self.cards.is_empty() {
-            return pane.child("No server groups.");
+            return pane.child(tr(cx, "No server groups."));
         }
         for (index, card) in self.cards.iter().enumerate() {
             let g = &card.group;

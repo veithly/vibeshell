@@ -13,8 +13,8 @@ use russh_sftp::{
 };
 use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
 
-const RENAME: &str = "posix-rename@openssh.com";
-const SYNC: &str = "fsync@openssh.com";
+pub(super) const RENAME: &str = "posix-rename@openssh.com";
+pub(super) const SYNC: &str = "fsync@openssh.com";
 const CHUNK: usize = 32 * 1024;
 const CHANGED: &str = "Remote file changed. Your edits are intact; nothing was overwritten.";
 const UNCONFIRMED: &str = "SFTP save not confirmed. Check the remote file before retrying.";
@@ -68,7 +68,7 @@ async fn verify(raw: &Raw, path: &str, expected: &[u8]) -> Result<Attrs> {
     Ok(attrs)
 }
 
-fn payload(staged: &str, destination: &str) -> Vec<u8> {
+pub(super) fn payload(staged: &str, destination: &str) -> Vec<u8> {
     // OpenSSH's extension takes two SSH strings, i.e. network-order byte
     // lengths followed by the unmodified UTF-8 path bytes.
     let mut data = Vec::new();
@@ -173,7 +173,7 @@ async fn save(
     for bytes in [expected, edited] {
         ensure!(
             bytes.len() <= EDIT_LIMIT && !bytes.contains(&0) && std::str::from_utf8(bytes).is_ok(),
-            "Expected UTF-8 text up to 1 MiB"
+            "Expected UTF-8 text up to 4 MiB"
         );
     }
     if request.in_place {

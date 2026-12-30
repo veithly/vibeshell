@@ -187,7 +187,7 @@ pub fn exec(session_id: &str, command: &[String]) -> Result<()> {
             eprintln!(
                 "Command completion is unknown. It may still be running or waiting for input."
             );
-            eprintln!("Inspect the same session with `vibeshell attach {session_id}`; do not resubmit the command or open a new session.");
+            eprintln!("Inspect the same session with `{} attach {session_id}`; do not resubmit the command or open a new session.",crate::client());
             Ok(())
         }
     }
@@ -200,8 +200,9 @@ pub fn exec(session_id: &str, command: &[String]) -> Result<()> {
 pub fn ssh_session(alias: &str, command: &[String]) -> Result<()> {
     let session_id = session_alias::resolve(alias).ok_or_else(|| {
         anyhow::anyhow!(
-            "Unknown session alias '{}'. Run 'vibeshell sessions' to see active sessions.",
-            alias
+            "Unknown session alias '{}'. Run '{} sessions' to see active sessions.",
+            alias,
+            crate::client()
         )
     })?;
 
@@ -235,7 +236,10 @@ pub fn ssh_session(alias: &str, command: &[String]) -> Result<()> {
 ///   vibeshell send-key 001 space            # sends a space character
 pub fn send_key(session_id: &str, tokens: &[String]) -> Result<()> {
     if tokens.is_empty() {
-        bail!("No keys specified. Usage: vibeshell send-key <alias> <key> [key...]");
+        bail!(
+            "No keys specified. Usage: {} send-key <alias> <key> [key...]",
+            crate::client()
+        );
     }
 
     let data = parse_key_tokens(tokens);

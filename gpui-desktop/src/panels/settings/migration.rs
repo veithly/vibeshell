@@ -1,6 +1,7 @@
 //! The picker never opens on launch. The original closed SQLite snapshot is
 //! read only after a visible picker choice and is never a writable profile.
 use super::{Panels, Section, button, group, heading, note, row};
+use crate::i18n::tr;
 use crate::{
     panels::Page,
     terminal::{PreferenceStore, Preferences, tauri_preferences::Review},
@@ -26,6 +27,12 @@ impl State {
 
 impl Panels {
     pub(crate) fn hide_preference_review(&mut self) {
+        self.settings.confirm = false;
+        self.settings.history.review = None;
+        self.settings.choices = None;
+        self.settings.network = None;
+        self.settings.prediction = None;
+        self.settings.cloud.clear();
         self.settings.migration.clear();
     }
 
@@ -181,23 +188,22 @@ impl Panels {
             }))
         };
         let pane = group()
-            .child(heading("Import Tauri UI preferences"))
+            .child(heading(cx, "Import Tauri UI preferences"))
             .child(note(
                 p,
-                concat!(
-                    "Choose your closed vibeshell.db. Read-only: only supported terminal ",
-                    "and appearance options. Does not import SSH defaults, clipboard behavior, ",
-                    "custom CSS, plugins, accounts, credentials or commands."
-                ),
+                tr(cx, "Choose your closed vibeshell.db. Read-only: only supported terminal and appearance options. Does not import SSH defaults, clipboard behavior, custom CSS, plugins, accounts, credentials or commands."),
             ));
         if state.picking {
-            return cancel(pane.child("Waiting for the file picker…"));
+            return cancel(pane.child(tr(cx, "Waiting for the file picker…")));
         }
         if let Some(review) = &state.review {
             let mut pane = pane.child(if review.undo {
-                "Review the reversal of the previous import."
+                tr(cx, "Review the reversal of the previous import.")
             } else {
-                "Review changes. Applying keeps one rollback for the imported options."
+                tr(
+                    cx,
+                    "Review changes. Applying keeps one rollback for the imported options.",
+                )
             });
             for change in &review.changes {
                 pane = pane.child(div().flex_none().child(change.clone()));
@@ -246,16 +252,10 @@ impl Panels {
 mod tests {
     use super::*;
     use crate::{Theme, Workspace, panels};
-    use gpui::{TestAppContext, VisualTestContext, px, size};
+    use gpui::{TestAppContext, px, size};
     use vibeshell_native_core::Backend;
 
-    fn click(cx: &mut VisualTestContext, label: &'static str) {
-        let bounds = cx
-            .debug_bounds(label)
-            .unwrap_or_else(|| panic!("Missing {label}"));
-        cx.simulate_click(bounds.center(), Default::default());
-        cx.run_until_parked();
-    }
+    use crate::panels::settings::click_setting as click;
 
     #[gpui::test]
     fn settings_ui_reviews_then_applies_and_undoes_only_supported_fields(cx: &mut TestAppContext) {
@@ -295,6 +295,7 @@ mod tests {
         cx.run_until_parked();
         let panel = cx.read_entity(&workspace, |w, _| w.panels.clone());
 
+        crate::ui_tests::open_more(cx);
         click(cx, "toolbar-Settings");
         click(cx, "Import preferences");
         click(cx, "Choose closed database…");
@@ -303,6 +304,7 @@ mod tests {
         cx.run_until_parked();
         assert!(!target.exists());
 
+        crate::ui_tests::open_more(cx);
         click(cx, "toolbar-Settings");
         click(cx, "Import preferences");
         click(cx, "Choose closed database…");

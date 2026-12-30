@@ -141,7 +141,16 @@ struct WindowsShimPayload {
 }
 
 pub fn list_agents() -> Vec<AgentToolInfo> {
-    let search_path = effective_path();
+    agents_on_path(effective_path())
+}
+
+/// Merely opening a selector must not execute a login shell (or its startup files).
+/// Explicit refresh and launch retain the full login environment resolution.
+pub fn listed_agents_without_login() -> Vec<AgentToolInfo> {
+    agents_on_path(env::var_os("PATH").unwrap_or_default())
+}
+
+fn agents_on_path(search_path: OsString) -> Vec<AgentToolInfo> {
     AGENTS
         .iter()
         .map(|definition| {
@@ -164,9 +173,24 @@ pub async fn launch_agent(
     manager: &LocalShellManager,
     request: AgentLaunchRequest,
 ) -> Result<Arc<LocalShellSession>> {
+    launch_agent_checked(manager, request, None).await
+}
+
+/// A passive launcher can see a different PATH from the login environment.
+/// Do not send the reviewed prompt to a different program on launch.
+pub async fn launch_agent_checked(
+    manager: &LocalShellManager,
+    request: AgentLaunchRequest,
+    reviewed: Option<&str>,
+) -> Result<Arc<LocalShellSession>> {
     let cols = request.cols.unwrap_or(100).clamp(20, 500);
     let rows = request.rows.unwrap_or(30).clamp(5, 300);
     let plan = build_launch_plan(&request)?;
+    if let Some(expected) = reviewed {
+        if plan.executable != std::path::Path::new(expected) {
+            bail!("Coding agent path changed. Refresh coding agents and review the executable.");
+        }
+    }
 
     let mut command = build_process_command(&plan)?;
     command.cwd(&plan.cwd);

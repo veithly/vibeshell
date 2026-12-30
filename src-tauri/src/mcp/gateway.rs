@@ -124,6 +124,39 @@ impl AgentGateway {
         agent_input_tracker: Arc<SharedAgentInputTracker>,
         manifest_path: PathBuf,
     ) -> Result<Self> {
+        let server = McpServer::new(database.clone(), session_manager)
+            .with_owner_routing()
+            .with_activity_emitter(activity_emitter)
+            .with_terminal_input_emitter(terminal_input_emitter)
+            .with_approvals(approvals.clone())
+            .with_agent_input_tracker(agent_input_tracker);
+        Self::serve(database, server, approvals, manifest_path, None)
+    }
+
+    /// Serve a single isolated desktop. Never ask a legacy daemon to find a
+    /// session by name or prefix, even when no local session matches.
+    pub fn start_for_profile(
+        database: Arc<Database>,
+        sessions: Arc<SessionManager>,
+        approvals: Arc<AgentApprovalManager>,
+        runtime: tokio::runtime::Handle,
+    ) -> Result<Self> {
+        let root = database
+            .credentials
+            .profile_root()
+            .context("A separate profile is required")?;
+        let path = root.join("agent-services").join(GATEWAY_MANIFEST_FILE);
+        let server = McpServer::new(database.clone(), sessions).with_approvals(approvals.clone());
+        Self::serve(database, server, approvals, path, Some(runtime))
+    }
+
+    fn serve(
+        database: Arc<Database>,
+        server: McpServer,
+        approvals: Arc<AgentApprovalManager>,
+        manifest_path: PathBuf,
+        runtime: Option<tokio::runtime::Handle>,
+    ) -> Result<Self> {
         let configured_port = GatewayPortSettings::load(&database)?.port;
         let approval_key: [u8; 32] = OsRng.gen();
         let relay = crate::ipc::approval::relay_router(approvals.clone(), &approval_key)?;
@@ -136,17 +169,21 @@ impl AgentGateway {
         let thread = std::thread::Builder::new()
             .name("vibeshell-agent-gateway".to_string())
             .spawn(move || {
-                let runtime = match tokio::runtime::Builder::new_multi_thread()
-                    .enable_all()
-                    .build()
-                {
-                    Ok(runtime) => runtime,
-                    Err(error) => {
-                        let _ = ready_tx.send(Err(format!(
-                            "Failed to create Agent Gateway runtime: {}",
-                            error
-                        )));
-                        return;
+                // Keep SSH tasks created by GPUI clients on the desktop's
+                // long-lived runtime, even after the Gateway is disabled.
+                let native = runtime.is_some();
+                let owned;
+                let runtime = match runtime {
+                    Some(handle) => handle,
+                    None => {
+                        owned = match tokio::runtime::Runtime::new() {
+                            Ok(runtime) => runtime,
+                            Err(error) => {
+                                let _ = ready_tx.send(Err(format!("Failed to create Agent Gateway runtime: {error}")));
+                                return;
+                            }
+                        };
+                        owned.handle().clone()
                     }
                 };
 
@@ -194,18 +231,15 @@ impl AgentGateway {
                     *thread_live.lock().expect("gateway status lock poisoned") = Some(info.clone());
                     let _ = ready_tx.send(Ok(info));
 
-                    let server = McpServer::new(database, session_manager)
-                        .with_owner_routing()
-                        .with_activity_emitter(activity_emitter)
-                        .with_terminal_input_emitter(terminal_input_emitter)
-                        .with_approvals(approvals.clone())
-                        .with_agent_input_tracker(agent_input_tracker);
-                    let serve_result = axum::serve(listener, server.router(token).merge(relay))
-                        .with_graceful_shutdown(async move {
+                    let router = server.router(token).merge(relay);
+                    let serve_result = if native {
+                        serve_profile(listener, router, shutdown_rx, approvals).await
+                    } else {
+                        axum::serve(listener, router).with_graceful_shutdown(async move {
                             let _ = shutdown_rx.await;
                             approvals.close();
-                        })
-                        .await;
+                        }).await
+                    };
 
                     if let Err(error) = serve_result {
                         log::error!("[Agent Gateway] Server stopped with error: {}", error);
@@ -273,6 +307,42 @@ impl AgentGateway {
             let _ = sender.send(());
         }
     }
+}
+
+// The desktop runtime outlives each opt-in grant. Draining axum gracefully
+// would let an incomplete HTTP body keep the Stop button blocked indefinitely.
+// Own HTTP/1 connections separately from SSH tasks and cancel only this grant.
+async fn serve_profile(
+    listener: tokio::net::TcpListener,
+    router: axum::Router,
+    mut shutdown: oneshot::Receiver<()>,
+    approvals: Arc<AgentApprovalManager>,
+) -> std::io::Result<()> {
+    use hyper_util::{rt::TokioIo, service::TowerToHyperService};
+    let mut peers = tokio::task::JoinSet::new();
+    let result = loop {
+        tokio::select! {
+            biased;
+            _ = &mut shutdown => break Ok(()),
+            _ = peers.join_next(), if !peers.is_empty() => (),
+            accepted = listener.accept() => {
+                let stream = match accepted {
+                    Ok((stream, _)) => stream,
+                    Err(e) if e.kind() == std::io::ErrorKind::ConnectionAborted => continue,
+                    Err(error) => break Err(error),
+                };
+                let service = TowerToHyperService::new(router.clone());
+                peers.spawn(async move {
+                    let _ = hyper::server::conn::http1::Builder::new()
+                        .serve_connection(TokioIo::new(stream), service).await;
+                });
+            }
+        }
+    };
+    drop(listener);
+    approvals.close();
+    peers.shutdown().await;
+    result
 }
 
 impl Drop for AgentGateway {

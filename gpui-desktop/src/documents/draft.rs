@@ -41,7 +41,7 @@ pub(super) struct Draft {
 
 impl Draft {
     pub fn capture(doc: &Document, cx: &App) -> Result<Self, String> {
-        if doc.preview.is_binary() {
+        if doc.preview.read_only() {
             return Err("Cannot draft a read-only preview.".into());
         }
         let path = doc
@@ -91,7 +91,7 @@ impl Draft {
     }
 
     pub fn can_apply(&self, doc: &Document, cx: &App) -> bool {
-        if doc.preview.is_binary()
+        if doc.preview.read_only()
             || doc.dirty
             || doc.saving
             || doc.remote_attempt.is_some()

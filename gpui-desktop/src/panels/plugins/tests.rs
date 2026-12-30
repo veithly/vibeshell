@@ -6,7 +6,7 @@ use gpui::{TestAppContext, VisualTestContext, size};
 use serde_json::{Value, json};
 use std::fs;
 
-fn click(cx: &mut VisualTestContext, selector: &'static str) {
+pub(super) fn click(cx: &mut VisualTestContext, selector: &'static str) {
     let bounds = cx
         .debug_bounds(selector)
         .unwrap_or_else(|| panic!("Missing: {selector}"));
@@ -18,7 +18,7 @@ fn click(cx: &mut VisualTestContext, selector: &'static str) {
     cx.run_until_parked();
 }
 
-fn setup<'a>(
+pub(super) fn setup<'a>(
     cx: &'a mut TestAppContext,
     backend: &Backend,
 ) -> (Entity<Panels>, &'a mut VisualTestContext) {
@@ -32,6 +32,7 @@ fn setup<'a>(
     });
     cx.simulate_resize(size(px(1200.), px(800.)));
     cx.run_until_parked();
+    crate::ui_tests::open_more(cx);
     click(cx, "plugin-toolbar");
     let panels = cx.read_entity(&workspace, |view, _| view.panels.clone());
     cx.read_entity(&panels, |view, _| {
@@ -197,7 +198,7 @@ fn plugin_metrics_monitor_is_opt_in_and_stoppable(cx: &mut TestAppContext) {
 
 use vibeshell_native_core::{SshFixture, Target as TerminalTarget};
 #[track_caller]
-fn wait(cx: &mut VisualTestContext, selector: &'static str) {
+pub(super) fn wait(cx: &mut VisualTestContext, selector: &'static str) {
     use std::time::{Duration, Instant};
     let deadline = Instant::now() + Duration::from_secs(10);
     while cx.debug_bounds(selector).is_none() {
@@ -240,10 +241,11 @@ fn ssh_plugins<'a>(
     cx.run_until_parked();
     wait(cx, "trust-and-connect");
     click(cx, "trust-and-connect");
-    wait(cx, "toolbar-SSH Tunnels");
+    wait(cx, "active-ssh-connected");
     let panel = cx.read_entity(&workspace, |w, cx| {
         w.current().unwrap().read(cx).panels.clone()
     });
+    crate::ui_tests::open_more(cx);
     click(cx, "plugin-toolbar");
     (workspace, panel, cx)
 }
@@ -321,6 +323,7 @@ fn performance_over_ssh_only_reads_when_visible_and_approved(cx: &mut TestAppCon
     advance(cx);
     assert_eq!(count(), 4);
 
+    crate::ui_tests::open_more(cx);
     click(cx, "plugin-toolbar");
     click(cx, "plugin-card-server-performance");
     click(cx, "plugin-action-0");
@@ -482,7 +485,7 @@ fn dock_over_ssh_resizes_and_revokes_reads_on_collapse_and_switch(cx: &mut TestA
         });
     });
     cx.run_until_parked();
-    wait(cx, "toolbar-SSH Tunnels");
+    wait(cx, "active-ssh-connected");
     cx.read_entity(&workspace, |w, _| assert_eq!(w.active, Some(2)));
     cx.read_entity(&panel, |p, _| {
         assert!(p.plugins.monitor.is_none() && p.plugins.snapshot.is_none())
@@ -512,7 +515,7 @@ fn dock_over_ssh_resizes_and_revokes_reads_on_collapse_and_switch(cx: &mut TestA
     assert_eq!(count(), 3);
 }
 
-fn fill(cx: &mut VisualTestContext, selector: &'static str, value: &str) {
+pub(super) fn fill(cx: &mut VisualTestContext, selector: &'static str, value: &str) {
     click(cx, selector);
     cx.simulate_keystrokes(if cfg!(target_os = "macos") {
         "cmd-a"
@@ -654,7 +657,9 @@ fn plugin_errors_over_ssh_show_nonzero_and_mark_bounded_utf8_output(cx: &mut Tes
     .unwrap();
     manifest["entry"]["actions"] = json!([
         {"id":"missing","name":"Missing tool","description":"Inert unavailable utility","program":"qa-missing-tool","requiresConfirmation":true},
-        {"id":"large","name":"Long result","description":"Synthetic bounded output","program":"qa-large-output","requiresConfirmation":true}
+        {"id":"large","name":"Long result","description":"Synthetic bounded output","program":"qa-large-output","requiresConfirmation":true},
+        {"id":"denied","name":"Denied","description":"Fixture access error","program":"qa-access-denied"},
+        {"id":"blocked","name":"Blocked","description":"Must not reach the wire","program":"qa-inert","requiresConfirmation":true,"elevate":true}
     ]);
     fs::write(&path, manifest.to_string()).unwrap();
     let (_, panel, cx) = ssh_plugins(cx, &fixture);
@@ -687,6 +692,29 @@ fn plugin_errors_over_ssh_show_nonzero_and_mark_bounded_utf8_output(cx: &mut Tes
         assert_eq!(result.output.len(), MAX_PLUGIN_OUTPUT_BYTES - 1);
     });
     assert_eq!(fixture.exec_requests.load(Ordering::SeqCst), 2);
+    let warning = cx.debug_bounds("plugin-truncation").is_some();
+    click(cx, "‹ Actions");
+    click(cx, "plugin-action-2");
+    click(cx, "Review action");
+    click(cx, "Run once");
+    wait(cx, "plugin-notice");
+    cx.read_entity(&panel, |v, _| {
+        assert!(matches!(&v.plugins.notice, Some(Err(e)) if e.contains("permission denied") && e.contains('1')));
+        assert!(v.plugins.result.is_none());
+    });
+    click(cx, "‹ Actions");
+    click(cx, "plugin-action-3");
+    click(cx, "Review action");
+    cx.read_entity(&panel, |v, _| {
+        assert!(matches!(&v.plugins.notice, Some(Err(e)) if e.contains("Elevated actions")));
+        assert!(v.plugins.prompt.is_none() && v.plugins.busy.is_none());
+    });
+    assert!(cx.debug_bounds("Run once").is_none());
+    assert_eq!(fixture.exec_requests.load(Ordering::SeqCst), 3);
+    assert!(
+        warning,
+        "Truncated output needs a warning that Copy cannot recover omitted data"
+    );
 }
 
 /// This exercises one reviewed, read-only request per dashboard. It verifies
@@ -847,6 +875,7 @@ fn database_profile_password_and_removal_reviews_do_not_cross_windows(cx: &mut T
                 theme: "paper-white".into(),
                 tabs: vec![],
                 groups: vec![],
+                detached: vec![],
                 active: None,
             });
             view.owner = None;
@@ -997,4 +1026,258 @@ fn database_result_grid_filters_pages_and_discloses_invalid_output(cx: &mut Test
     assert!(cx.debug_bounds("query-truncated").is_some());
     assert!(cx.debug_bounds("query-cell-1-1").is_none());
     assert!(cx.debug_bounds("Copy output").is_some());
+}
+
+fn pin_status<'a>(
+    cx: &'a mut TestAppContext,
+    fixture: &SshFixture,
+) -> (Entity<Workspace>, Entity<Panels>, &'a mut VisualTestContext) {
+    let (workspace, _, cx) = ssh_plugins(cx, fixture);
+    cx.update(|_, cx| {
+        workspace.update(cx, |s, cx| {
+            s.owner = None;
+            cx.notify();
+        })
+    });
+    cx.run_until_parked();
+    click(cx, "plugin-card-server-performance");
+    click(cx, "Install");
+    click(cx, "Grant and enable");
+    click(cx, "Preferences");
+    click(cx, "plugin-interval-1");
+    click(cx, "Save preferences");
+    click(cx, "plugin-action-0");
+    click(cx, "Open in tab");
+    let panel = cx.read_entity(&workspace, |s, cx| {
+        assert_eq!(s.page_order, vec![1, 2]);
+        assert_eq!(s.active, Some(2));
+        assert!(s.current().is_none());
+        assert!(s.tabs[0].session.read(cx).panel.is_none());
+        s.plugin_pages[&2].panel().unwrap().clone()
+    });
+    assert!(cx.debug_bounds("Dock below terminal").is_none());
+    assert!(cx.debug_bounds("Review action").is_some());
+    (workspace, panel, cx)
+}
+
+#[gpui::test]
+fn quitting_an_active_monitor_reopens_only_its_bookmark(app: &mut TestAppContext) {
+    use std::{sync::atomic::Ordering::SeqCst, time::Duration};
+    let fixture = SshFixture::new();
+    let b = &fixture.backend;
+    let before = {
+        let (workspace, panel, cx) = pin_status(app, &fixture);
+        let bookmark = cx.read_entity(&workspace, |s, cx| s.snapshot(cx));
+        click(cx, "Review action");
+        click(cx, "Start monitoring");
+        wait(cx, "performance-network-Total");
+        cx.read_entity(&panel, |p, _| assert!(p.plugins.monitor.is_some()));
+        assert_eq!(fixture.status_reads.load(SeqCst), 1);
+        assert!(!cx.simulate_close());
+        cx.run_until_parked();
+        click(cx, "dialog-confirm-Quit");
+        bookmark
+    };
+    let saved = crate::snapshot::load_from(b.profile_path(), Some(b)).unwrap();
+    assert_eq!(saved.as_ref(), Some(&before));
+    let (workspace, cx) =
+        app.add_window_view(|w, cx| Workspace::new(Ok(b.clone()), None, Ok(saved), w, cx));
+    cx.simulate_resize(size(px(1200.), px(800.)));
+    cx.run_until_parked();
+    assert_eq!(fixture.auth.load(SeqCst), 1);
+    click(cx, "dialog-confirm-Restore");
+    wait(cx, "plugin-choose-2");
+    cx.executor().advance_clock(Duration::from_secs(30));
+    cx.run_until_parked();
+    cx.read_entity(&workspace, |s, cx| {
+        assert_eq!(s.snapshot(cx), before);
+        assert!(s.plugin_pages[&2].panel().is_none());
+    });
+    assert!(cx.debug_bounds("Review action").is_none());
+    assert!(cx.debug_bounds("Stop monitoring").is_none());
+    assert_eq!(fixture.auth.load(SeqCst), 2);
+    assert_eq!(fixture.status_reads.load(SeqCst), 1);
+}
+
+#[gpui::test]
+fn pinned_plugin_split_move_and_close_revoke_background_reads(cx: &mut TestAppContext) {
+    use gpui::{MouseButton, point};
+    use std::{sync::atomic::Ordering, time::Duration};
+
+    let fixture = SshFixture::new();
+    let reads = || fixture.status_reads.load(Ordering::SeqCst);
+    let (workspace, panel, cx) = pin_status(cx, &fixture);
+    let drag = |cx: &mut VisualTestContext, to| {
+        let tab = cx.debug_bounds("plugin-tab-2").unwrap().center();
+        cx.simulate_mouse_down(tab, MouseButton::Left, Default::default());
+        cx.simulate_mouse_move(to, MouseButton::Left, Default::default());
+        cx.simulate_mouse_up(to, MouseButton::Left, Default::default());
+        cx.run_until_parked();
+    };
+    let first = cx.debug_bounds("session-tab-1").unwrap();
+    drag(cx, point(first.left() + px(8.), first.center().y));
+    cx.read_entity(&workspace, |s, _| assert_eq!(s.page_order, vec![2, 1]));
+    click(cx, "session-tab-1");
+    let terminal = cx.debug_bounds("workspace-page-1").unwrap();
+    drag(cx, point(terminal.right() - px(10.), terminal.center().y));
+    cx.read_entity(&workspace, |s, cx| {
+        assert_eq!(s.groups.len(), 1);
+        assert_eq!(s.active, Some(2));
+        let saved = s.snapshot(cx);
+        assert_eq!(saved.groups, vec![s.groups[0].root().clone()]);
+        assert_eq!(saved.active, Some(2));
+        assert_eq!(saved.tabs.iter().map(|t| t.id).collect::<Vec<_>>(), [2, 1]);
+        let plugin = saved.tabs[0].plugin.as_ref().unwrap();
+        assert_eq!(plugin.id, "server-performance");
+        assert_eq!(plugin.origin, Some(1));
+    });
+    assert_eq!(reads(), 0);
+    click(cx, "Review action");
+    click(cx, "Start monitoring");
+    wait(cx, "performance-network-Total");
+    click(cx, "session-tab-1");
+    cx.executor().advance_clock(Duration::from_secs(7));
+    cx.run_until_parked();
+    assert_eq!(reads(), 1);
+    cx.read_entity(&panel, |p, _| assert!(p.plugins.monitor.is_none()));
+    click(cx, "plugin-tab-2");
+    click(cx, "Review action");
+    let main = cx.update(|w, _| w.window_handle());
+    drag(cx, point(px(190.), px(-25.)));
+    let receiver = cx.windows().into_iter().find(|w| *w != main).unwrap();
+    let mut child = VisualTestContext::from_window(receiver, cx);
+    child.update(|w, cx| {
+        w.simulate_next_frame(cx);
+        w.draw(cx).clear(cx);
+        let root = w.root::<Workspace>().unwrap().unwrap();
+        assert_eq!(root.read(cx).plugin_pages[&2].panel(), Some(&panel));
+    });
+    child.run_until_parked();
+    assert!(child.debug_bounds("Run once").is_none());
+    click(&mut child, "Review action");
+    click(&mut child, "Start monitoring");
+    wait(&mut child, "performance-network-Total");
+    assert!(child.simulate_close());
+    cx.run_until_parked();
+    cx.executor().advance_clock(Duration::from_secs(7));
+    cx.run_until_parked();
+    assert_eq!(reads(), 2);
+    cx.read_entity(&workspace, |s, _| {
+        assert!(s.detached.is_empty());
+        assert_eq!(s.plugin_pages[&2].panel(), Some(&panel));
+        assert_eq!(s.active, Some(2));
+    });
+    click(cx, "toolbar-Close plugin");
+    cx.read_entity(&workspace, |s, _| {
+        assert!(s.plugin_pages.is_empty());
+        assert_eq!(s.active, Some(1));
+    });
+    assert_eq!(fixture.auth.load(Ordering::SeqCst), 1);
+}
+
+#[gpui::test]
+fn pinned_plugin_deduplicates_and_never_follows_a_second_login(cx: &mut TestAppContext) {
+    use std::sync::atomic::Ordering;
+    let fixture = SshFixture::new();
+    let (workspace, panel, cx) = pin_status(cx, &fixture);
+    click(cx, "session-tab-1");
+    crate::ui_tests::open_more(cx);
+    click(cx, "plugin-toolbar");
+    click(cx, "plugin-card-server-performance");
+    click(cx, "Open in tab");
+    cx.read_entity(&workspace, |s, _| {
+        assert_eq!(s.active, Some(2));
+        assert_eq!(s.plugin_pages.len(), 1);
+    });
+    cx.update(|w, cx| {
+        workspace.update(cx, |s, cx| {
+            s.launch(
+                "Another login".into(),
+                TerminalTarget::Saved(fixture.profile.id.clone()),
+                w,
+                cx,
+            )
+        })
+    });
+    cx.run_until_parked();
+    wait(cx, "active-ssh-connected");
+    cx.read_entity(&workspace, |s, cx| {
+        let original = &s.tabs[0].session.read(cx).connected;
+        let next = &s.tabs[1].session.read(cx).connected;
+        assert!(next.is_some() && original != next);
+        assert_eq!(
+            panel.read(cx).plugins.target.as_ref().map(|t| &t.id),
+            original.as_ref()
+        );
+    });
+    click(cx, "plugin-tab-2");
+    click(cx, "toolbar-Files");
+    cx.read_entity(&workspace, |s, cx| {
+        assert_eq!(s.active, Some(1));
+        assert!(s.tabs[0].session.read(cx).panel == Some(panels::Page::Files));
+        assert!(s.tabs[1].session.read(cx).panel.is_none());
+    });
+    click(cx, "plugin-tab-2");
+    click(cx, "Review action");
+    cx.update(|w, cx| {
+        workspace.update(cx, |s, cx| {
+            s.ask_close(1, w, cx);
+            s.confirm_close(1, w, cx);
+        })
+    });
+    cx.run_until_parked();
+    cx.read_entity(&panel, |p, _| {
+        assert!(p.plugins.target.is_none() && p.plugins.prompt.is_none());
+    });
+    assert!(cx.debug_bounds("Run once").is_none());
+    assert!(cx.debug_bounds("Review action").is_none());
+    assert!(cx.debug_bounds("toolbar-Files").is_none());
+    click(cx, "toolbar-Performance monitor");
+    cx.read_entity(&workspace, |s, cx| {
+        assert_eq!(s.active, Some(2));
+        assert!(s.tabs[0].session.read(cx).panel.is_none());
+    });
+    assert_eq!(fixture.auth.load(Ordering::SeqCst), 2);
+    assert_eq!(fixture.status_reads.load(Ordering::SeqCst), 0);
+}
+
+mod catalog;
+
+#[gpui::test]
+fn chrome_performance_shortcut_never_starts_a_monitor(cx: &mut TestAppContext) {
+    use std::sync::atomic::Ordering;
+    let f = SshFixture::new();
+    cx.update(|cx| {
+        panels::init(cx);
+        cx.set_global(Theme("paper-white".into()));
+    });
+    let (ws, cx) =
+        cx.add_window_view(|w, cx| Workspace::new(Ok(f.backend.clone()), None, Ok(None), w, cx));
+    cx.simulate_resize(size(px(800.), px(600.)));
+    cx.update(|w, cx| {
+        ws.update(cx, |s, cx| {
+            s.launch(
+                f.profile.name.clone(),
+                TerminalTarget::Saved(f.profile.id.clone()),
+                w,
+                cx,
+            )
+        })
+    });
+    wait(cx, "trust-and-connect");
+    click(cx, "trust-and-connect");
+    crate::ui_tests::wait_for_ssh(cx);
+    click(cx, "toolbar-Performance monitor");
+    assert!(cx.debug_bounds("Install").is_some());
+    click(cx, "Install");
+    click(cx, "Grant and enable");
+    click(cx, "Close");
+    click(cx, "toolbar-Performance monitor");
+    assert!(cx.debug_bounds("performance-dock").is_some());
+    assert!(cx.debug_bounds("Review action").is_some());
+    click(cx, "toolbar-Performance monitor");
+    assert!(cx.debug_bounds("performance-dock").is_none());
+    assert_eq!(f.status_reads.load(Ordering::SeqCst), 0);
+    assert_eq!(f.exec_requests.load(Ordering::SeqCst), 0);
+    assert_eq!(f.auth.load(Ordering::SeqCst), 1);
 }

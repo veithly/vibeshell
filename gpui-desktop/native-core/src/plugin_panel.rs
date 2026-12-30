@@ -4,7 +4,8 @@ use crate::{
     backend::{runtime, Backend},
     local_shell::LocalShellState,
     plugins::{
-        agent, PluginExecuteRequest, PluginExecutionResult, PluginRecord, MAX_PLUGIN_SETTINGS_BYTES,
+        agent, PluginExecuteRequest, PluginExecutionResult, PluginLifetime, PluginRecord,
+        MAX_PLUGIN_SETTINGS_BYTES,
     },
     services::plugin as host,
     session::SessionState,
@@ -39,6 +40,10 @@ impl PluginReview {
         self.prepared.requires_confirmation
     }
 
+    pub fn lifetime(&self) -> PluginLifetime {
+        self.prepared.lifetime
+    }
+
     /// Consume this exact review after an explicit user action. Agent::execute
     /// revalidates the installation, grants and rendered command after approval.
     pub fn run(
@@ -68,12 +73,13 @@ impl PluginReview {
                 return;
             }
             self.request.confirmed = true;
-            let result = agent::execute(
+            let result = agent::execute_bound(
                 backend.database(),
                 &backend.sessions,
                 self.request,
                 "ui.plugin",
                 Some(&self.prepared.command),
+                Some(self.prepared.lifetime),
             )
             .await;
             let _ = tx.send(result);
@@ -83,6 +89,43 @@ impl PluginReview {
 }
 
 impl Backend {
+    /// Bind a saved tab to the installed manifest, including replacements
+    /// imported under the same ID and version. Settings, grants and runtime
+    /// inputs are neither part of this identity nor stored in the layout.
+    pub fn plugin_revision(record: &PluginRecord) -> [u8; 32] {
+        use sha2::{Digest, Sha256};
+        let identity = (
+            &record.source,
+            record.lifetime.map(|l| l.instance),
+            &record.manifest,
+        );
+        let bytes = serde_json::to_vec(&identity).expect("a validated plugin manifest is JSON");
+        Sha256::digest(bytes).into()
+    }
+
+    pub fn matches_plugin_revision(record: &PluginRecord, revision: [u8; 32]) -> bool {
+        use sha2::{Digest, Sha256};
+        let Some(lifetime) = record.lifetime else {
+            return false;
+        };
+        if Self::plugin_revision(record) == revision {
+            return true;
+        }
+        // Only the original rows present at upgrade can match a pre-instance
+        // v4 bookmark. No later import or reinstall can regain this flag.
+        if !lifetime.accepts_legacy_bookmark {
+            return false;
+        }
+        let old = (&record.source, record.installed_at, &record.manifest);
+        let bytes = serde_json::to_vec(&old).expect("a validated plugin manifest is JSON");
+        <[u8; 32]>::from(Sha256::digest(bytes)) == revision
+    }
+
+    pub fn check_plugin_route(&self, profile: &crate::Profile) -> Result<(), String> {
+        self.check_document_profile(profile)
+            .map_err(|_| "The original SSH route changed.".into())
+    }
+
     pub fn plugins(&self) -> Result<Vec<PluginRecord>, String> {
         host::list_plugins(self.database())
     }
@@ -94,18 +137,19 @@ impl Backend {
 
     // Another open window may have reimported an external plugin, changed its
     // requested permissions or edited settings. Never grant a stale selection.
-    fn check_plugin(&self, selected: &PluginRecord) -> Result<(), String> {
+    fn check_plugin(&self, selected: &PluginRecord) -> Result<Option<PluginLifetime>, String> {
         let current = self
             .plugins()?
             .into_iter()
             .find(|r| r.manifest.id == selected.manifest.id)
             .ok_or("Plugin removed. Refresh the catalog.")?;
-        if serde_json::to_value(&current).map_err(|e| e.to_string())?
-            != serde_json::to_value(selected).map_err(|e| e.to_string())?
+        if current.lifetime.map(|l| l.instance) != selected.lifetime.map(|l| l.instance)
+            || serde_json::to_value(&current).map_err(|e| e.to_string())?
+                != serde_json::to_value(selected).map_err(|e| e.to_string())?
         {
             return Err("Plugin changed. Refresh and review the new version.".into());
         }
-        Ok(())
+        Ok(current.lifetime)
     }
 
     pub fn change_plugin(
@@ -113,7 +157,9 @@ impl Backend {
         selected: &PluginRecord,
         change: PluginChange,
     ) -> Result<(), String> {
-        self.check_plugin(selected)?;
+        if self.check_plugin(selected)? != selected.lifetime {
+            return Err("Plugin permissions changed. Refresh the catalog.".into());
+        }
         let db = self.database();
         let id = &selected.manifest.id;
         match change {
@@ -121,7 +167,7 @@ impl Backend {
                 host::install_builtin(db, id)?;
             }
             PluginChange::Enable(enabled) if selected.installed => {
-                host::set_plugin_enabled(db, id, enabled)?;
+                host::set_plugin_enabled_for(db, id, enabled, selected.lifetime)?;
             }
             PluginChange::Preferences(value) if selected.installed => {
                 if !value.is_object() {
@@ -151,7 +197,7 @@ impl Backend {
         action_id: &str,
         inputs: BTreeMap<String, Value>,
     ) -> Result<PluginReview, String> {
-        self.check_plugin(selected)?;
+        let lifetime = self.check_plugin(selected)?;
         if session_id.is_empty() {
             return Err("Connect a session first.".into());
         }
@@ -165,6 +211,9 @@ impl Backend {
             sudo_password: None,
         };
         let prepared = agent::prepare(self.database(), &request, local)?;
+        if Some(prepared.lifetime) != lifetime {
+            return Err("Plugin changed. Refresh and review the new version.".into());
+        }
         let program = prepared
             .command
             .split_ascii_whitespace()
@@ -214,6 +263,54 @@ mod tests {
     }
 
     #[test]
+    fn legacy_bookmarks_only_match_the_installation_present_at_upgrade() {
+        use sha2::{Digest, Sha256};
+        let dir = tempfile::tempdir().unwrap();
+        let path = crate::platform::database_path(dir.path());
+        let db = rusqlite::Connection::open(&path).unwrap();
+        db.execute_batch(
+            "CREATE TABLE plugin_installations (
+                plugin_id TEXT PRIMARY KEY, version TEXT NOT NULL, manifest_json TEXT NOT NULL,
+                source TEXT NOT NULL, enabled INTEGER NOT NULL DEFAULT 0,
+                granted_permissions_json TEXT NOT NULL DEFAULT '[]',
+                settings_json TEXT NOT NULL DEFAULT '{}', installed_at INTEGER NOT NULL,
+                updated_at INTEGER NOT NULL);",
+        )
+        .unwrap();
+        db.execute(
+            r#"INSERT INTO plugin_installations VALUES
+               ('example.inert','1.0.0',?1,'external',1,'["remote_exec"]','{}',3,3)"#,
+            [manifest()],
+        )
+        .unwrap();
+        drop(db);
+        let b = Backend::open_at(dir.path()).unwrap();
+        let get = |b: &Backend| {
+            b.plugins()
+                .unwrap()
+                .into_iter()
+                .find(|r| r.manifest.id == "example.inert")
+                .unwrap()
+        };
+        let original = get(&b);
+        let old = (&original.source, original.installed_at, &original.manifest);
+        let legacy = Sha256::digest(serde_json::to_vec(&old).unwrap()).into();
+        let current = Backend::plugin_revision(&original);
+        assert!(Backend::matches_plugin_revision(&original, legacy));
+        assert_ne!(current, legacy);
+        drop(b);
+        let b = Backend::open_at(dir.path()).unwrap();
+        assert_eq!(Backend::plugin_revision(&get(&b)), current);
+        let fresh = b.import_plugin(&manifest()).unwrap();
+        assert_eq!(fresh.installed_at, original.installed_at);
+        assert!(!Backend::matches_plugin_revision(&fresh, current));
+        assert!(!Backend::matches_plugin_revision(&fresh, legacy));
+        let wire = serde_json::to_value(&fresh).unwrap();
+        assert_eq!(wire.as_object().unwrap().len(), 7);
+        assert!(wire.get("lifetime").is_none());
+    }
+
+    #[test]
     fn catalog_lifecycle_is_persistent_and_checks_stale_grants() {
         let (dir, b) = fixture();
         let get = |b: &Backend| {
@@ -244,6 +341,8 @@ mod tests {
         let b = Backend::open_at(dir.path()).unwrap();
         let current = get(&b);
         assert_eq!(current.settings, prefs);
+        let bookmark = Backend::plugin_revision(&installed);
+        assert_eq!(Backend::plugin_revision(&current), bookmark);
         assert!(b
             .review_plugin(&current, "fixture", true, "status", BTreeMap::new())
             .is_ok());
@@ -251,6 +350,16 @@ mod tests {
             .unwrap();
         assert!(b.change_plugin(&current, PluginChange::Uninstall).is_err());
         assert!(get(&b).granted_permissions.is_empty());
+        b.change_plugin(&get(&b), PluginChange::Enable(true))
+            .unwrap();
+        let reenabled = get(&b);
+        assert_eq!(Backend::plugin_revision(&reenabled), bookmark);
+        assert_ne!(current.lifetime, reenabled.lifetime);
+        assert_eq!(
+            serde_json::to_value(&current).unwrap(),
+            serde_json::to_value(&reenabled).unwrap()
+        );
+        assert!(b.change_plugin(&current, PluginChange::Uninstall).is_err());
         b.change_plugin(&get(&b), PluginChange::Uninstall).unwrap();
         assert!(!get(&b).installed);
     }

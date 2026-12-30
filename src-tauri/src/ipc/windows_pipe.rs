@@ -34,7 +34,7 @@ unsafe fn sid_text(sid: PSID) -> Result<String> {
     result.context("Invalid Windows IPC identity")
 }
 
-fn process_user_sid() -> Result<String> {
+pub(crate) fn process_user_sid() -> Result<String> {
     // TokenUser is the user's SID even when the elevated token's default
     // owner is a group. Never derive an ACL from environment variables.
     let mut raw = ptr::null_mut();

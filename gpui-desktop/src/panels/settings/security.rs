@@ -1,6 +1,7 @@
 //! Enumerate only the trust records of this GPUI instance. Displayed
 //! fingerprints are not private keys and must never be used for auto-trust.
 use super::{Panels, button, group, heading, note, row};
+use crate::i18n::tr;
 use crate::theme::Palette;
 use gpui::{Context, Div, div, prelude::*, px};
 use vibeshell_native_core::{Backend, ssh::StoredFingerprint};
@@ -8,6 +9,7 @@ use vibeshell_native_core::{Backend, ssh::StoredFingerprint};
 #[derive(Default)]
 pub(super) struct HostKeys {
     backend: Option<Backend>,
+    pub(super) count: Option<usize>,
     records: Option<Result<Vec<StoredFingerprint>, String>>,
     confirming: Option<String>,
     busy: bool,
@@ -25,6 +27,9 @@ impl Panels {
         let mut panels = Self::new(cx);
         panels.settings.hosts.backend = backend.cloned();
         panels.profile_backend = backend.cloned();
+        panels.set_cloud_sync_backend(backend);
+        panels.set_skills_backend(backend);
+        panels.settings.updater_backend = backend.cloned();
         panels
     }
 
@@ -56,6 +61,7 @@ impl Panels {
             let _ = weak.update(cx, |this, cx| {
                 let hosts = &mut this.settings.hosts;
                 hosts.busy = false;
+                hosts.count = result.as_ref().ok().map(Vec::len);
                 hosts.records = Some(result);
                 cx.notify();
             });
@@ -71,7 +77,7 @@ impl Panels {
         let panel = group()
             .child(
                 row()
-                    .child(heading("SSH host keys"))
+                    .child(heading(cx, "SSH host keys"))
                     .when(!hosts.busy, |row| {
                         row.child(button(cx, p, "Refresh keys", |this, _, cx| {
                             this.update_hosts(None, cx)
@@ -80,17 +86,23 @@ impl Panels {
             )
             .child(note(
                 p,
-                "Verify keys against a trusted source. A changed key blocks the connection.",
+                tr(
+                    cx,
+                    "Verify keys against a trusted source. A changed key blocks the connection.",
+                ),
             ));
         let records = match &hosts.records {
-            None => return panel.child(note(p, "Reading trusted keys…")),
+            None => return panel.child(note(p, tr(cx, "Reading trusted keys…"))),
             Some(Err(error)) => return panel.child(note(p, error.clone()).text_color(p.red)),
             Some(Ok(records)) if records.is_empty() => {
-                return panel.child(note(p, "No trusted hosts yet."));
+                return panel.child(note(p, tr(cx, "No trusted hosts yet.")));
             }
             Some(Ok(records)) => records,
         };
-        let mut panel = panel.child(note(p, format!("Trusted keys: {}", records.len())));
+        let mut panel = panel.child(note(
+            p,
+            crate::i18n::localized!(cx, "Trusted keys: {}", "受信任的密钥：{}", records.len()),
+        ));
         for (i, record) in records.iter().enumerate() {
             let key_id = record.id.clone();
             let pending = hosts.confirming.as_deref() == Some(key_id.as_str());
@@ -124,7 +136,7 @@ impl Panels {
                 .text_color(p.red);
                 let warning = "Forget this key? The next connection will require verification. Open sessions stay connected.";
                 card = card
-                    .child(note(p, warning))
+                    .child(note(p, tr(cx, warning)))
                     .child(row().child(cancel).child(confirm));
             } else {
                 card = card.child(

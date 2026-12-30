@@ -38,8 +38,13 @@ fn click(cx: &mut VisualTestContext, selector: &'static str) {
 }
 
 fn double_click(cx: &mut VisualTestContext, selector: &'static str) {
-    click(cx, selector);
+    wait(cx, |cx| cx.debug_bounds(selector).is_some());
     let position = cx.debug_bounds(selector).unwrap().center();
+    click(cx, selector);
+    finish_double_click(cx, position);
+}
+
+fn finish_double_click(cx: &mut VisualTestContext, position: gpui::Point<gpui::Pixels>) {
     // simulate_click emits count=1 even on consecutive calls.
     cx.simulate_event(MouseDownEvent {
         position,
@@ -67,6 +72,7 @@ fn binary_routes_reject_reused_row_indices() {
         size: PDF.len() as u64,
         modified: None,
         permissions: None,
+        identity: None,
     });
     assert!(files.matches_row(0, 0, "/fixture/a.PDF", false));
     assert!(!files.matches_row(1, 0, "/fixture/a.PDF", false));
@@ -75,18 +81,11 @@ fn binary_routes_reject_reused_row_indices() {
     assert!(!files.matches_row(0, 1, "/fixture/a.PDF", false));
 }
 
-#[gpui::test]
-fn binary_routes_guard_edit_double_click_and_tab(cx: &mut TestAppContext) {
-    let fixture = SshFixture::new();
-    let tmp = tempfile::tempdir().unwrap();
-    let pdf = tmp.path().join("a.PDF");
-    let svg = tmp.path().join("b.SvG");
-    let png = tmp.path().join("c.PNG");
-    fs::write(&pdf, PDF).unwrap();
-    fs::write(&svg, "<svg/>").unwrap();
-    image::RgbaImage::from_pixel(3, 2, image::Rgba([255, 8, 72, 255]))
-        .save_with_format(&png, image::ImageFormat::Png)
-        .unwrap();
+fn connected_files<'a>(
+    fixture: &SshFixture,
+    tmp: &tempfile::TempDir,
+    cx: &'a mut TestAppContext,
+) -> (Entity<Workspace>, Entity<Panels>, &'a mut VisualTestContext) {
     cx.update(|cx| {
         panels::init(cx);
         cx.set_global(crate::terminal::PreferenceStore(Ok(tmp.path().to_owned())));
@@ -98,6 +97,7 @@ fn binary_routes_guard_edit_double_click_and_tab(cx: &mut TestAppContext) {
             theme: "paper-white".into(),
             tabs: vec![],
             groups: vec![],
+            detached: vec![],
             active: None,
         });
         ws
@@ -121,6 +121,22 @@ fn binary_routes_guard_edit_double_click_and_tab(cx: &mut TestAppContext) {
     });
     let panel = cx.read_entity(&session, |s, _| s.panels.clone());
     click(cx, "toolbar-Files");
+    (workspace, panel, cx)
+}
+
+#[gpui::test]
+fn binary_routes_guard_edit_double_click_and_tab(cx: &mut TestAppContext) {
+    let fixture = SshFixture::new();
+    let tmp = tempfile::tempdir().unwrap();
+    let pdf = tmp.path().join("a.PDF");
+    let svg = tmp.path().join("b.SvG");
+    let png = tmp.path().join("c.PNG");
+    fs::write(&pdf, PDF).unwrap();
+    fs::write(&svg, "<svg/>").unwrap();
+    image::RgbaImage::from_pixel(3, 2, image::Rgba([255, 8, 72, 255]))
+        .save_with_format(&png, image::ImageFormat::Png)
+        .unwrap();
+    let (workspace, panel, cx) = connected_files(&fixture, &tmp, cx);
     click(cx, "Upload");
     cx.simulate_path_prompt_response(|_| Some(vec![pdf.clone(), svg, png]));
     cx.run_until_parked();
@@ -180,7 +196,7 @@ fn binary_routes_guard_edit_double_click_and_tab(cx: &mut TestAppContext) {
             cx.read_entity(&workspace, |w, _| {
                 w.notice
                     .as_ref()
-                    .is_some_and(|n| n.contains("Remote PDF size changed"))
+                    .is_some_and(|n| n.contains("Remote file size changed"))
             })
         });
         cx.read_entity(&workspace, |w, _| assert_eq!(w.page_ids().count(), 1));
@@ -228,3 +244,5 @@ fn binary_routes_guard_edit_double_click_and_tab(cx: &mut TestAppContext) {
 
 #[path = "detach_tests.rs"]
 mod detach_tests;
+#[path = "selection_tests.rs"]
+mod selection_tests;

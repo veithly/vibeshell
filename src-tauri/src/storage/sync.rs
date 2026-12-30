@@ -2397,6 +2397,26 @@ mod tests {
             external.payload.as_ref().unwrap()["manifestJson"],
             json!(EXTERNAL_MANIFEST)
         );
+        // Only the portable fields travel. The recipient generates its own
+        // local instance, even if installed_at and the whole manifest match.
+        assert_eq!(
+            external.payload.as_ref().unwrap(),
+            &json!({
+                "pluginId": "example.remote-tools", "version": "1.0.0",
+                "source": "external", "enabled": false, "manifestJson": EXTERNAL_MANIFEST,
+                "settingsJson": "{}", "installedAt": 1, "updatedAt": 1,
+            })
+        );
+        let (_other_dir, other) = test_database();
+        other
+            .cloud_sync()
+            .apply_imported_changes(&snapshot.changes)
+            .unwrap();
+        let id = "example.remote-tools";
+        let (_, original) = database.plugin_state(id).unwrap().unwrap();
+        let (_, restored) = other.plugin_state(id).unwrap().unwrap();
+        assert_ne!(original.instance, restored.instance);
+        assert!(!restored.accepts_legacy_bookmark);
 
         // Deleting emits a tombstone like every other entity.
         database

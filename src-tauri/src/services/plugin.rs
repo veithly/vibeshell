@@ -1,6 +1,6 @@
 use crate::plugins::{
-    builtin_catalog, parse_manifest, ManifestValidationPolicy, PluginManifest, PluginPermission,
-    PluginRecord, PluginSource, MAX_PLUGIN_OUTPUT_BYTES,
+    builtin_catalog, parse_manifest, ManifestValidationPolicy, PluginLifetime, PluginManifest,
+    PluginPermission, PluginRecord, PluginSource, MAX_PLUGIN_OUTPUT_BYTES,
 };
 use crate::storage::{Database, PluginInstallation};
 use chrono::Utc;
@@ -95,18 +95,18 @@ pub(crate) async fn run_local_command(
 }
 
 pub(crate) fn list_plugins(db: &Database) -> Result<Vec<PluginRecord>, String> {
-    let installations = db
-        .plugin_installation_list()
-        .map_err(|error| error.to_string())?;
-    let installed_by_id: HashMap<&str, &PluginInstallation> = installations
+    let installations = db.plugin_catalog().map_err(|error| error.to_string())?;
+    let installed_by_id: HashMap<_, _> = installations
         .iter()
-        .map(|installation| (installation.plugin_id.as_str(), installation))
+        .map(|(installation, lifetime)| {
+            (installation.plugin_id.as_str(), (installation, *lifetime))
+        })
         .collect();
 
     let mut records = Vec::new();
     for manifest in builtin_catalog()? {
-        if let Some(installation) = installed_by_id.get(manifest.id.as_str()) {
-            let mut record = record_from_installation(installation)?;
+        if let Some(&(installation, lifetime)) = installed_by_id.get(manifest.id.as_str()) {
+            let mut record = record_from_installation(installation, lifetime)?;
             record.manifest = manifest;
             records.push(record);
         } else {
@@ -118,13 +118,14 @@ pub(crate) fn list_plugins(db: &Database) -> Result<Vec<PluginRecord>, String> {
                 enabled: false,
                 granted_permissions: Vec::new(),
                 installed_at: None,
+                lifetime: None,
             });
         }
     }
 
-    for installation in installations {
+    for (installation, lifetime) in installations {
         if installation.source == PluginSource::External.as_str() {
-            records.push(record_from_installation(&installation)?);
+            records.push(record_from_installation(&installation, lifetime)?);
         }
     }
 
@@ -169,9 +170,10 @@ pub fn install_builtin(db: &Database, plugin_id: &str) -> Result<PluginRecord, S
             .unwrap_or(now),
         updated_at: now,
     };
-    db.plugin_installation_upsert(&installation)
+    let lifetime = db
+        .replace_plugin(&installation)
         .map_err(|error| error.to_string())?;
-    record_from_installation(&installation)
+    record_from_installation(&installation, lifetime)
 }
 
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
@@ -213,9 +215,10 @@ pub fn install_external_manifest(
             .unwrap_or(now),
         updated_at: now,
     };
-    db.plugin_installation_upsert(&installation)
+    let lifetime = db
+        .replace_plugin(&installation)
         .map_err(|error| error.to_string())?;
-    record_from_installation(&installation)
+    record_from_installation(&installation, lifetime)
 }
 
 pub fn set_plugin_enabled(
@@ -223,8 +226,17 @@ pub fn set_plugin_enabled(
     plugin_id: &str,
     enabled: bool,
 ) -> Result<PluginRecord, String> {
-    let mut installation = db
-        .plugin_installation_get(plugin_id)
+    set_plugin_enabled_for(db, plugin_id, enabled, None)
+}
+
+pub(crate) fn set_plugin_enabled_for(
+    db: &Database,
+    plugin_id: &str,
+    enabled: bool,
+    selected: Option<PluginLifetime>,
+) -> Result<PluginRecord, String> {
+    let (mut installation, lifetime) = db
+        .plugin_state(plugin_id)
         .map_err(|error| error.to_string())?
         .ok_or_else(|| format!("Plugin is not installed: {}", plugin_id))?;
     let source = PluginSource::parse(&installation.source)?;
@@ -238,9 +250,10 @@ pub fn set_plugin_enabled(
         "[]".to_string()
     };
     installation.updated_at = Utc::now().timestamp();
-    db.plugin_installation_upsert(&installation)
+    let lifetime = db
+        .update_plugin_grants(&installation, selected.unwrap_or(lifetime))
         .map_err(|error| error.to_string())?;
-    record_from_installation(&installation)
+    record_from_installation(&installation, lifetime)
 }
 
 pub(crate) fn manifest_for_installation(
@@ -262,6 +275,7 @@ pub(crate) fn manifest_for_installation(
 
 pub(crate) fn record_from_installation(
     installation: &PluginInstallation,
+    lifetime: PluginLifetime,
 ) -> Result<PluginRecord, String> {
     let source = PluginSource::parse(&installation.source)?;
     let manifest = manifest_for_installation(installation, &source)?;
@@ -280,6 +294,7 @@ pub(crate) fn record_from_installation(
         granted_permissions,
         settings,
         installed_at: Some(installation.installed_at),
+        lifetime: Some(lifetime),
     })
 }
 

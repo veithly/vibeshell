@@ -9,7 +9,10 @@ mod recordings;
 mod settings;
 mod snippets;
 mod tunnels;
+use crate::i18n::tr;
 use crate::terminal::Preferences;
+pub(crate) use plugins::{PluginKey, PluginPage, SessionDock};
+pub(crate) use profile::validate_key_content;
 pub(crate) use settings::input_colors;
 
 use crate::theme::{Palette, palette};
@@ -20,6 +23,7 @@ use gpui::{
 };
 use gpui_base::input::{Input, InputAccessibility, InputState};
 use profile::ProfileForm;
+pub(crate) use profile::read_key;
 use vibeshell_native_core::AddServerSpec;
 
 pub fn init(cx: &mut App) {
@@ -50,6 +54,7 @@ pub struct Panels {
     page: Page,
     theme: String,
     files: Files,
+    file_list_focus: gpui::FocusHandle,
     recordings: recordings::Recordings,
     snippets: snippets::Snippets,
     tunnels: tunnels::Tunnels,
@@ -61,6 +66,7 @@ pub struct Panels {
     wrap: bool,
     update_wrap: bool,
     settings: settings::SettingsState,
+    pub(crate) settings_gateway: bool,
     settings_focus: gpui::FocusHandle,
 }
 
@@ -76,7 +82,7 @@ fn button(
         .id(label)
         .debug_selector(|| label.into())
         .role(Role::Button)
-        .aria_label(label)
+        .aria_label(tr(cx, label))
         .flex_none()
         .flex()
         .items_center()
@@ -89,25 +95,20 @@ fn button(
         .text_color(p.fg)
         .cursor_pointer()
         .hover(move |b| b.bg(p.bg_hl).text_color(p.fg))
-        .child(label)
+        .child(tr(cx, label))
         .on_click(cx.listener(move |this, _, window, cx| {
             cx.stop_propagation();
-            if this.page == Page::Settings {
-                // The clicked control may replace a focused field or slider.
-                // Keep Escape and workspace shortcuts routed to the window.
-                this.settings_focus.focus(window, cx);
-            }
             on_click(this, window, cx);
             cx.notify();
         }))
 }
 
-fn field(
+pub(crate) fn field<V: 'static>(
     label: &'static str,
     value: &str,
     secret: bool,
     window: &mut Window,
-    cx: &mut Context<Panels>,
+    cx: &mut Context<V>,
 ) -> Entity<InputState> {
     cx.new(|cx| {
         let mut state = InputState::new(window, cx)
@@ -116,14 +117,14 @@ fn field(
             .autocorrect(false);
         state.set_accessibility(
             InputAccessibility::new(Some(Role::TextInput))
-                .with_label(Some(label.into()))
+                .with_label(Some(tr(cx, label).into()))
                 .with_value_exposed(!secret),
         );
         state
     })
 }
 
-fn input(field: &Entity<InputState>, p: Palette) -> Div {
+pub(crate) fn input(field: &Entity<InputState>, p: Palette) -> Div {
     div()
         .flex_1()
         .min_w_0()
@@ -144,10 +145,12 @@ fn row() -> Div {
 
 impl Panels {
     pub fn new(cx: &mut Context<Self>) -> Self {
+        plugins::watch_revocations(cx);
+        Self::watch_prediction(cx);
         cx.observe_global::<Preferences>(|this, cx| {
             let prefs = cx.global::<Preferences>();
             if this.show_hidden != prefs.show_hidden {
-                this.files.clear_selection();
+                this.files.invalidate_rows();
                 this.show_hidden = prefs.show_hidden;
             }
             if this.wrap != prefs.wrap {
@@ -168,6 +171,7 @@ impl Panels {
             page: Page::Files,
             theme: "paper-white".into(),
             files: Files::default(),
+            file_list_focus: cx.focus_handle(),
             recordings: Default::default(),
             snippets: Default::default(),
             tunnels: Default::default(),
@@ -179,17 +183,22 @@ impl Panels {
             wrap: prefs.wrap,
             update_wrap: false,
             settings: Default::default(),
+            settings_gateway: false,
             settings_focus: cx.focus_handle(),
         }
     }
 
     pub fn show(&mut self, page: Page, theme: &str, cx: &mut Context<Self>) {
+        self.files.dismiss_menu();
+        self.files.cancel_delete();
+        self.files.cancel_bound_review();
         if self.page == Page::Connect && page != Page::Connect && !self.saving_profile() {
             // Do not retain abandoned secrets behind another page.
             self.profile = None;
         }
         if page == Page::Settings {
             self.settings.open();
+            self.load_settings_summary(cx);
         } else if self.page == Page::Settings {
             self.hide_preference_review();
         }
@@ -214,11 +223,23 @@ impl Panels {
         cx.notify();
     }
 
+    // Dialog::Settings also hosts session-independent utilities. Only
+    // explicit page routes should replace the workspace.
+    pub(crate) fn page_title(&self) -> Option<&'static str> {
+        match self.page {
+            Page::Settings => Some("Settings"),
+            _ => None,
+        }
+    }
+
     pub fn is_dirty(&self) -> bool {
         self.recording_pending() || self.files.busy() || self.files.dirty() || self.saving_profile()
     }
 
-    fn close(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn close(&mut self, cx: &mut Context<Self>) {
+        self.files.dismiss_menu();
+        self.files.cancel_delete();
+        self.files.cancel_bound_review();
         self.stop_agent();
         self.hide_preference_review();
         if self.saving_profile() {
@@ -256,6 +277,18 @@ impl Render for Panels {
             self.update_wrap = false;
         }
         let p = palette(&self.theme);
+        if self.plugins.session_dock {
+            return self.session_dock_view(window, p, cx);
+        }
+        if self.plugins.standalone {
+            return div()
+                .size_full()
+                .overflow_hidden()
+                .bg(crate::material::current(cx).panel(p))
+                .text_size(px(13.))
+                .text_color(p.fg)
+                .child(self.plugin_view(window, p, cx));
+        }
         if self.performance_geometry().is_some() {
             return self.performance_dock(p, cx);
         }
@@ -292,10 +325,7 @@ impl Render for Panels {
                 },
                 self.profile_view(window, p, cx).into_any_element(),
             ),
-            Page::Settings => (
-                "Settings",
-                self.settings_view(window, p, cx).into_any_element(),
-            ),
+            Page::Settings => return self.settings_view(window, p, cx),
         };
         div()
             .size_full()
@@ -317,8 +347,11 @@ impl Render for Panels {
                         div()
                             .flex_1()
                             .font_weight(FontWeight::SEMIBOLD)
-                            .child(title),
+                            .child(tr(cx, title)),
                     )
+                    .when(self.page == Page::Files, |bar| {
+                        bar.child(self.file_view_switcher(p, cx))
+                    })
                     .child(button(cx, p, "Close", |this, _, cx| this.close(cx))),
             )
             .child(div().flex_1().min_h_0().min_w_0().child(body))

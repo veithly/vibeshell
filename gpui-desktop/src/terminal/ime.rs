@@ -68,6 +68,8 @@ impl EntityInputHandler for Terminal {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.suggestions.dismiss();
+        self.suggestions.exclude_prediction();
         self.preedit = text.to_owned();
         let len = text.encode_utf16().count();
         self.preedit_selection = selection.unwrap_or(len..len);

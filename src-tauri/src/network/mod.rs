@@ -59,7 +59,7 @@ impl std::fmt::Debug for ProxySettings {
     }
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ProxySettingsInput {
     pub mode: ProxyMode,
@@ -71,7 +71,13 @@ pub struct ProxySettingsInput {
     pub password: Option<String>,
 }
 
-#[derive(Debug, Serialize)]
+impl std::fmt::Debug for ProxySettingsInput {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("ProxySettingsInput [REDACTED]")
+    }
+}
+
+#[derive(Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ProxySettingsView {
     pub mode: ProxyMode,
@@ -80,17 +86,55 @@ pub struct ProxySettingsView {
     pub has_password: bool,
 }
 
+/// Keep the encrypted source revision private. The editor only needs to
+/// know whether a saved secret exists, not its bytes.
+#[derive(Clone)]
+pub struct ProxyEdit {
+    expected: Option<String>,
+    saved: ProxySettings,
+}
+
+impl ProxyEdit {
+    pub fn load(database: &Database) -> Result<Self> {
+        let expected = database.get_setting(SETTINGS_KEY)?;
+        let saved = ProxySettings::decode(database, expected.as_deref())?;
+        Ok(Self { expected, saved })
+    }
+
+    pub fn view(&self) -> ProxySettingsView {
+        self.saved.view()
+    }
+
+    pub fn apply(self, database: &Database, input: ProxySettingsInput) -> Result<ProxySettings> {
+        let config = ProxySettings::prepare(database, input, self.saved)?;
+        database.replace_setting(
+            SETTINGS_KEY,
+            self.expected.as_deref(),
+            &serde_json::to_string(&config)?,
+        )?;
+        Ok(config)
+    }
+}
+
 impl ProxySettings {
     pub fn load(database: &Database) -> Result<Self> {
-        let mut config: Self = database
-            .get_setting(SETTINGS_KEY)?
-            .map(|s| serde_json::from_str(&s))
+        Self::decode(database, database.get_setting(SETTINGS_KEY)?.as_deref())
+    }
+    fn decode(database: &Database, raw: Option<&str>) -> Result<Self> {
+        let mut config: Self = raw
+            .map(serde_json::from_str)
             .transpose()
             .context("Saved network configuration is invalid; refusing direct fallback")?
             .unwrap_or_default();
         config.credentials = database.credentials.clone();
         if config.mode == ProxyMode::Custom {
             validate_url(&config.url, false)?;
+        } else if !config.url.is_empty() && validate_url(&config.url, false).is_err() {
+            // Older clients could persist a URL with userinfo while the route
+            // was inactive. Never expose it or reuse those credentials.
+            config.url.clear();
+            config.username.clear();
+            config.encrypted_password.clear();
         }
         Ok(config)
     }
@@ -102,8 +146,10 @@ impl ProxySettings {
             has_password: !self.encrypted_password.is_empty(),
         }
     }
-    pub fn save(database: &Database, mut input: ProxySettingsInput) -> Result<Self> {
-        let old = Self::load(database)?;
+    pub fn save(database: &Database, input: ProxySettingsInput) -> Result<Self> {
+        ProxyEdit::load(database)?.apply(database, input)
+    }
+    fn prepare(database: &Database, mut input: ProxySettingsInput, old: Self) -> Result<Self> {
         if input.mode != ProxyMode::Custom && input.url.is_empty() && input.username.is_empty() {
             input.url = old.url.clone();
             input.username = old.username.clone();
@@ -115,7 +161,7 @@ impl ProxySettings {
             "Invalid proxy username"
         );
         let url = input.url.trim().to_string();
-        if input.mode == ProxyMode::Custom {
+        if input.mode == ProxyMode::Custom || !url.is_empty() {
             validate_url(&url, false)?;
         }
         let encrypted_password = match input.password {
@@ -145,7 +191,6 @@ impl ProxySettings {
             encrypted_password,
             credentials: database.credentials.clone(),
         };
-        database.set_setting(SETTINGS_KEY, &serde_json::to_string(&config)?)?;
         Ok(config)
     }
     fn authenticated_url(&self) -> Result<reqwest::Url> {
@@ -361,7 +406,8 @@ mod tests {
     #[test]
     fn settings_preserve_secret_bytes_and_never_return_or_log_password() {
         let dir = tempfile::tempdir().unwrap();
-        let db = Database::new_at(dir.path().join("proxy.db")).unwrap();
+        let db =
+            Database::new_isolated_at(dir.path().canonicalize().unwrap().join("proxy.db")).unwrap();
         let input = ProxySettingsInput {
             mode: ProxyMode::Custom,
             url: "socks5h://proxy.invalid:1080".into(),
@@ -397,6 +443,48 @@ mod tests {
         )
         .is_err());
     }
+    #[test]
+    fn inactive_proxy_details_cannot_expose_url_credentials() {
+        let dir = tempfile::tempdir().unwrap();
+        let db =
+            Database::new_isolated_at(dir.path().canonicalize().unwrap().join("proxy.db")).unwrap();
+        let raw = r#"{"mode":"direct","url":"http://old:hidden@proxy.invalid","username":"old","encryptedPassword":"omitted"}"#;
+        db.set_setting(SETTINGS_KEY, raw).unwrap();
+        let view = ProxyEdit::load(&db).unwrap().view();
+        assert!(view.url.is_empty() && view.username.is_empty() && !view.has_password);
+        let input = ProxySettingsInput {
+            mode: ProxyMode::System,
+            url: "http://old:hidden@proxy.invalid".into(),
+            username: String::new(),
+            password: None,
+        };
+        assert!(ProxySettings::save(&db, input).is_err());
+        assert_eq!(db.get_setting(SETTINGS_KEY).unwrap().as_deref(), Some(raw));
+    }
+    #[test]
+    fn stale_network_editor_cannot_revert_another_route_or_its_credentials() {
+        let dir = tempfile::tempdir().unwrap();
+        let db =
+            Database::new_isolated_at(dir.path().canonicalize().unwrap().join("proxy.db")).unwrap();
+        let stale = ProxyEdit::load(&db).unwrap();
+        let update = |host: &str| ProxySettingsInput {
+            mode: ProxyMode::Custom,
+            url: format!("socks5h://{host}:1080"),
+            username: "fixture".into(),
+            password: Some("never-reused".into()),
+        };
+        ProxySettings::save(&db, update("new.invalid")).unwrap();
+        assert!(stale
+            .apply(&db, update("stale.invalid"))
+            .unwrap_err()
+            .to_string()
+            .contains("changed"));
+        assert_eq!(
+            ProxyEdit::load(&db).unwrap().view().url,
+            "socks5h://new.invalid:1080"
+        );
+    }
+
     #[test]
     fn malformed_proxies_and_url_credentials_fail_closed() {
         for bad in [

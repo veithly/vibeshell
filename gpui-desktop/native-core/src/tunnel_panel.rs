@@ -130,7 +130,9 @@ impl Backend {
             .await
             .ok_or_else(|| anyhow!("SSH session closed."))?;
         ensure!(
-            session.server_id == server_id && session.get_state().await == SessionState::Connected,
+            session.container.is_none()
+                && session.server_id == server_id
+                && session.get_state().await == SessionState::Connected,
             "The selected SSH session no longer matches this profile."
         );
         let manager = self

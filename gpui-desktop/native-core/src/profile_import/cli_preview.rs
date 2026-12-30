@@ -99,11 +99,8 @@ struct Candidate {
     teleport_proxy: Option<String>,
 }
 
-impl Candidate {
-    fn project(self) -> Result<ProfileDraft> {
-        // The old OpenSSH exporter can truncate a jump chain, user and port.
-        // Even a matching alias cannot establish the intended route.
-        ensure!(self.jump_host.is_none());
+impl Endpoint {
+    pub(super) fn validate_identity(&self) -> Result<()> {
         ensure!(displayable(&self.name) && uuid::Uuid::parse_str(&self.name).is_err());
         ensure!(!self.name.contains("://") && !self.name.starts_with("enc:v1:"));
         ensure!(self.port != 0 && displayable(&self.username) && displayable(&self.host));
@@ -111,33 +108,54 @@ impl Candidate {
             !self.username.contains(['@', ':', '/', '\\'])
                 && !self.username.contains(char::is_whitespace)
         );
+        Ok(())
+    }
+
+    pub(super) fn validate_ssh_host(&self) -> Result<()> {
+        ensure!(
+            self.host.parse::<IpAddr>().is_ok()
+                || (self.host.len() <= 253
+                    && self.host.split('.').all(|part| {
+                        !part.is_empty()
+                            && part.len() <= 63
+                            && !part.starts_with('-')
+                            && !part.ends_with('-')
+                            && part
+                                .bytes()
+                                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+                    }))
+        );
+        Ok(())
+    }
+}
+
+impl Candidate {
+    fn project(self) -> Result<ProfileDraft> {
+        // The old OpenSSH exporter can truncate a jump chain, user and port.
+        // Even a matching alias cannot establish the intended route.
+        ensure!(self.jump_host.is_none());
+        let target = Endpoint {
+            name: self.name,
+            host: self.host,
+            username: self.username,
+            port: self.port,
+        };
+        target.validate_identity()?;
         let login = match (self.connection_kind, self.source) {
             (ConnectionKind::Teleport, Kind::Teleport) => {
                 ensure!(
-                    self.port == 22
+                    target.port == 22
                         && self.key_path.is_none()
                         && self.auth_type == AuthType::Password
                 );
                 let proxy = self.teleport_proxy.as_deref().unwrap_or_default();
                 ensure!(displayable(proxy));
-                crate::teleport::TeleportTarget::new(proxy, &self.username, &self.host)?;
+                crate::teleport::TeleportTarget::new(proxy, &target.username, &target.host)?;
                 Login::Teleport
             }
             (ConnectionKind::Ssh, Kind::OpenSsh | Kind::Putty | Kind::Tabby | Kind::Vibeshell) => {
                 ensure!(self.teleport_proxy.is_none());
-                ensure!(
-                    self.host.parse::<IpAddr>().is_ok()
-                        || (self.host.len() <= 253
-                            && self.host.split('.').all(|part| {
-                                !part.is_empty()
-                                    && part.len() <= 63
-                                    && !part.starts_with('-')
-                                    && !part.ends_with('-')
-                                    && part.bytes().all(|b| {
-                                        b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_')
-                                    })
-                            }))
-                );
+                target.validate_ssh_host()?;
                 match self.auth_type {
                     AuthType::Password if self.key_path.is_none() => Login::Password,
                     AuthType::Key | AuthType::KeyWithPassphrase => Login::Key,
@@ -147,12 +165,7 @@ impl Candidate {
             _ => anyhow::bail!("Inconsistent transport metadata"),
         };
         Ok(ProfileDraft {
-            target: Endpoint {
-                name: self.name,
-                host: self.host,
-                username: self.username,
-                port: self.port,
-            },
+            target,
             login,
             // Never carry arbitrary tags, free-form source metadata or legacy IDs.
             tags: vec![self.source.tag().into()],

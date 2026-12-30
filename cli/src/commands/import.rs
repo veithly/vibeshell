@@ -15,8 +15,23 @@ pub fn run(
     proxy: Option<String>,
     user: Option<String>,
 ) -> Result<()> {
+    let native = crate::GPUI_PROFILE.get().is_some();
     let preview = if source == ImportSourceKind::Teleport {
-        vibeshell_core::network::initialize(std::sync::Arc::new(vibeshell_core::Database::new()?));
+        if native {
+            use vibeshell_core::{
+                ipc::IpcMessage,
+                network::{ProxyMode, ProxySettingsView},
+            };
+            let route: ProxySettingsView =
+                crate::ipc_support::profile_request(IpcMessage::ProfileRoute { update: None })?;
+            if route.mode != ProxyMode::Direct {
+                bail!("Teleport tsh cannot enforce the GPUI desktop’s proxy settings. Select Direct before importing.");
+            }
+        } else {
+            vibeshell_core::network::initialize(std::sync::Arc::new(
+                vibeshell_core::Database::new()?,
+            ));
+        }
         if path.is_some() {
             bail!("Teleport uses --proxy, not --path");
         }
@@ -43,8 +58,15 @@ pub fn run(
         return Ok(());
     }
 
-    let database = vibeshell_core::Database::new().context("Failed to open VibeShell database")?;
-    let report = import_preview(&database, &preview)?;
+    let report = if native {
+        crate::ipc_support::profile_request(vibeshell_core::ipc::IpcMessage::ProfileImport {
+            preview,
+        })?
+    } else {
+        let database =
+            vibeshell_core::Database::new().context("Failed to open VibeShell database")?;
+        import_preview(&database, &preview)?
+    };
     if json {
         println!("{}", serde_json::to_string_pretty(&report)?);
     } else {

@@ -26,6 +26,10 @@ impl CredentialScope {
         })))
     }
 
+    pub(crate) fn profile_root(&self) -> Option<&std::path::Path> {
+        self.0.as_ref().map(|profile| profile.root.as_path())
+    }
+
     pub fn get(&self) -> Result<&Crypto> {
         let Some(profile) = &self.0 else {
             return Crypto::device();
@@ -223,6 +227,15 @@ impl Crypto {
                 return Err(error).context("Device key files are missing or unreadable; refusing to replace existing key material");
             }
         };
+        let key = Self::from_backup_material(&key_hex, &salt)?;
+        set_private(&key_path)?;
+        set_private(&salt_path)?;
+        Ok(key)
+    }
+
+    /// Derive from an explicitly selected offline copy without creating a
+    /// lock file, changing permissions or generating replacement material.
+    pub(crate) fn from_backup_material(key_hex: &str, salt: &[u8]) -> Result<Self> {
         let key_hex = key_hex.trim();
         if key_hex.len() != KEY_LEN * 2
             || !key_hex.bytes().all(|byte| byte.is_ascii_hexdigit())
@@ -230,9 +243,7 @@ impl Crypto {
         {
             return Err(anyhow!("Invalid device key files; restore them from backup instead of generating a new key"));
         }
-        set_private(&key_path)?;
-        set_private(&salt_path)?;
-        Self::from_password(key_hex, &salt)
+        Self::from_password(key_hex, salt)
     }
 }
 

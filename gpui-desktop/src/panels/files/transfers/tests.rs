@@ -34,6 +34,9 @@ fn confirm_and_download_batches_on_one_session(cx: &mut TestAppContext) {
     let fixture = SshFixture::new();
     cx.update(|cx| {
         panels::init(cx);
+        cx.update_global::<crate::terminal::Preferences, _>(|p, _| {
+            p.language = crate::i18n::Language::En
+        });
         cx.set_global(Theme("paper-white".into()));
     });
     let (workspace, cx) = cx.add_window_view(|window, cx| {
@@ -64,6 +67,7 @@ fn confirm_and_download_batches_on_one_session(cx: &mut TestAppContext) {
         cx.read_entity(&session, |s, _| s.connected.is_some())
     });
     let panel = cx.read_entity(&session, |s, _| s.panels.clone());
+    crate::ui_tests::open_more(cx);
     click(cx, "toolbar-Files");
     let tmp = tempfile::tempdir().unwrap();
     let a = tmp.path().join("a.txt");
@@ -76,6 +80,7 @@ fn confirm_and_download_batches_on_one_session(cx: &mut TestAppContext) {
         assert!(cx.read_entity(&session, |s, cx| s.dirty(cx)));
         // Keep a pending picker, visit another action, then Close. Returning
         // to Files must discard that action as well as its visual review.
+        crate::ui_tests::open_workspace_tools(cx);
         click(cx, "toolbar-Recordings");
         click(cx, "Record SSH output");
         assert!(cx.debug_bounds("Start recording").is_some());
@@ -156,11 +161,11 @@ fn confirm_and_download_batches_on_one_session(cx: &mut TestAppContext) {
             Some(vec![folder.clone()])
         });
         cx.run_until_parked();
-        cx.read_entity(&panel, |p, _| {
+        cx.read_entity(&panel, |p, cx| {
             let Some(Prompt::Transfer(plan)) = &p.files.prompt else {
                 panic!("Missing folder confirmation")
             };
-            let review = plan.review();
+            let review = plan.review(cx);
             assert!(review.contains("including hidden files") && review.contains("/fixture/tree"));
         });
     };

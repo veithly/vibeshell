@@ -19,13 +19,22 @@ pub enum PostLogin {
 }
 
 /// Credentials for SSH authentication
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub enum SshCredential {
     Password(String),
     PrivateKey {
         key: String,
         passphrase: Option<String>,
     },
+}
+
+impl std::fmt::Debug for SshCredential {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Password(_) => "Password(<redacted>)",
+            Self::PrivateKey { .. } => "PrivateKey(<redacted>)",
+        })
+    }
 }
 
 impl SshCredential {
@@ -117,7 +126,10 @@ pub struct SessionManager {
     pub agent_input_tracker: Arc<crate::mcp::SharedAgentInputTracker>,
     pub(crate) local_shell_manager: std::sync::OnceLock<Arc<crate::local_shell::LocalShellManager>>,
     sessions: Arc<RwLock<HashMap<String, Arc<Session>>>>,
-    // Only implicit opens for the same profile contend. Never lock the session
+    // File-only connections are private to their IPC stream. They count for
+    // deletion protection without becoming reusable or attachable terminals.
+    file_sessions: std::sync::Mutex<Vec<std::sync::Weak<Session>>>,
+    // Only opens for the same profile contend. Never lock the session
     // list across an SSH handshake or block connections to other servers.
     opening: std::sync::Mutex<HashMap<String, std::sync::Weak<tokio::sync::Mutex<()>>>>,
     database: Arc<Database>,
@@ -145,17 +157,30 @@ impl SessionManager {
             .lock_for_input(id)
             .await
             .map_err(anyhow::Error::msg)?;
-        let (checkpoint, commands, sensitive) = self
-            .agent_input_tracker
-            .checkpoint_and_observe_sensitive(id, &String::from_utf8_lossy(data), &[], false, false)
-            .await;
-        if let Err(error) = self
-            .write_keyboard_input(&session, data, commands, sensitive, false)
-            .await
-        {
-            self.agent_input_tracker.restore(checkpoint).await;
-            return Err(error);
-        }
+        self.send_locked_keyboard_input(&session, data).await
+    }
+
+    /// A busy input lane is not an SSH failure. Never queue native keystrokes
+    /// behind an approval: they would be delivered in a different shell state.
+    pub async fn try_send_keyboard_input(&self, session: &Session, data: &[u8]) -> Result<bool> {
+        let Some(_guard) = self.agent_input_tracker.try_lock_session(&session.id) else {
+            return Ok(false);
+        };
+        self.send_locked_keyboard_input(session, data).await?;
+        Ok(true)
+    }
+
+    pub(crate) async fn send_locked_keyboard_input(
+        &self,
+        session: &Session,
+        data: &[u8],
+    ) -> Result<()> {
+        let (checkpoint, commands, sensitive) =
+            self.agent_input_tracker.observe_keyboard(&session.id, data);
+        let pending = self.agent_input_tracker.pending(checkpoint);
+        self.write_keyboard_input(session, data, commands, sensitive, false)
+            .await?;
+        pending.commit();
         Ok(())
     }
 
@@ -185,6 +210,13 @@ impl SessionManager {
         }
         let db = self.database.clone();
         let id = session.id.clone();
+        let endpoint =
+            if !cli && session.container.is_none() && db.credentials.profile_root().is_some() {
+                session.document_endpoint.clone()
+            } else {
+                None
+            };
+        let revision = endpoint.as_ref().and(session.document_route_revision);
         let submitted_at = chrono::Utc::now().timestamp_millis();
         tokio::spawn(async move {
             let mut line = Vec::new();
@@ -217,9 +249,12 @@ impl SessionManager {
                     status: crate::mcp::server::AgentActivityStatus::Succeeded,
                     timestamp: submitted_at,
                 };
-                if let Err(error) =
-                    db.activity_record_origin(&event, Some(if cli { "cli" } else { "user" }))
-                {
+                if let Err(error) = db.record_input_activity(
+                    &event,
+                    Some(if cli { "cli" } else { "user" }),
+                    endpoint.as_ref(),
+                    revision,
+                ) {
                     log::error!("Could not save submitted input history: {error}");
                 }
             }
@@ -230,6 +265,7 @@ impl SessionManager {
         Self {
             sessions: Arc::new(RwLock::new(HashMap::new())),
             opening: Default::default(),
+            file_sessions: Default::default(),
             agent_input_tracker: Arc::new(crate::mcp::SharedAgentInputTracker::default()),
             local_shell_manager: std::sync::OnceLock::new(),
             database,
@@ -323,19 +359,33 @@ impl SessionManager {
         pty: Option<PtyConfig>,
         post_login: PostLogin,
     ) -> Result<Arc<Session>> {
-        let credential = if self.is_teleport_server(server_name)? {
-            SshCredential::Password(String::new())
+        // Preserve the saved-profile contract before entering the shared
+        // route resolver: callers historically receive an actionable
+        // credential error (rather than a phantom connecting session) when
+        // no saved secret exists. The resolver repeats this check inside its
+        // transaction to close the edit/connect race.
+        if !self.is_teleport_server(server_name)? {
+            self.database
+                .credential_get(server_name)?
+                .ok_or_else(|| {
+                    anyhow!(
+                        "No saved credentials for server '{server_name}'. Save credentials in VibeShell before connecting"
+                    )
+                })?;
+        }
+        let _guard = if self.database.credentials.profile_root().is_some() {
+            Some(self.reserve_open(server_name).await?)
         } else {
-            let stored = self.database.credential_get(server_name)?
-                .ok_or_else(|| anyhow!("No saved credentials for server '{server_name}'. Save credentials in VibeShell before connecting"))?;
-            SshCredential::from_stored(stored)?
+            None
         };
-        self.connect_with_policy(server_name, credential, pty, post_login)
+        self.connect_with_policy(server_name, None, pty, post_login)
             .await
     }
 
-    /// Atomically reuse or open a persistent shell. `true` means reused.
-    pub async fn open_saved(&self, server_name: &str) -> Result<(Arc<Session>, bool)> {
+    pub(crate) async fn reserve_open(
+        &self,
+        server_name: &str,
+    ) -> Result<tokio::sync::OwnedMutexGuard<()>> {
         let lock = {
             let mut opening = self.opening.lock().expect("session open locks poisoned");
             opening.retain(|_, lock| lock.strong_count() > 0);
@@ -346,16 +396,51 @@ impl SessionManager {
                 lock
             })
         };
-        let _guard = tokio::time::timeout(Duration::from_secs(5), lock.lock()).await
-            .context("A connection to this server is already in progress. Wait for it instead of opening another session")?;
+        tokio::time::timeout(Duration::from_secs(5), lock.lock_owned()).await
+            .context("A connection to this server is already in progress. Wait for it instead of opening another session")
+    }
+
+    /// Atomically reuse or open a persistent shell. UI and IPC share this gate.
+    pub async fn open_saved(&self, server_name: &str) -> Result<(Arc<Session>, bool)> {
+        let _guard = self.reserve_open(server_name).await?;
         if let Some(session) = self.find_reusable_by_server_name(server_name).await {
             return Ok((session, true));
         }
         Ok((
-            self.create_saved(server_name, Some(PtyConfig::default()))
-                .await?,
+            self.connect_with_policy(
+                server_name,
+                None,
+                Some(PtyConfig::default()),
+                PostLogin::RunConfigured,
+            )
+            .await?,
             false,
         ))
+    }
+
+    /// Route selection and authentication happen once, in the desktop. No
+    /// temporary connection is ever published to the terminal manager.
+    pub(crate) async fn file_connection(
+        self: &Arc<Self>,
+        name: &str,
+    ) -> Result<(Arc<Self>, Arc<Session>, bool)> {
+        let _guard = self.reserve_open(name).await?;
+        if let Some(session) = self.find_reusable_by_server_name(name).await {
+            return Ok((self.clone(), session, true));
+        }
+        let trust = self
+            .fingerprint_store
+            .get()
+            .context("Desktop trust store unavailable")?;
+        let files = Arc::new(Self::new(self.database.clone()));
+        files.set_fingerprint_store(trust.clone());
+        let session = files
+            .connect_with_policy(name, None, Some(PtyConfig::default()), PostLogin::Skip)
+            .await?;
+        let mut active = self.file_sessions.lock().unwrap();
+        active.retain(|s| s.strong_count() > 0);
+        active.push(Arc::downgrade(&session));
+        Ok((files, session, false))
     }
 
     pub async fn list(&self) -> Vec<SessionInfo> {
@@ -395,17 +480,26 @@ impl SessionManager {
     }
 
     pub async fn find_reusable_by_server_name(&self, server_name: &str) -> Option<Arc<Session>> {
-        // A session is only reusable if the server config has not changed since
-        // the session was created. Otherwise stale connections would mask
-        // config updates (host/port/auth edits appearing to "not apply").
-        let server_updated_at = self
+        let server = self.database.server_get_by_name(server_name).ok()??;
+        let revision = self
             .database
-            .server_get_by_name(server_name)
-            .ok()
-            .flatten()
-            .map(|server| server.updated_at)
-            .unwrap_or(0);
+            .with_server_route(
+                &server.id,
+                rusqlite::TransactionBehavior::Deferred,
+                |record, jump, _| {
+                    anyhow::ensure!(record.name == server_name, "Server name changed");
+                    Session::route_revision(&record, jump.as_ref())
+                },
+            )
+            .ok()?;
+        self.reusable_route(&server.id, revision).await
+    }
 
+    pub(crate) async fn reusable_route(
+        &self,
+        server_id: &str,
+        revision: [u8; 32],
+    ) -> Option<Arc<Session>> {
         let sessions = {
             let sessions = self.sessions.read().await;
             sessions.values().cloned().collect::<Vec<_>>()
@@ -413,18 +507,12 @@ impl SessionManager {
 
         let mut reusable = Vec::new();
         for session in sessions {
-            if session.server_name != server_name || session.container.is_some() {
+            if session.server_id != server_id
+                || session.container.is_some()
+                || session.document_route_revision != Some(revision)
+            {
                 continue;
             }
-
-            if session.created_at() < server_updated_at {
-                debug!(
-                    "[SessionManager] Skipping stale session {} (server '{}' updated after session creation)",
-                    session.id, server_name
-                );
-                continue;
-            }
-
             if matches!(session.get_state().await, SessionState::Connected) {
                 reusable.push(session);
             }
@@ -432,7 +520,48 @@ impl SessionManager {
 
         reusable
             .into_iter()
-            .min_by_key(|session| session.created_at())
+            .min_by(|a, b| (a.created_at(), &a.id).cmp(&(b.created_at(), &b.id)))
+    }
+
+    /// A native delete never disconnects a user or silently converts a jump
+    /// route into a direct connection. Serialize with opens, then let SQLite
+    /// check the exact reviewed row and dependent routes in one transaction.
+    pub async fn remove_reviewed_profile(&self, server: &Server) -> Result<()> {
+        let _guard = self.reserve_open(&server.name).await?;
+        let mut sessions: Vec<_> = self
+            .sessions
+            .read()
+            .await
+            .values()
+            .filter(|s| s.server_id == server.id)
+            .cloned()
+            .collect();
+        sessions.extend(
+            self.file_sessions
+                .lock()
+                .unwrap()
+                .iter()
+                .filter_map(std::sync::Weak::upgrade)
+                .filter(|s| s.server_id == server.id),
+        );
+        for session in sessions {
+            anyhow::ensure!(
+                !matches!(
+                    session.get_state().await,
+                    SessionState::Connected | SessionState::Connecting
+                ),
+                "Close the server’s active sessions before removing it."
+            );
+        }
+        self.database.server_delete_reviewed(server)
+    }
+
+    pub(crate) async fn remove_saved_profile(&self, id: &str) -> Result<()> {
+        let server = self
+            .database
+            .server_get(id)?
+            .context("Profile no longer exists.")?;
+        self.remove_reviewed_profile(&server).await
     }
 
     /// Kill all sessions belonging to a server. Returns the killed session ids
@@ -663,7 +792,7 @@ impl SessionManager {
     ) -> Result<Arc<Session>> {
         self.connect_with_policy(
             server_name,
-            credential,
+            Some(credential),
             pty_config,
             PostLogin::RunConfigured,
         )
@@ -673,55 +802,39 @@ impl SessionManager {
     async fn connect_with_policy(
         &self,
         server_name: &str,
-        credential: SshCredential,
+        credential: Option<SshCredential>,
         pty_config: Option<PtyConfig>,
         post_login: PostLogin,
     ) -> Result<Arc<Session>> {
-        info!(
-            "[SessionManager] Creating session for server '{}'",
-            server_name
-        );
-
-        let server = self
+        let selected = self
             .database
             .server_get_by_name(server_name)?
-            .ok_or_else(|| {
-                error!("[SessionManager] Server not found: {}", server_name);
-                anyhow!("Server not found: {}", server_name)
-            })?;
-        let jump = if let Some(jump_id) = server
-            .jump_host_id
-            .as_ref()
-            .filter(|_| !server.is_teleport())
-        {
-            let jump_server = self.database.server_get(jump_id)?.ok_or_else(|| {
-                error!("[SessionManager] Jump host server not found: {}", jump_id);
-                anyhow!("Jump host server not found: {}", jump_id)
-            })?;
-            if jump_server.is_teleport() {
-                anyhow::bail!("A Teleport profile cannot be used as a raw SSH jump host");
-            }
-
-            // Get saved credentials for jump host
-            let jump_cred = self
-                .database
-                .credential_get(&jump_server.name)?
-                .ok_or_else(|| {
-                    error!(
-                        "[SessionManager] No saved credentials for jump host '{}'",
-                        jump_server.name
-                    );
-                    anyhow!(
-                        "No saved credentials for jump host '{}'. Please save credentials first.",
-                        jump_server.name
-                    )
-                })?;
-
-            Some((jump_server, jump_cred))
-        } else {
-            None
+            .ok_or_else(|| anyhow!("Server not found: {server_name}"))?;
+        // A concurrent rename, credential edit or jump change must not combine
+        // a login from one profile with an endpoint from another.
+        let (server, stored, jump) = self.database.with_server_route(
+            &selected.id,
+            rusqlite::TransactionBehavior::Deferred,
+            |server, jump, conn| {
+                anyhow::ensure!(selected == server, "Server changed. Review the route and reconnect.");
+                let load = |s: &Server| {
+                    self.database.credential_get_on(conn, &s.name)?.ok_or_else(|| anyhow!(
+                        "No saved credentials for server '{}'. Save credentials in VibeShell before connecting",
+                        s.name
+                    ))
+                };
+                let stored = (credential.is_none() && !server.is_teleport())
+                    .then(|| load(&server)).transpose()?;
+                let jump = jump.map(|s| load(&s).map(|c| (s, c))).transpose()?;
+                Ok((server, stored, jump))
+            },
+        )?;
+        let credential = match (credential, stored) {
+            (Some(c), _) => c,
+            (_, Some(c)) => SshCredential::from_stored(c)?,
+            _ => SshCredential::Password(String::new()), // tsh authenticates Teleport
         };
-        self.connect_resolved(server, credential, jump, pty_config, post_login)
+        self.connect_resolved(server, credential, jump, pty_config, post_login, None)
             .await
     }
 
@@ -734,7 +847,9 @@ impl SessionManager {
         jump: Option<(Server, crate::storage::database::Credential)>,
         pty_config: Option<PtyConfig>,
         post_login: PostLogin,
+        timing: Option<crate::ssh::client::TransportTiming>,
     ) -> Result<Arc<Session>> {
+        let revision = Session::route_revision(&server, jump.as_ref().map(|(host, _)| host))?;
         // Apply before branching into Teleport or SSH (including ProxyJump).
         if post_login == PostLogin::Skip {
             server.post_login_command = None;
@@ -746,7 +861,9 @@ impl SessionManager {
         );
 
         if server.is_teleport() {
-            return self.create_teleport_session(server, pty_config).await;
+            return self
+                .create_teleport_session(server, revision, pty_config)
+                .await;
         }
 
         // Create channels for input/output
@@ -757,7 +874,12 @@ impl SessionManager {
         let (ssh_output_tx, mut ssh_output_rx) = tokio::sync::mpsc::channel::<Vec<u8>>(256);
 
         // Create the session
-        let session = Arc::new(Session::for_profile(&server, input_tx, output_tx.clone()));
+        let session = Arc::new(Session::for_profile(
+            &server,
+            revision,
+            input_tx,
+            output_tx.clone(),
+        ));
 
         info!("[SessionManager] Session created with ID: {}", session.id);
 
@@ -777,7 +899,7 @@ impl SessionManager {
 
             // Create a separate SSH client for the jump host (with a dummy output channel)
             let (jump_output_tx, _jump_output_rx) = tokio::sync::mpsc::channel::<Vec<u8>>(16);
-            let mut jump_ssh = SshClient::new(jump_output_tx);
+            let mut jump_ssh = SshClient::with_timing(jump_output_tx, timing);
             // TOFU: the jump host's key must be verified too — its credentials
             // are sent during this handshake, so an untrusted/changed key must
             // abort before authentication.
@@ -820,10 +942,24 @@ impl SessionManager {
                 let handle = handle_guard
                     .as_ref()
                     .ok_or_else(|| anyhow!("Jump host SSH session not available"))?;
-                handle
-                    .channel_open_direct_tcpip(&server.host, server.port as u32, "127.0.0.1", 0)
-                    .await
-                    .map_err(|e| anyhow!("Failed to open tunnel through jump host: {}", e))?
+                let open = handle.channel_open_direct_tcpip(
+                    &server.host,
+                    server.port as u32,
+                    "127.0.0.1",
+                    0,
+                );
+                match timing {
+                    Some(t) => tokio::time::timeout(t.connect_timeout, open)
+                        .await
+                        .map_err(|_| {
+                            anyhow!(
+                                "SSH jump tunnel timed out after {}s",
+                                t.connect_timeout.as_secs()
+                            )
+                        })?,
+                    None => open.await,
+                }
+                .map_err(|e| anyhow!("Failed to open tunnel through jump host: {}", e))?
             };
 
             info!("[SessionManager] Tunnel through jump host established");
@@ -860,7 +996,7 @@ impl SessionManager {
             let bridge_guard = JumpBridgeGuard::new(bridge_handle);
 
             // Now connect the target SSH through our local bridge
-            let mut ssh_client = SshClient::new(ssh_output_tx);
+            let mut ssh_client = SshClient::with_timing(ssh_output_tx, timing);
             ssh_client.use_internal_bridge();
             // TOFU: the SSH handshake traverses the jump tunnel, so the key
             // presented during this handshake belongs to the TARGET server.
@@ -902,7 +1038,7 @@ impl SessionManager {
             bridge_guard.keep_alive();
         } else {
             // === Direct Connection (no jump host) ===
-            let mut ssh_client = SshClient::new(ssh_output_tx);
+            let mut ssh_client = SshClient::with_timing(ssh_output_tx, timing);
             // TOFU: verify the server's host key before credentials are sent.
             ssh_client.set_host_key_check(self.host_key_check(&server.host, server.port)?);
 
@@ -1038,11 +1174,12 @@ impl SessionManager {
     async fn create_teleport_session(
         &self,
         server: Server,
+        revision: [u8; 32],
         pty_config: Option<PtyConfig>,
     ) -> Result<Arc<Session>> {
         let (input_tx, mut input_rx) = tokio::sync::mpsc::channel::<Vec<u8>>(256);
         let (output_tx, _) = tokio::sync::broadcast::channel::<Vec<u8>>(256);
-        let session = Arc::new(Session::for_profile(&server, input_tx, output_tx));
+        let session = Arc::new(Session::for_profile(&server, revision, input_tx, output_tx));
 
         self.attach_teleport(&session, &server, pty_config).await?;
 

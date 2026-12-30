@@ -1,14 +1,43 @@
 //! Platform window affordances. Only a blank gutter can arm an OS drag.
 //! A tab drag, split resize, terminal selection or toolbar press never bubbles
 //! through the gutter, even if the pointer subsequently moves across it.
-use crate::{Workspace, theme::Palette};
+mod controls;
+mod menu;
+mod tabs;
+use crate::Workspace;
+pub(crate) use controls::controls;
 use gpui::{
     App, Bounds, Context, CursorStyle, Decorations, Div, MouseButton, MouseMoveEvent, Pixels,
     Point, ResizeEdge, TitlebarOptions, Window, WindowBounds, WindowControlArea, WindowDecorations,
     WindowOptions, div, point, prelude::*, px, size,
 };
+pub(crate) use menu::{Menu, Tool};
 
 pub const HEIGHT: f32 = 48.;
+
+impl Workspace {
+    /// Deliberately narrower than session_tabs: a window may only operate
+    /// on its own terminals, never a source moved to another window.
+    pub(crate) fn chrome_target(
+        &self,
+        page: Option<crate::PageId>,
+        cx: &App,
+    ) -> Option<&crate::Tab> {
+        let id = page?;
+        if let Some(tab) = self.tabs.iter().find(|t| t.id == id) {
+            return Some(tab);
+        }
+        let origin = if let Some(plugin) = self.plugin_pages.get(&id) {
+            plugin.origin()?
+        } else {
+            self.document_terminal(id, cx)?
+        };
+        self.tabs.iter().find(|t| {
+            let s = t.session.read(cx);
+            t.session.entity_id() == origin && !s.ended && s.connected.is_some()
+        })
+    }
+}
 
 pub fn options(cx: &App) -> WindowOptions {
     let bounds = Bounds::centered(None, size(px(1200.), px(800.)), cx);
@@ -101,55 +130,6 @@ pub fn gutter(cx: &Context<Workspace>) -> Div {
                 }),
             )
         })
-}
-
-pub fn controls(window: &Window, p: Palette, cx: &Context<Workspace>) -> Div {
-    let mut bar = div().h_full().flex().flex_none().items_center();
-    let linux = cfg!(target_os = "linux");
-    if cfg!(target_os = "macos")
-        || (linux && matches!(window.window_decorations(), Decorations::Server))
-    {
-        return bar;
-    }
-    if linux {
-        bar = bar.gap(px(4.)).px(px(8.));
-    }
-    for (id, label) in [
-        ("min", "−"),
-        ("max", if window.is_maximized() { "❐" } else { "□" }),
-        ("close", "×"),
-    ] {
-        bar = bar.child(
-            div()
-                .id(id)
-                .flex()
-                .items_center()
-                .justify_center()
-                .text_size(px(16.))
-                .when(linux, |d| {
-                    d.size(px(28.))
-                        .rounded_full()
-                        .border_1()
-                        .border_color(p.bg_hl)
-                        .bg(p.bg)
-                })
-                .when(!linux, |d| d.h_full().w(px(44.)))
-                .hover(move |s| {
-                    if id == "close" {
-                        s.bg(p.red).text_color(p.on_accent)
-                    } else {
-                        s.bg(p.bg_hl)
-                    }
-                })
-                .child(label)
-                .on_click(cx.listener(move |this, _, window, cx| match id {
-                    "min" => window.minimize_window(),
-                    "max" => window.zoom_window(),
-                    _ => this.request_close(window, cx),
-                })),
-        );
-    }
-    bar
 }
 
 /// Only Linux client decorations require our own resize hit boxes. Keep them
@@ -249,5 +229,75 @@ mod tests {
             assert!(!drag.take_if_moved(&motion(20., button)));
             assert!(!drag.take_if_moved(&motion(25., Some(MouseButton::Left))));
         }
+    }
+}
+
+impl Workspace {
+    /// Full-window routes replace the tab strip and its hit targets, but keep
+    /// platform controls (including return from a detached window).
+    pub(crate) fn page_header(
+        &self,
+        title: &'static str,
+        window: &Window,
+        p: crate::theme::Palette,
+        cx: &Context<Self>,
+    ) -> Div {
+        use crate::{i18n::tr, icon::icon};
+        let lights = cfg!(target_os = "macos") && self.owner.is_none();
+        let tint = crate::material::current(cx).chrome(p);
+        let bar = |height| {
+            div()
+                .flex()
+                .flex_none()
+                .items_center()
+                .h(px(height))
+                .bg(tint)
+                .border_b_1()
+                .border_color(p.fg.alpha(0.13))
+        };
+        let back = tr(cx, "Back");
+        div()
+            .flex()
+            .flex_col()
+            .flex_none()
+            .child(
+                bar(HEIGHT)
+                    .pr(px(8.))
+                    .when(lights, |bar| bar.child(controls(window, false, p, cx)))
+                    .child(
+                        gutter(cx)
+                            .flex_1()
+                            .flex()
+                            .items_center()
+                            .pl(px(8.))
+                            .child(tr(cx, title)),
+                    )
+                    .when(!lights, |bar| {
+                        bar.child(controls(window, self.owner.is_some(), p, cx))
+                    }),
+            )
+            .child(
+                bar(44.).px(px(16.)).child(
+                    div()
+                        .id("page-back")
+                        .debug_selector(|| "Close".into())
+                        .role(gpui::Role::Button)
+                        .aria_label(back)
+                        .focusable()
+                        .tab_stop(true)
+                        .focus_visible(move |d| d.border_1().border_color(p.ink()))
+                        .flex()
+                        .items_center()
+                        .h(px(34.))
+                        .px(px(13.))
+                        .gap(px(8.))
+                        .rounded(px(8.))
+                        .cursor_pointer()
+                        .hover(move |d| d.bg(p.fg.alpha(0.08)))
+                        .child(icon("M19 12H5m7-7-7 7 7 7", 16., p.fg))
+                        .child(back)
+                        .on_click(cx.listener(|s, _, w, cx| s.dismiss(w, cx))),
+                ),
+            )
     }
 }

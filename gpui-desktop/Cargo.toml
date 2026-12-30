@@ -11,9 +11,15 @@ publish = false
 description = "VibeShell native desktop workspace"
 
 [dependencies]
+async-channel = "2.5"
+url = "2.5"
 gpui = "=0.3.0"
 gpui_platform = { version = "=0.3.0", features = ["font-kit", "wayland", "x11"] }
 vt100 = "=0.16.2"
+unicode-width = "0.2.3"
+unicode-segmentation = "1.14.0"
+sys-locale = "0.3.2"
+chrono = "0.4"
 gpui-base = "=1.0.0"
 vibeshell-native-core = { path = "native-core" }
 directories = "5"
@@ -28,6 +34,8 @@ flate2 = { version = "=1.1.11", default-features = false, features = ["rust_back
 # Preview until Windows native desk and packaged QA are complete.
 windows-pdf = ["dep:windows"]
 ui-tests = ["gpui/test-support", "gpui_platform/test-support", "vibeshell-native-core/loopback-fixture"]
+# Main-thread, silent, synthetic media acceptance only.
+media-qa = ["ui-tests", "dep:gpui_platform_apple"]
 
 [target.'cfg(windows)'.dependencies]
 # Already locked through GPUI. Avoid legacy acrylic during Win10 titlebar drags.
@@ -38,10 +46,18 @@ windows = { version = "=0.62.2", optional = true, features = [
     "Win32_System_SystemInformation", "Win32_System_Threading", "Win32_System_WinRT",
 ] }
 
+[target.'cfg(target_os = "macos")'.build-dependencies]
+cc = "1"
+
 [target.'cfg(target_os = "macos")'.dependencies]
+gpui_platform_apple = { version = "=0.3.0", features = ["font-kit"], optional = true }
 # Already locked through GPUI. Quartz rasterizes one page per bounded worker.
 objc2-core-foundation = { version = "=0.3.2", default-features = false, features = ["std", "CFData", "CFCGTypes"] }
 objc2-core-graphics = { version = "=0.3.2", default-features = false, features = [
     "std", "CGBitmapContext", "CGColorSpace", "CGContext", "CGDataProvider",
     "CGImage", "CGPDFDocument", "CGPDFPage",
 ] }
+
+[target.'cfg(target_os = "macos")'.dev-dependencies]
+# Use the same Core Text shaping as the desktop, without instantiating NSApplication.
+gpui_platform_apple = { version = "=0.3.0", features = ["font-kit"] }

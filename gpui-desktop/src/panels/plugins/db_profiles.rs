@@ -1,9 +1,12 @@
 //! A device-local profile manager. Connection testing and SQL are not implicit
 //! in editing, saving, selecting or removing a profile.
+mod console;
 use super::{Panels, button, chip, field, input, row, stack};
+use crate::i18n::tr;
 use crate::theme::Palette;
+use console::Console;
 use gpui::{Context, Div, Entity, FontWeight, Window, div, prelude::*};
-use gpui_base::input::InputState;
+use gpui_base::input::{InputEvent, InputState};
 use vibeshell_native_core::{
     Backend, DatabaseCredential, DatabaseProfile, DatabaseProfileInput, dbconn::DbEngine,
 };
@@ -16,6 +19,26 @@ pub(super) struct Profiles {
     remove: Option<DatabaseProfile>,
     pub(super) notice: Option<Result<String, String>>,
     saving: bool,
+    pending: Option<gpui::Task<()>>,
+    activation: Option<gpui::Subscription>,
+    console: Option<Console>,
+}
+
+impl Profiles {
+    pub(super) fn watch_window(&mut self, w: &mut Window, cx: &mut Context<Panels>) {
+        if self.open && self.activation.is_none() {
+            self.activation = Some(cx.observe_window_activation(w, |this, w, cx| {
+                if !w.is_window_active() {
+                    this.plugins.suspend();
+                    cx.notify();
+                }
+            }));
+        }
+    }
+
+    pub(super) fn showing_console(&self) -> bool {
+        self.open && self.console.is_some()
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -42,6 +65,14 @@ const LABELS: [&str; 6] = [
     "New password",
 ];
 
+fn endpoint(profile: &DatabaseProfile) -> String {
+    if profile.host.contains(':') {
+        format!("[{}]:{}", profile.host, profile.port)
+    } else {
+        format!("{}:{}", profile.host, profile.port)
+    }
+}
+
 impl Form {
     fn new(saved: Option<&DatabaseProfile>, w: &mut Window, cx: &mut Context<Panels>) -> Self {
         let values = if let Some(row) = saved {
@@ -56,13 +87,42 @@ impl Form {
         } else {
             Default::default()
         };
+        let entries = std::array::from_fn(|i| Self::entry(i, &values[i], w, cx));
         Self {
             selected: saved.map(|r| (r.id.clone(), r.revision)),
             engine: saved.map_or(DbEngine::Postgres, |r| r.engine),
             password: Password::Keep,
             saved: saved.is_some_and(|r| r.has_password),
-            entries: std::array::from_fn(|i| field(LABELS[i], &values[i], i == 5, w, cx)),
+            entries,
         }
+    }
+
+    fn entry(
+        i: usize,
+        value: &str,
+        w: &mut Window,
+        cx: &mut Context<Panels>,
+    ) -> Entity<InputState> {
+        let editor = field(LABELS[i], value, i == 5, w, cx);
+        cx.subscribe_in(&editor, w, move |this, owner, event: &InputEvent, w, cx| {
+            let d = &mut this.plugins.db_profiles;
+            if !matches!(event, InputEvent::Change) || d.saving {
+                return;
+            }
+            if let Some(form) = &mut d.edit
+                && &form.entries[i] == owner
+            {
+                d.notice = None;
+                if matches!(i, 1..=3) {
+                    // Replace the editor itself so Undo cannot restore a
+                    // draft password entered for a different destination.
+                    form.entries[5] = Self::entry(5, "", w, cx);
+                }
+                cx.notify();
+            }
+        })
+        .detach();
+        editor
     }
 
     fn collect(&self, cx: &Context<Panels>) -> DatabaseProfileInput {
@@ -86,6 +146,7 @@ impl Form {
 impl Panels {
     pub(super) fn open_database_profiles(&mut self) {
         let s = &mut self.plugins;
+        s.generation = s.generation.wrapping_add(1);
         s.db_profiles = Profiles {
             open: true,
             ..Default::default()
@@ -122,6 +183,7 @@ impl Panels {
                     (result, host.database_profiles())
                 })
                 .await;
+            let changed = result.is_ok();
             let _ = this.update(cx, |this, cx| {
                 let s = &mut this.plugins;
                 if s.generation != generation || !s.db_profiles.open || !s.db_profiles.saving {
@@ -133,7 +195,7 @@ impl Panels {
                     Ok(msg) => {
                         state.edit = None;
                         state.remove = None;
-                        state.notice = Some(Ok(msg.into()));
+                        state.notice = Some(Ok(tr(cx, msg).into()));
                     }
                     Err(error) => {
                         state.notice = Some(Err(error));
@@ -145,19 +207,24 @@ impl Panels {
                 }
                 cx.notify();
             });
+            // The source window might already have closed. Other windows
+            // must still drop stale reviews and stop waiting for old results.
+            if changed {
+                cx.update(|cx| cx.set_global(console::ProfilesChanged));
+            }
         })
         .detach();
     }
 
     fn save_database(&mut self, w: &mut Window, cx: &mut Context<Self>) {
-        let state = &self.plugins.db_profiles;
-        if state.saving || !state.open {
+        let state = &mut self.plugins.db_profiles;
+        if state.pending.is_some() || state.saving || !state.open {
             return;
         }
-        let Some(edit) = &state.edit else { return };
+        let Some(edit) = &mut state.edit else { return };
         let selected = edit.selected.clone();
         let input = edit.collect(cx);
-        edit.entries[5].update(cx, |field, cx| field.set_value("", w, cx));
+        edit.entries[5] = Form::entry(5, "", w, cx);
         self.database_write(
             move |host| {
                 host.save_database_profile(
@@ -183,10 +250,16 @@ impl Panels {
                     .child(
                         div()
                             .font_weight(FontWeight::SEMIBOLD)
-                            .child("Database profiles"),
+                            .child(tr(cx, "Database profiles")),
                     ),
             )
-            .child("Saved only on this device. Saving a profile never opens a connection.");
+            .child(tr(
+                cx,
+                "Saved only on this device. Saving a profile never opens a connection.",
+            ));
+        if d.pending.is_some() {
+            return pane.child(self.database_pending(p, cx));
+        }
         if let Some(result) = &d.notice {
             pane = pane.child(
                 match result {
@@ -197,13 +270,16 @@ impl Panels {
             );
         }
         if d.saving {
-            return pane.child("Saving profile changes…");
+            return pane.child(tr(cx, "Saving profile changes…"));
         }
         if let Some(remove) = &d.remove {
             return pane
-                .child(format!(
-                    "Remove the local profile “{}” for {}:{}? No server data will change.",
-                    remove.name, remove.host, remove.port
+                .child(crate::i18n::localized!(
+                    cx,
+                    "Remove the local profile “{}” for {}? No server data will change.",
+                    "移除本机配置“{}”（{}）？服务器数据不受影响。",
+                    remove.name,
+                    endpoint(remove)
                 ))
                 .child(
                     row()
@@ -229,16 +305,21 @@ impl Panels {
         if let Some(form) = &d.edit {
             pane = pane.child(
                 row()
-                    .child("Engine")
+                    .child(tr(cx, "Engine"))
                     .child(chip(
                         ("db-engine", 0),
                         "PostgreSQL".into(),
                         form.engine == DbEngine::Postgres,
                         p,
                         cx,
-                        |this, _, _| {
-                            if let Some(form) = &mut this.plugins.db_profiles.edit {
+                        |this, w, cx| {
+                            let d = &mut this.plugins.db_profiles;
+                            if let Some(form) = &mut d.edit
+                                && form.engine != DbEngine::Postgres
+                            {
                                 form.engine = DbEngine::Postgres;
+                                form.entries[5] = Form::entry(5, "", w, cx);
+                                d.notice = None;
                             }
                         },
                     ))
@@ -248,18 +329,28 @@ impl Panels {
                         form.engine == DbEngine::Mysql,
                         p,
                         cx,
-                        |this, _, _| {
-                            if let Some(form) = &mut this.plugins.db_profiles.edit {
+                        |this, w, cx| {
+                            let d = &mut this.plugins.db_profiles;
+                            if let Some(form) = &mut d.edit
+                                && form.engine != DbEngine::Mysql
+                            {
                                 form.engine = DbEngine::Mysql;
+                                form.entries[5] = Form::entry(5, "", w, cx);
+                                d.notice = None;
                             }
                         },
                     )),
             );
             for (i, editor) in form.entries.iter().take(5).enumerate() {
                 let label = if i == 2 {
-                    format!("Port (blank defaults to {})", form.engine.default_port())
+                    crate::i18n::localized!(
+                        cx,
+                        "Port (blank defaults to {})",
+                        "端口（留空使用 {}）",
+                        form.engine.default_port()
+                    )
                 } else {
-                    LABELS[i].to_owned()
+                    tr(cx, LABELS[i]).to_owned()
                 };
                 pane = pane.child(label).child(
                     row()
@@ -288,15 +379,16 @@ impl Panels {
                 }
                 choices = choices.child(chip(
                     ("db-secret", idx),
-                    label.into(),
+                    tr(cx, label).into(),
                     form.password == mode,
                     p,
                     cx,
                     move |this, w, cx| {
                         if let Some(form) = &mut this.plugins.db_profiles.edit {
+                            this.plugins.db_profiles.notice = None;
                             form.password = mode;
                             if mode != Password::Replace {
-                                form.entries[5].update(cx, |field, cx| field.set_value("", w, cx));
+                                form.entries[5] = Form::entry(5, "", w, cx);
                             }
                         }
                     },
@@ -304,26 +396,28 @@ impl Panels {
             }
             pane = pane.child(choices);
             if form.password == Password::Replace {
-                pane = pane.child("New password").child(
+                pane = pane.child(tr(cx, "New password")).child(
                     row()
                         .debug_selector(|| "db-field-5".into())
                         .child(input(&form.entries[5], p)),
                 );
             }
-            return pane.child(
-                row()
-                    .child(button(cx, p, "Cancel edit", |this, _, _| {
-                        let state = &mut this.plugins.db_profiles;
-                        state.edit = None;
-                        state.notice = None;
-                    }))
-                    .child(
-                        button(cx, p, "Save database profile", |this, w, cx| {
-                            this.save_database(w, cx)
-                        })
-                        .text_color(p.accent),
-                    ),
-            );
+            return pane
+                .child(
+                    row()
+                        .child(button(cx, p, "Cancel edit", |this, _, _| {
+                            let state = &mut this.plugins.db_profiles;
+                            state.edit = None;
+                            state.notice = None;
+                        }))
+                        .child(
+                            button(cx, p, "Save database profile", |this, w, cx| {
+                                this.save_database(w, cx)
+                            })
+                            .text_color(p.accent),
+                        ),
+                )
+                .child(self.database_test_controls(p, cx));
         }
         pane = pane.child(
             row()
@@ -336,9 +430,10 @@ impl Panels {
                 })),
         );
         if d.rows.is_empty() {
-            pane = pane.child("No saved database profiles.");
+            pane = pane.child(tr(cx, "No saved database profiles."));
         }
         for (index, profile) in d.rows.iter().enumerate() {
+            let for_console = profile.clone();
             let for_edit = profile.clone();
             let for_remove = profile.clone();
             pane = pane.child(
@@ -352,22 +447,42 @@ impl Panels {
                             .child(profile.name.clone()),
                     )
                     .child(format!(
-                        "{} · {}:{} · {}",
+                        "{} · {} · {}",
                         profile.engine.as_str(),
-                        profile.host,
-                        profile.port,
+                        endpoint(profile),
                         profile.username
                     ))
-                    .child(if profile.has_password {
-                        "Password stored"
-                    } else {
-                        "No password stored"
+                    .when_some(profile.database.as_ref(), |card, name| {
+                        card.child(format!("{}: {}", tr(cx, "Default database"), name))
                     })
+                    .child(tr(
+                        cx,
+                        if profile.has_password {
+                            "Password stored"
+                        } else {
+                            "No password stored"
+                        },
+                    ))
                     .child(
                         row()
+                            .child(
+                                chip(
+                                    ("db-console", index),
+                                    tr(cx, "Console").into(),
+                                    false,
+                                    p,
+                                    cx,
+                                    move |this, w, cx| {
+                                        let d = &mut this.plugins.db_profiles;
+                                        d.console = Some(Console::new(for_console.clone(), w, cx));
+                                        d.notice = None;
+                                    },
+                                )
+                                .text_color(p.accent),
+                            )
                             .child(chip(
                                 ("db-edit", index),
-                                "Edit".into(),
+                                tr(cx, "Edit").into(),
                                 false,
                                 p,
                                 cx,
@@ -379,7 +494,7 @@ impl Panels {
                             ))
                             .child(chip(
                                 ("db-remove", index),
-                                "Remove…".into(),
+                                tr(cx, "Remove…").into(),
                                 false,
                                 p,
                                 cx,
@@ -394,3 +509,5 @@ impl Panels {
         pane
     }
 }
+
+pub(super) use console::watch_profiles;

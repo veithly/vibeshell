@@ -11,11 +11,11 @@ use std::{fs::File, io::Read, path::Component, time::SystemTime};
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod unix;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-use unix::{stamp, Directory};
+pub(crate) use unix::{stamp, Directory};
 #[cfg(windows)]
 mod windows;
 #[cfg(windows)]
-use windows::{stamp, Directory};
+pub(crate) use windows::{stamp, Directory};
 
 const MAX_LOG: u64 = 2 * 1024 * 1024;
 const FORMAT: &str = "%Y-%m-%d_%H-%M-%S.log";
@@ -23,7 +23,7 @@ const BAD_ROOT: &str = "Choose a closed, local recordings copy outside all VibeS
 const CHANGED: &str = "Recording unavailable or changed. Select the closed copy again.";
 
 #[derive(PartialEq, Eq)]
-struct Stamp {
+pub(crate) struct Stamp {
     device: u64,
     id: u64,
     len: u64,
@@ -96,7 +96,7 @@ fn recording_name(name: &str) -> bool {
         })
 }
 
-fn outside_profiles(root: &Path, protected: &[PathBuf]) -> Result<()> {
+pub(crate) fn outside_profiles(root: &Path, protected: &[PathBuf]) -> Result<()> {
     let resolved = root.canonicalize()?;
     for path in protected {
         let old = canonical_with_missing_tail(path)?;

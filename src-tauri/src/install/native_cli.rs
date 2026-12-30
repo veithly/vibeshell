@@ -71,40 +71,59 @@ pub fn install_bundled_cli_for_user() -> Result<Option<PathBuf>> {
 #[cfg(unix)]
 fn find_bundled_cli() -> Result<Option<PathBuf>> {
     let current_exe = std::env::current_exe().context("Could not locate the desktop executable")?;
-    let Some(executable_dir) = current_exe.parent() else {
-        return Ok(None);
-    };
+    Ok(bundled_cli_at(
+        &current_exe,
+        option_env!("TAURI_ENV_TARGET_TRIPLE"),
+    ))
+}
 
+#[cfg(unix)]
+fn bundled_cli_at(current_exe: &Path, target: Option<&str>) -> Option<PathBuf> {
+    let executable_dir = current_exe.parent()?;
     let mut candidates = vec![executable_dir.join("vibeshell")];
     if let Some(contents_dir) = executable_dir.parent() {
         candidates.push(contents_dir.join("Resources").join("vibeshell"));
     }
-
-    // Keep a suffix-aware fallback for development bundles and future Tauri
-    // layout changes, while explicitly excluding the desktop executable.
-    if let Ok(entries) = std::fs::read_dir(executable_dir) {
-        for entry in entries.flatten() {
-            let file_name = entry.file_name();
-            let file_name = file_name.to_string_lossy();
-            if file_name.starts_with("vibeshell-") && !file_name.contains("desktop") {
-                candidates.push(entry.path());
-            }
-        }
+    // Never install a different companion (e.g. the profile-only GPUI CLI)
+    // or a Cargo .d file as the user's default CLI.
+    if let Some(triple) = target {
+        candidates.push(executable_dir.join(format!("vibeshell-{triple}")));
     }
+    let current_canonical = current_exe
+        .canonicalize()
+        .unwrap_or_else(|_| current_exe.to_owned());
+    candidates.into_iter().find(|candidate| {
+        candidate.is_file()
+            && candidate
+                .canonicalize()
+                .is_ok_and(|path| path != current_canonical)
+    })
+}
 
-    let current_canonical = current_exe.canonicalize().unwrap_or(current_exe);
-    for candidate in candidates {
-        if !candidate.is_file() {
-            continue;
-        }
-        let canonical = candidate
-            .canonicalize()
-            .unwrap_or_else(|_| candidate.clone());
-        if canonical != current_canonical {
-            return Ok(Some(candidate));
-        }
+#[cfg(all(unix, test))]
+#[test]
+fn bundled_cli_only_matches_the_legacy_client() {
+    let temp = tempfile::tempdir().unwrap();
+    let bin = temp.path().join("MacOS");
+    std::fs::create_dir(&bin).unwrap();
+    let app = bin.join("vibeshell-desktop");
+    for file in [
+        "vibeshell-desktop",
+        "vibeshell-gpui-cli",
+        "vibeshell-session",
+        "vibeshell-gpui-cli.d",
+        "vibeshell-x86_64-unknown-linux-gnu",
+    ] {
+        std::fs::write(bin.join(file), b"fixture").unwrap();
     }
-    Ok(None)
+    let lookup = || bundled_cli_at(&app, Some("aarch64-apple-darwin"));
+    assert_eq!(lookup(), None);
+    let sidecar = bin.join("vibeshell-aarch64-apple-darwin");
+    std::fs::write(&sidecar, b"matching target").unwrap();
+    assert_eq!(lookup(), Some(sidecar));
+    let exact = bin.join("vibeshell");
+    std::fs::write(&exact, b"bundled").unwrap();
+    assert_eq!(lookup(), Some(exact));
 }
 
 #[cfg(unix)]

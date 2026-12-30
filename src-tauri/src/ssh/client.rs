@@ -43,6 +43,14 @@ pub struct CommandResult {
     pub exit_code: i32,
 }
 
+/// Optional per-transport overrides. Legacy clients keep their existing
+/// handshake, idle and keepalive timers when these are absent.
+#[derive(Clone, Copy)]
+pub(crate) struct TransportTiming {
+    pub connect_timeout: Duration,
+    pub keepalive_interval: Option<Duration>,
+}
+
 /// TCP connect timeout for regular (authenticated) connections.
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(300);
 /// TCP connect timeout for the handshake-only host-key probe.
@@ -69,6 +77,7 @@ impl Drop for ShellReader {
 pub struct SshClient {
     scope_closed: Arc<std::sync::atomic::AtomicBool>,
     internal_bridge: bool,
+    timing: Option<TransportTiming>,
     owns_connection: bool,
     shell_reader: Arc<ShellReader>,
     remote_forwards: crate::tunnel::remote_forward::RemoteForwardRegistry,
@@ -223,13 +232,100 @@ fn record_host_key_rejection(
     }
 }
 
+// Partial success means a second factor, not a password fallback.
+fn offers_password_fallback(result: &client::AuthResult) -> bool {
+    matches!(
+        result,
+        client::AuthResult::Failure { remaining_methods, partial_success: false }
+            if remaining_methods.contains(&MethodKind::KeyboardInteractive)
+    )
+}
+
+// Keyboard-interactive prompts have no typed "password" field. Match
+// complete login labels: a substring also matches OTP and password changes.
+fn login_password_prompt(prompt: &str, username: &str) -> bool {
+    let prompt = prompt.trim();
+    let label = prompt.strip_suffix(':').unwrap_or(prompt).trim_end();
+    ["Password", "Enter password", "Enter your password"]
+        .iter()
+        .any(|p| label.eq_ignore_ascii_case(p))
+        || label.eq_ignore_ascii_case(&format!("{username}'s password"))
+        || label.eq_ignore_ascii_case(&format!("Password for {username}"))
+}
+
+fn login_password_context(name: &str, instructions: &str, username: &str) -> bool {
+    let name = name.trim();
+    (name.is_empty()
+        || name.eq_ignore_ascii_case("SSH")
+        || name.eq_ignore_ascii_case("SSH server")
+        || name.eq_ignore_ascii_case("Password authentication")
+        || login_password_prompt(name, username))
+        && (instructions.trim().is_empty() || login_password_prompt(instructions, username))
+}
+
+#[cfg(test)]
+mod password_fallback_tests {
+    use super::*;
+
+    #[test]
+    fn partial_success_never_reuses_the_password_for_a_second_factor() {
+        let failure = |partial_success| client::AuthResult::Failure {
+            remaining_methods: [MethodKind::KeyboardInteractive].as_slice().into(),
+            partial_success,
+        };
+        assert!(offers_password_fallback(&failure(false)));
+        assert!(!offers_password_fallback(&failure(true)));
+    }
+
+    #[test]
+    fn only_complete_login_labels_for_the_selected_user() {
+        for label in [
+            "PaSsWoRd: ",
+            "Enter your password:",
+            "Password for qa:",
+            "qa's password",
+        ] {
+            assert!(login_password_prompt(label, "qa"));
+        }
+        for label in [
+            "Password for someone:",
+            "Old password:",
+            "Retype new password:",
+            "Password + token:",
+            "One-time password:",
+        ] {
+            assert!(!login_password_prompt(label, "qa"));
+        }
+        assert!(!login_password_context("OTP", "", "qa"));
+        assert!(!login_password_context(
+            "SSH",
+            "Enter verification code",
+            "qa"
+        ));
+        assert!(login_password_context(
+            "SSH server",
+            "Enter password:",
+            "qa"
+        ));
+    }
+}
+
 impl SshClient {
     const EXEC_COMMAND_TIMEOUT: Duration = Duration::from_secs(300);
+    const EXEC_OUTPUT_LIMIT: usize = 8 * 1024 * 1024;
     const EXEC_CLOSE_DRAIN_TIMEOUT: Duration = Duration::from_secs(2);
     const EXEC_WAIT_TICK: Duration = Duration::from_millis(250);
 
     pub fn new(output_tx: mpsc::Sender<Vec<u8>>) -> Self {
+        Self::with_timing(output_tx, None)
+    }
+
+    pub(crate) fn with_timing(
+        output_tx: mpsc::Sender<Vec<u8>>,
+        timing: Option<TransportTiming>,
+    ) -> Self {
         Self {
+            timing,
             scope_closed: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             internal_bridge: false,
             owns_connection: true,
@@ -304,15 +400,17 @@ impl SshClient {
         }
         self.clear_server_key().await;
 
-        // Configure SSH client with proper timeout and keepalive settings
-        // Without these, connections may be dropped during the handshake phase
+        // A fixed 60s idle cutoff would race or preempt longer keepalives
+        // and disconnect a healthy idle terminal when keepalive is disabled.
         let config = Arc::new(client::Config {
-            inactivity_timeout: Some(Duration::from_secs(60)),
-            keepalive_interval: Some(Duration::from_secs(10)),
+            inactivity_timeout: self.timing.is_none().then(|| Duration::from_secs(60)),
+            keepalive_interval: match self.timing {
+                Some(timing) => timing.keepalive_interval,
+                None => Some(Duration::from_secs(10)),
+            },
             keepalive_max: 5,
             ..Default::default()
         });
-        debug!("[SSH] Config: inactivity_timeout=60s, keepalive_interval=10s, keepalive_max=5");
 
         let handler = ClientHandler {
             remote_forwards: self.remote_forwards.clone(),
@@ -422,6 +520,10 @@ impl SshClient {
         self.session.clone()
     }
 
+    fn connect_timeout(&self) -> Duration {
+        self.timing.map_or(CONNECT_TIMEOUT, |t| t.connect_timeout)
+    }
+
     pub async fn connect_password(
         &mut self,
         host: &str,
@@ -445,13 +547,14 @@ impl SshClient {
         // Perform the SSH transport handshake (host-key verification happens
         // here, before any authentication material is sent).
         let mut session = self
-            .establish_connection(host, port, CONNECT_TIMEOUT)
+            .establish_connection(host, port, self.connect_timeout())
             .await?;
 
         info!("[SSH] TCP connection established, starting password authentication...");
         let authenticated = tokio::time::timeout(Duration::from_secs(60), async {
-            if session.authenticate_password(username, password).await?.success() {
-                return Ok::<bool, anyhow::Error>(true);
+            let result = session.authenticate_password(username, password).await?;
+            if !offers_password_fallback(&result) {
+                return Ok::<bool, anyhow::Error>(result.success());
             }
             // PAM servers commonly expose a password via keyboard-interactive.
             // Only answer a single hidden password prompt; never submit a saved
@@ -463,17 +566,21 @@ impl SshClient {
                 response = match response {
                     Response::Success => return Ok(true),
                     Response::Failure { .. } => return Ok(false),
-                    Response::InfoRequest { prompts, .. } if prompts.is_empty() => {
-                        session.authenticate_keyboard_interactive_respond(Vec::new()).await?
-                    }
-                    Response::InfoRequest { prompts, .. } if !sent_password
-                        && prompts.len() == 1 && !prompts[0].echo
-                        && prompts[0].prompt.to_ascii_lowercase().contains("password") => {
-                        sent_password = true;
-                        session.authenticate_keyboard_interactive_respond(vec![password.to_string()]).await?
-                    }
-                    Response::InfoRequest { .. } => {
-                        return Err(anyhow!("Server requires interactive authentication not supported by saved-password login"));
+                    Response::InfoRequest { prompts, instructions, name } => {
+                        let answers = match prompts.as_slice() {
+                            _ if !login_password_context(&name, &instructions, username) => None,
+                            [] => Some(Vec::new()),
+                            [prompt] if !sent_password && !prompt.echo
+                                && login_password_prompt(&prompt.prompt, username) => {
+                                sent_password = true;
+                                Some(vec![password.to_string()])
+                            }
+                            _ => None,
+                        };
+                        let answers = answers.ok_or_else(|| anyhow!(
+                            "Server requires interactive authentication not supported by saved-password login"
+                        ))?;
+                        session.authenticate_keyboard_interactive_respond(answers).await?
                     }
                 };
             }
@@ -524,7 +631,7 @@ impl SshClient {
         // Perform the SSH transport handshake (host-key verification happens
         // here, before any authentication material is sent).
         let mut session = self
-            .establish_connection(host, port, CONNECT_TIMEOUT)
+            .establish_connection(host, port, self.connect_timeout())
             .await?;
 
         info!("[SSH] TCP connection established, parsing private key...");
@@ -857,7 +964,25 @@ impl SshClient {
         command: &str,
         stdin_data: Option<&str>,
     ) -> Result<String> {
-        let result = self.exec_command_result(command, stdin_data).await?;
+        self.exec_command_checked(command, stdin_data, &|| Ok(()))
+            .await
+    }
+
+    pub(crate) async fn exec_command_checked(
+        &self,
+        command: &str,
+        stdin_data: Option<&str>,
+        before_submit: &(dyn Fn() -> Result<()> + Sync),
+    ) -> Result<String> {
+        let result = self
+            .exec_checked_with_limits(
+                command,
+                stdin_data,
+                Self::EXEC_COMMAND_TIMEOUT,
+                Self::EXEC_OUTPUT_LIMIT,
+                before_submit,
+            )
+            .await?;
         // Some appliances omit exit-status entirely. Preserve their output,
         // but never hide an explicitly reported failure from legacy callers.
         if result.exit_code > 0 {
@@ -880,7 +1005,7 @@ impl SshClient {
             command,
             stdin_data,
             Self::EXEC_COMMAND_TIMEOUT,
-            8 * 1024 * 1024,
+            Self::EXEC_OUTPUT_LIMIT,
         )
         .await
     }
@@ -891,6 +1016,18 @@ impl SshClient {
         stdin_data: Option<&str>,
         timeout: Duration,
         max_output: usize,
+    ) -> Result<CommandResult> {
+        self.exec_checked_with_limits(command, stdin_data, timeout, max_output, &|| Ok(()))
+            .await
+    }
+
+    pub(crate) async fn exec_checked_with_limits(
+        &self,
+        command: &str,
+        stdin_data: Option<&str>,
+        timeout: Duration,
+        max_output: usize,
+        before_submit: &(dyn Fn() -> Result<()> + Sync),
     ) -> Result<CommandResult> {
         anyhow::ensure!(
             !self.scope_closed.load(std::sync::atomic::Ordering::Acquire),
@@ -911,16 +1048,27 @@ impl SshClient {
             .await
             .context("Failed to open exec channel")?;
 
-        // Execute the command (not a shell, just exec)
-        if self.scope_closed.load(std::sync::atomic::Ordering::Acquire) {
+        // russh can yield on a full send queue. Revalidate on every poll
+        // until the request is submitted, never while awaiting its response.
+        let submitted = {
+            use std::future::{poll_fn, Future};
+            let mut send = std::pin::pin!(channel.exec(true, command));
+            poll_fn(|cx| {
+                if self.scope_closed.load(std::sync::atomic::Ordering::Acquire) {
+                    return std::task::Poll::Ready(Err(anyhow!(
+                        "Session execution scope closed before command submission"
+                    )));
+                }
+                before_submit()?;
+                send.as_mut()
+                    .poll(cx)
+                    .map(|r| r.context("Failed to send exec request"))
+            })
+            .await
+        };
+        if let Err(error) = submitted {
             let _ = channel.close().await;
-            return Err(anyhow!(
-                "Session execution scope closed before command submission"
-            ));
-        }
-        if let Err(error) = channel.exec(true, command).await {
-            let _ = channel.close().await;
-            return Err(error).context("Failed to send exec request");
+            return Err(error);
         }
 
         // This is a non-interactive exec channel. Even without supplied input,

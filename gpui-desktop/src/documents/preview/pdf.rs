@@ -4,6 +4,7 @@ use super::{
     Context, Div, PageId, Palette, Preview, RenderImage, Window, Workspace, button, div, px,
 };
 use crate::documents::pdf_worker;
+use crate::i18n::tr;
 use gpui::{Corners, ObjectFit, Task, canvas, prelude::*};
 use std::sync::Arc;
 
@@ -12,7 +13,7 @@ pub(in crate::documents) struct Pdf {
     current: u32,
     pages: u32,
     pub(super) image: Arc<RenderImage>,
-    pending: Option<Task<()>>,
+    pub(super) pending: Option<Task<()>>,
     error: Option<&'static str>,
 }
 
@@ -103,7 +104,7 @@ impl Pdf {
         ] {
             if self.pending.is_none() && (1..=self.pages).contains(&index) {
                 bar = bar.child(
-                    button(label, p, false)
+                    button(cx, label, p, false)
                         .debug_selector(move || selector.into())
                         .on_click(cx.listener(move |s, _, w, cx| Self::show(s, id, index, w, cx))),
                 );
@@ -118,7 +119,7 @@ impl Pdf {
             }
         }
         if self.pending.is_some() {
-            bar = bar.child("Rendering…");
+            bar = bar.child(tr(cx, "Rendering…"));
         } else if let Some(message) = self.error {
             bar = bar.child(div().text_color(p.red).child(message));
         }

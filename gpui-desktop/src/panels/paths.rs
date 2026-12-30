@@ -76,11 +76,11 @@ pub(super) fn size_label(bytes: u64) -> String {
     format!("{size:.1} EiB")
 }
 
-pub(crate) const MAX_EDIT_BYTES: usize = 1024 * 1024;
+pub(crate) use vibeshell_native_core::EDIT_LIMIT as MAX_EDIT_BYTES;
 
 pub(crate) fn text(bytes: Vec<u8>) -> Result<String, String> {
     if bytes.len() > MAX_EDIT_BYTES {
-        return Err("This file exceeds the 1 MiB editor limit. Download it instead.".into());
+        return Err("This file exceeds the 4 MiB editor limit. Download it instead.".into());
     }
     let binary = "Not a UTF-8 text file. Download it instead.";
     if bytes.contains(&0) {

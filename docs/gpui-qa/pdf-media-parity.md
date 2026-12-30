@@ -1,17 +1,67 @@
 # PDF and MP4 preview acceptance
 
-This is a test gate. macOS now has bounded PDF page previews; this is not
-a claim of video playback or cross-platform, signed-build parity.
-A is the Tauri baseline `0e013b27ed0da8108734660279c6385fcb804996`;
-B is the exact GPUI candidate. The source comparison below applies to
-published draft `63294a9c30b95d087c1fde5673a231286ee0694b`. Record the actual
-app binary, OS/compositor and commit for every interactive test.
+Compare Tauri **v1.2.5** (`02ad74f`) and the target `dev` with the
+exact GPUI candidate. At `dev` `da5f415`, the Tauri viewer and relevant
+read commands match that release. Record the actual binary, OS and
+compositor for every interactive test. The [cutover gate](cutover.md)
+also requires native A/B evidence.
+
+## Play an MP4 on macOS
+
+Open a local file with Cmd+O, or use Files → Open in tab on a saved SSH
+connection. Wait for the first frame. Click Play or press Space; pause,
+click the timeline, skip five seconds with either arrow, and check Mute.
+Switching tabs, moving the document or hiding the window releases the
+player. Returning to the tab should show a paused frame. Cancel stops
+a pending SFTP read. Disconnecting the original SSH session discards
+its video snapshot.
+
+The current decoder accepts a single H.264 track (at most 4096 × 2160,
+either orientation) and optionally one AAC track, without extra tracks
+or protected content. Each video is limited to 64 MiB, with at most
+four staged or open at once, including other windows. A private read-only
+descriptor is unlinked before data is written. No original path or remote
+URL goes to AVFoundation. External references and playback are disabled.
+Each tab reserves two 1280 × 1280 BGRA frames (12.5 MiB) within the 96 MiB
+retained-document budget. Codec scratch space and GPU allocations are
+additional. There is one active decoder per window.
+
+Files uses the original reviewed profile, endpoint and SSH transport.
+A new SFTP channel checks the original canonical path, regular-file and
+handle metadata, listing size, exact read and explicit EOF. The 90-second
+deadline includes queueing. This detects incomplete reads and metadata
+changes, not a dishonest server or a same-size, same-metadata replacement.
+One-time logins, attachments, containers and Teleport cannot supply this
+reviewed read. Windows and Linux still refuse MP4.
+
+### Repeat the silent synthetic check
+
+On a Mac with a Metal device, use a disposable HOME, TMPDIR and GPUI data
+directory. Use a new absolute directory for `VIBESHELL_MOVIE_QA`. From
+the repository root, with FFmpeg and FFprobe installed:
+
+```sh
+export VIBESHELL_MOVIE_QA="$(mktemp -d)"
+python3 docs/gpui-qa/generate_binary_preview_fixture.py --codec-control "$VIBESHELL_MOVIE_QA/fixtures"
+cargo test --locked --offline --manifest-path gpui-desktop/Cargo.toml -p vibeshell-native-core --features loopback-fixture --lib -- movie_
+cargo test --locked --offline --manifest-path gpui-desktop/Cargo.toml --features media-qa --test movie_preview -- --exact movie_preview_local_and_sftp --ignored --nocapture
+```
+
+The debug-only media check runs the app's real player on the process main
+loop with synthetic GPUI controls and a disposable loopback SSH peer.
+It compares each staged snapshot byte for byte to the input, exercises
+pause against the native clock, checks early and late video pixels, and
+measures the two PCM tones inside the player. The test mutes the player
+and zeroes the outgoing samples; it does not test the speakers. A separate
+offscreen Metal run captures the local large video in `frames/early.png`
+and `frames/late.png`. These checks do not exercise the native picker,
+physical windows or a signed package.
 
 ## Current macOS PDF slice
 
 Open a local PDF with Cmd+O or from Files. The read-only tab shows one
-page and Previous/Next page actions. Local intake is 8 MiB per PDF and
-at most four attempts per open. Files on SSH stays at 1 MiB: the original
+page and Previous/Next page actions. Local and SFTP intake is 64 MiB per PDF,
+with at most four local PDF attempts per open. On SSH the original
 session must still be live at insertion and the read must match the
 advertised size. That check detects short reads, not same-size edits.
 After opening, navigation uses the in-memory snapshot, never a new read.
@@ -23,7 +73,7 @@ to draw one page with Quartz over a private socketpair. The renderer never
 receives a filename, credentials or a URL. The parent bounds the request
 to six seconds; malformed input, locked files, more than 512 pages or
 invalid geometry fail closed. The raster fits a 1280 px square. Reserve the
-worst-case 6.25 MiB per tab plus original bytes against the 32 MiB retained
+worst-case 6.25 MiB per tab plus original bytes against the 96 MiB retained
 budget, replacing and releasing the image on navigation. A worker process
 and these limits are not an OS sandbox or a hard cap on Quartz scratch
 memory. No script, hyperlink, annotation or embedded-file actions are exposed.
@@ -37,35 +87,19 @@ cargo test --locked --manifest-path gpui-desktop/Cargo.toml --features ui-tests 
 cargo test --locked --manifest-path gpui-desktop/Cargo.toml --features ui-tests --bin vibeshell-gpui -- pdf_pages_paint_in_metal --ignored --nocapture
 ```
 
-## Three separate questions (historical baseline)
+## Compare the two paths
 
-| Gate | Tauri A, from source | GPUI B, from source at 63294a9 |
-| --- | --- | --- |
-| Local file intake | File workspace requests a nominal 64 MiB for a binary PDF/MP4; local binary reader checks size before reading. | Standalone open rejects over 16 MiB before the decoder. Independently caps **retained** document state to 32 MiB across tabs. |
-| Loopback SFTP file intake | File workspace requests the same 64 MiB through `sftp_read_file`; routed-owner and directly owned reads have binary limits. | Files → Open in tab uses the general text-editor `Read` command. The native queue refuses at 1 MiB (+1 sentinel) before the view can decode. Raising only the view's limit cannot change that. |
-| Actual rendering | PDF is an iframe over a blob; MP4 uses the webview's audio/video decoder and controls. Layout and codec support depend on the installed runtime. These code paths do not prove A played a file on a given OS. | Under the intake caps, PDF and MP4 are explicitly unsupported in the native preview dispatcher. WAV inspection draws a waveform; that is not playback. |
+Tauri classifies MP4 in `src/lib/fileWorkspace.ts` and requests up to
+64 MiB of binary data through `src-tauri/src/commands/{local_files,sftp}.rs`.
+Its `src/components/FileWorkspace/FileWorkspace.tsx` creates a blob URL
+and uses webview controls. A browser codec working on one OS does not
+establish another OS's support.
 
-Source locations: A's `src/lib/fileWorkspace.ts` (kind and limits),
-`src/components/FileWorkspace/FileWorkspace.tsx` (local/SFTP request and
-PDF iframe/media controls), and `src-tauri/src/commands/{local_files,sftp}.rs`
-(binary bounds). B's `gpui-desktop/src/documents/{io,preview,remote}.rs`
-(local admission, retained budget, dispatch and remote tab) and
-`gpui-desktop/native-core/src/files.rs` (actual remote read limit).
-The Files row's **double-click / Edit** path is not **Open in tab**: it uses
-an inline 1 MiB UTF-8 editor even for a local Files session. For file-tab
-tests use Ctrl/Cmd+O locally or the explicit Open in tab action from Files.
-Download prompts for a separate destination and is not playback.
-
-Do not change the editor, image or archive limits to pass a media case.
-A bounded PDF/media implementation needs an explicit format-specific
-admission decision, its own retained/runtime budgets, and read-only
-decoding from a verified seekable file handle or from a bounded private
-staging copy. A roughly 35 MB file must not become a 35 MB ordinary retained
-tab buffer. On the SFTP route, bind that staged file to the reviewed session
-and original path, bound advertised size and actual bytes, verify complete
-read and EOF, clean up on cancel/disconnect, and never open a remote URL or
-fall back to another connection. A hash confirms the bytes tested, not
-server authenticity, seek/audio support, or UI visibility.
+In GPUI, `gpui-desktop/src/documents/{io,remote}.rs` routes MP4 separately
+from editable text. `native-core/src/files/{movie,observation}.rs` stages
+the input. `src/documents/preview/movie.rs` and its `movie/` directory
+own the controls and native player. Never increase editor, image or archive
+limits to pass a media case. Waveform inspection alone is not playback.
 
 ## Fixtures and the interactive A/B gate
 
@@ -154,4 +188,4 @@ cargo test --locked --manifest-path gpui-desktop/Cargo.toml --features ui-tests,
 
 Verify the non-test opt-in binary separately before any release. Do not pass the
 worker flag to a default Windows executable: that build does not include the
-worker. Linux still rejects PDF preview. No video or audio playback is added.
+worker. Linux still rejects PDF preview. The Windows prototype adds no audio or video playback.

@@ -7,6 +7,7 @@ mod parse;
 use super::{
     Panels, PluginEntry, PluginRecord, PluginSource, button, chip, field, input, row, stack,
 };
+use crate::i18n::tr;
 use crate::theme::Palette;
 use gpui::{Context, Div, Entity, FontWeight, Window, div, prelude::*, px};
 use gpui_base::input::{InputEvent, InputState};
@@ -100,7 +101,7 @@ pub(super) struct Dashboard {
 
 /// Expose a small task-oriented toolbar; uncommon actions stay in Actions.
 /// Do not infer native privileges or a dashboard from a third party's id.
-fn tabs(r: &PluginRecord) -> &'static [(&'static str, &'static str)] {
+pub(super) fn tabs(r: &PluginRecord) -> &'static [(&'static str, &'static str)] {
     if r.source != PluginSource::Builtin {
         return &[];
     }
@@ -223,7 +224,7 @@ impl Dashboard {
                 if let Some(index) = actions.iter().position(|a| a.id == id) {
                     bar = bar.child(chip(
                         ("view", index),
-                        name.to_owned(),
+                        tr(cx, name).to_owned(),
                         active == index,
                         p,
                         cx,
@@ -251,7 +252,7 @@ impl Dashboard {
         )))
     }
 
-    pub(super) fn render(&self, p: Palette, cx: &Context<Panels>) -> Option<Div> {
+    pub(super) fn render(&self, truncated: bool, p: Palette, cx: &Context<Panels>) -> Option<Div> {
         let filter = self.filter.as_ref()?;
         if self.raw {
             return None;
@@ -271,14 +272,25 @@ impl Dashboard {
         let start = self.page * PAGE;
         let mut pane = stack().child(filter_bar(filter, count, self.items.len().min(LIMIT), p));
         if self.items.len() > LIMIT {
-            pane = pane.child("Filtering the first 2,000 entries. Copy output for the rest.");
+            let message = if truncated {
+                tr(cx, "Filtering the first 2,000 entries received.")
+            } else {
+                tr(
+                    cx,
+                    "Filtering the first 2,000 entries. Copy output for the rest.",
+                )
+            };
+            pane = pane.child(div().debug_selector(|| message.into()).child(message));
         }
         if count == 0 {
-            return Some(pane.child(if query.is_empty() {
-                "No rows returned."
-            } else {
-                "No matching entries."
-            }));
+            return Some(pane.child(tr(
+                cx,
+                if query.is_empty() {
+                    "No rows returned."
+                } else {
+                    "No matching entries."
+                },
+            )));
         }
         if let Some(nav) = pager(self.page, count, p, cx) {
             pane = pane.child(nav);
@@ -311,7 +323,7 @@ impl Dashboard {
             if let Some(next) = &item.next {
                 card = card.child(row().child(chip(
                     ("row-action", index),
-                    next.label.to_string(),
+                    tr(cx, next.label).to_string(),
                     false,
                     p,
                     cx,

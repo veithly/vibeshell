@@ -60,7 +60,8 @@ fn explicit_recording_and_review_on_existing_ssh_channel(cx: &mut TestAppContext
     });
     cx.run_until_parked();
     click(cx, "trust-and-connect");
-    wait(cx, "toolbar-SSH Tunnels");
+    wait(cx, "active-ssh-connected");
+    crate::ui_tests::open_workspace_tools(cx);
     click(cx, "toolbar-Recordings");
     click(cx, "Record SSH output");
     click(cx, "Cancel");
@@ -90,6 +91,7 @@ fn explicit_recording_and_review_on_existing_ssh_channel(cx: &mut TestAppContext
         cx.executor().advance_clock(Duration::from_millis(30));
         cx.run_until_parked();
     }
+    crate::ui_tests::open_workspace_tools(cx);
     click(cx, "toolbar-Recordings");
     click(cx, "Stop recording");
     wait(cx, "recording-view-0");
@@ -117,6 +119,7 @@ fn explicit_recording_and_review_on_existing_ssh_channel(cx: &mut TestAppContext
                 fixture.backend.clone(),
                 p.recordings.owner.clone(),
                 fixture.profile.name.clone(),
+                Action::List,
                 cx,
             );
         });
@@ -182,6 +185,7 @@ fn browse_export_from_global_history_without_connecting(cx: &mut TestAppContext)
     cx.simulate_resize(size(px(1200.), px(850.)));
     cx.run_until_parked();
     let panel = cx.read_entity(&workspace, |w, _| w.panels.clone());
+    crate::ui_tests::open_workspace_tools(cx);
     click(cx, "toolbar-Recordings");
     click(cx, "Browse exported recordings");
     click(cx, "Choose recordings copy");
@@ -199,6 +203,7 @@ fn browse_export_from_global_history_without_connecting(cx: &mut TestAppContext)
     cx.simulate_path_prompt_response(|_| Some(vec![root.clone()]));
     cx.run_until_parked();
     cx.read_entity(&panel, |p, _| assert!(p.recordings.export.is_none()));
+    crate::ui_tests::open_workspace_tools(cx);
     click(cx, "toolbar-Recordings");
     click(cx, "Browse exported recordings");
     click(cx, "Choose recordings copy");
@@ -249,4 +254,69 @@ fn browse_export_from_global_history_without_connecting(cx: &mut TestAppContext)
     cx.update(|window, _| window.remove_window());
     cx.run_until_parked();
     drop(backend);
+}
+
+#[gpui::test]
+fn partial_capture_is_discardable_only_after_writer_releases_lock(cx: &mut TestAppContext) {
+    use std::fs;
+    use vibeshell_native_core::storage::{Recording, SyncStatus};
+    let root = tempfile::tempdir().unwrap();
+    let backend = Backend::open_at(root.path()).unwrap();
+    let session = "09afbb21-eddd-4d91-817e-30ac445dddee";
+    let id = "ed1fab21-aadd-42b1-a222-fecb00aa4400";
+    let dir = root
+        .path()
+        .canonicalize()
+        .unwrap()
+        .join("recordings")
+        .join(session);
+    fs::create_dir_all(&dir).unwrap();
+    let path = dir.join(format!("1970-01-01_00-00-00_{id}.capture.log"));
+    let writer = fs::File::create_new(&path).unwrap();
+    writer.try_lock().unwrap();
+    backend
+        .database()
+        .recording_add(&mut Recording {
+            id: id.into(),
+            session_id: session.into(),
+            server_id: "test".into(),
+            started_at: 0,
+            ended_at: None,
+            file_path: path.to_str().unwrap().into(),
+            sync_status: SyncStatus::Local,
+        })
+        .unwrap();
+    cx.update(|cx| {
+        panels::init(cx);
+        cx.set_global(Theme("paper-white".into()));
+    });
+    let (_ws, cx) = cx.add_window_view(|w, cx| {
+        Workspace::new(Ok(backend.clone()), Some(cx.weak_entity()), Ok(None), w, cx)
+    });
+    cx.simulate_resize(size(px(1000.), px(700.)));
+    cx.run_until_parked();
+    crate::ui_tests::open_workspace_tools(cx);
+    click(cx, "toolbar-Recordings");
+    wait(cx, "Refresh");
+    assert!(cx.debug_bounds("recording-discard-0").is_none());
+    drop(writer);
+    click(cx, "Refresh");
+    click(cx, "recording-discard-0");
+    assert!(cx.debug_bounds("recording-view-0").is_none());
+    click(cx, "Cancel");
+    assert!(path.exists());
+    click(cx, "recording-discard-0");
+    click(cx, "Discard log");
+    wait(cx, "Refresh");
+    assert!(backend.database().recording_list(None).unwrap().is_empty());
+    assert!(!path.exists());
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+impl Panels {
+    pub(in crate::panels) fn capture_recording_review(&mut self, backend: Backend) {
+        self.recordings.backend = Some(backend);
+        self.recordings.label = "Loopback".into();
+        self.recordings.review = Some(Action::Start);
+    }
 }

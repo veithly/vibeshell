@@ -325,3 +325,441 @@ fn snippet(name: &str) -> CommandSnippet {
         updated_at: 0,
     }
 }
+
+fn full_source(original: &Path) -> (String, String) {
+    use crate::{
+        network::{ProxyMode, ProxySettings, ProxySettingsInput},
+        storage::{Crypto, DatabaseConnection, TunnelConfig, TunnelType},
+    };
+    let desktop = original.join("Desktop");
+    let keys = original.join("Project");
+    fs::create_dir_all(&keys).unwrap();
+    let database = open_legacy(&desktop.join("vibeshell.db"), &keys);
+    let mut parent = Group {
+        id: String::new(),
+        name: "Region".into(),
+        parent_id: None,
+        color: "#023456".into(),
+    };
+    database.group_add(&mut parent).unwrap();
+    let mut group = Group {
+        id: String::new(),
+        name: "子组".into(),
+        parent_id: Some(parent.id.clone()),
+        color: "#123456".into(),
+    };
+    database.group_add(&mut group).unwrap();
+    let jump = server::add_server_spec(
+        &database,
+        AddServerSpec {
+            name: "Jump".into(),
+            host: "jump.invalid".into(),
+            username: "u".into(),
+            port: 22,
+            auth_type: "password".into(),
+            credential: Some(PASSWORD.into()),
+            group_id: Some(parent.id),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let app = server::add_server_spec(
+        &database,
+        AddServerSpec {
+            name: "App".into(),
+            host: "app.invalid".into(),
+            username: "me".into(),
+            port: 2222,
+            auth_type: "key_with_passphrase".into(),
+            jump_host_id: Some(jump.id.clone()),
+            group_id: Some(group.id),
+            post_login_command: Some("echo NEVER_RUN".into()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    // A legacy path-only credential must survive, but the import must never
+    // open that path or require it to exist on this machine.
+    database
+        .credential_save(
+            "App",
+            "key_with_passphrase",
+            "",
+            Some(PASSWORD),
+            Some("/not-a-real-file/key"),
+        )
+        .unwrap();
+    let key = FingerprintStore::new_at(desktop.join("ssh_fingerprints.json"))
+        .unwrap()
+        .save(&app.host, app.port, ORIGIN_KEY, ALGORITHM, Some(&app.name))
+        .unwrap();
+    database.history_record(&app.id, "echo archive").unwrap();
+    database
+        .record_history_action("user", "input", "original-session", "echo old", true)
+        .unwrap();
+    database
+        .agent_activity_record(&crate::mcp::server::AgentActivityEvent {
+            id: "log".into(),
+            tool: "list".into(),
+            status: crate::mcp::server::AgentActivityStatus::Succeeded,
+            summary: "old".into(),
+            session_id: None,
+            timestamp: 1000,
+        })
+        .unwrap();
+    database
+        .tunnel_config_add(&mut TunnelConfig {
+            id: String::new(),
+            server_id: app.id.clone(),
+            tunnel_type: TunnelType::Dynamic,
+            local_host: "127.0.0.1".into(),
+            local_port: 23456,
+            remote_host: None,
+            remote_port: None,
+            auto_start: true,
+            enabled: true,
+        })
+        .unwrap();
+    database.snippet_add(&mut snippet("Archive")).unwrap();
+    plugin::install_builtin(&database, "server-performance").unwrap();
+    database
+        .set_setting(
+            "app_settings",
+            r#"{"terminal":{"fontSize":17},"aiPrediction":{"apiKey":"excluded-test-value"}}"#,
+        )
+        .unwrap();
+    database.set_setting(POLICY, "424242").unwrap();
+    database.set_setting("agent_guard_config",r#"{"customPatterns":["review"],"allowPatterns":["*"],"enabled":false,"requireForExec":false}"#).unwrap();
+    ProxySettings::save(
+        &database,
+        ProxySettingsInput {
+            mode: ProxyMode::Custom,
+            url: "socks5://127.0.0.1:12601".into(),
+            username: "alice".into(),
+            password: Some(PASSWORD.into()),
+        },
+    )
+    .unwrap();
+    let old = Crypto::from_profile_key_files(&keys, "dbconn", true).unwrap();
+    database
+        .database_connection_upsert(&DatabaseConnection {
+            id: "db-id".into(),
+            name: "Inventory".into(),
+            engine: "postgres".into(),
+            host: "db.invalid".into(),
+            port: 5432,
+            username: "alice".into(),
+            password_encrypted: old.encrypt_base64(PASSWORD.as_bytes()).unwrap(),
+            default_database: None,
+            created_at: 100,
+            updated_at: 101,
+            last_connected_at: Some(102),
+        })
+        .unwrap();
+    let session = uuid::Uuid::new_v4().to_string();
+    let dir = keys.join("recordings").join(&session);
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(dir.join("1970-01-01_00-00-01.log"), vec![0xaf; 270_000]).unwrap();
+    database
+        .recording_add(&mut Recording {
+            id: String::new(),
+            session_id: session,
+            server_id: app.id.clone(),
+            started_at: 1,
+            ended_at: Some(2),
+            file_path: "/never-follow-db-path".into(),
+            sync_status: SyncStatus::Local,
+        })
+        .unwrap();
+    (app.id, key.id)
+}
+
+#[test]
+fn full_backup_creates_a_separate_restartable_profile_and_preserves_rollback() {
+    use crate::{mcp::GuardConfig, storage::Crypto};
+    let tmp = tempfile::tempdir().unwrap();
+    let a = tmp.path().canonicalize().unwrap().join("Backup 旧版 #1");
+    let home = tmp.path().join("GPUI");
+    let (id, key_id) = full_source(&a);
+    let before = closed_receipt(&a);
+    let first = Backend::open_selected(&home).unwrap();
+    let review = first.review_backup(&a).unwrap();
+    assert_eq!(review.summary.key_paths.len(), 1);
+    assert_eq!(review.summary.name_only.len(), 1);
+    assert_eq!(review.summary.login_commands.len(), 1);
+    let s = &review.summary;
+    assert_eq!(s.included_logins(Default::default()), 1);
+    assert_eq!(
+        s.included_logins(super::BackupOptions {
+            key_paths: true,
+            ..Default::default()
+        }),
+        1
+    );
+    assert_eq!(
+        s.included_logins(super::BackupOptions {
+            name_only_logins: true,
+            ..Default::default()
+        }),
+        1
+    );
+    assert_eq!(
+        s.included_logins(super::BackupOptions {
+            key_paths: true,
+            name_only_logins: true,
+            ..Default::default()
+        }),
+        2
+    );
+    assert_eq!(
+        (
+            s.servers,
+            s.groups,
+            s.credentials,
+            s.trust,
+            s.plugins,
+            s.activity,
+            s.commands,
+            s.tunnels,
+            s.databases,
+            s.recordings
+        ),
+        (2, 2, 2, 1, 1, 2, 1, 1, 1, 1)
+    );
+    assert!(s.proxy && s.preferences);
+    let fresh = review
+        .import(
+            super::BackupOptions {
+                logs: true,
+                key_paths: true,
+                name_only_logins: true,
+                ..Default::default()
+            },
+            |_, prefs| {
+                assert_eq!(prefs.font_size, Some(17.));
+                Ok(())
+            },
+        )
+        .unwrap();
+    assert!(first
+        .startup_profiles()
+        .unwrap()
+        .iter()
+        .any(|p| p.current && p.selected));
+    first.select_on_restart(&fresh).unwrap();
+    assert!(first.profiles().unwrap().is_empty());
+    assert!(home.join("pending-profile").exists() && !home.join("active-profile").exists());
+    let host = first.start_agent_services().unwrap();
+    assert!(Backend::open_selected(&home).is_err());
+    drop(host);
+    let dest = home
+        .join("profiles")
+        .join(fs::read_to_string(home.join("pending-profile")).unwrap());
+    for name in ["ssh_credentials.key", "gpui_dbconn.salt", "vibeshell.db"] {
+        let file = dest.join(name);
+        let prior = fs::read(&file).unwrap();
+        fs::write(&file, []).unwrap();
+        assert!(Backend::open_selected(&home).is_err());
+        assert_eq!(fs::metadata(&file).unwrap().len(), 0);
+        assert!(home.join("pending-profile").exists() && !home.join("active-profile").exists());
+        fs::write(file, prior).unwrap();
+    }
+    let b = Backend::open_selected(&home).unwrap();
+    assert!(home.join("active-profile").exists() && !home.join("pending-profile").exists());
+    assert!(first.start_agent_services().is_err());
+    let db = b.database();
+    assert!(b.live_sessions().unwrap().is_empty());
+    assert_eq!(b.profiles().unwrap().len(), 2);
+    let app = db.server_get(&id).unwrap().unwrap();
+    let jump = db
+        .server_get(app.jump_host_id.as_deref().unwrap())
+        .unwrap()
+        .unwrap();
+    assert_eq!(jump.name, "Jump");
+    assert_eq!(app.post_login_command.as_deref(), Some("echo NEVER_RUN"));
+    let c = db.credential_get("App").unwrap().unwrap();
+    assert!(
+        c.credential.is_empty()
+            && c.key_path.as_deref() == Some("/not-a-real-file/key")
+            && c.passphrase.as_deref() == Some(PASSWORD)
+    );
+    assert!(db.credential_get("Jump").unwrap().unwrap().credential == PASSWORD);
+    assert_eq!(b.trusted_hosts().unwrap()[0].id, key_id);
+    let profile = b.profile_path();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(
+            fs::metadata(profile).unwrap().permissions().mode() & 0o777,
+            0o700
+        );
+        assert_eq!(
+            fs::metadata(profile.join("vibeshell.db"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o600
+        );
+    }
+    assert!(
+        fs::read(profile.join("ssh_credentials.key")).unwrap()
+            != fs::read(a.join("Project/ssh_credentials.key")).unwrap()
+    );
+    let saved = db.database_connection_get("db-id").unwrap().unwrap();
+    assert_eq!(saved.last_connected_at, Some(102));
+    let key = Crypto::from_profile_key_files(profile, "gpui_dbconn", false).unwrap();
+    assert!(key.decrypt_base64(&saved.password_encrypted).unwrap() == PASSWORD.as_bytes());
+    let proxy: serde_json::Value =
+        serde_json::from_str(&db.get_setting("outbound_proxy_v1").unwrap().unwrap()).unwrap();
+    assert!(
+        db.credentials
+            .get()
+            .unwrap()
+            .decrypt_base64(proxy["encryptedPassword"].as_str().unwrap())
+            .unwrap()
+            == PASSWORD.as_bytes()
+    );
+    let events = db.activity_page(None, None, 10, false).unwrap();
+    assert_eq!(events.len(), 2);
+    assert!(
+        events[0].origin.is_none()
+            && events[1].origin.as_deref() == Some("user")
+            && events[1].event.summary == "echo old"
+    );
+    assert_eq!(db.tunnel_config_list(&id).unwrap().len(), 1);
+    let logs = db.recording_list(None).unwrap();
+    assert!(Path::new(&logs[0].file_path).starts_with(profile.join("recordings")));
+    assert_eq!(fs::metadata(&logs[0].file_path).unwrap().len(), 270_000);
+    assert!(
+        db.get_setting(POLICY).unwrap().is_none()
+            && db.get_setting("app_settings").unwrap().is_none()
+    );
+    let guard =
+        GuardConfig::from_stored_json(db.get_setting("agent_guard_config").unwrap().as_deref());
+    assert!(
+        guard.enabled
+            && guard.require_for_exec
+            && guard.allow_patterns.is_empty()
+            && guard.custom_patterns == ["review"]
+    );
+    assert!(!profile.join("agent-services").exists());
+    b.select_on_restart(&b.startup_profiles().unwrap()[0])
+        .unwrap();
+    assert!(Backend::open_selected(&home)
+        .unwrap()
+        .profiles()
+        .unwrap()
+        .is_empty());
+    assert!(before == closed_receipt(&a));
+    let original = open_legacy(&a.join("Desktop/vibeshell.db"), &a.join("Project"));
+    assert!(original.credential_get("Jump").unwrap().unwrap().credential == PASSWORD);
+}
+
+#[test]
+fn full_backup_never_assigns_orphans_or_unconfirmed_local_keys() {
+    let tmp = tempfile::tempdir().unwrap();
+    let a = tmp.path().canonicalize().unwrap().join("Backup");
+    let home = tmp.path().join("GPUI");
+    full_source(&a);
+    let b = Backend::open_selected(&home).unwrap();
+    let old = open_legacy(&a.join("Desktop/vibeshell.db"), &a.join("Project"));
+    old.credential_save("Removed by sync", "password", PASSWORD, None, None)
+        .unwrap();
+    old.credential_save(
+        "Jump",
+        "password",
+        PASSWORD,
+        None,
+        Some("/not-a-real-file/unused"),
+    )
+    .unwrap();
+    for i in 0..130 {
+        old.group_add(&mut Group {
+            id: String::new(),
+            name: format!("Group {i}"),
+            parent_id: None,
+            color: "#cdef01".into(),
+        })
+        .unwrap();
+    }
+    drop(old);
+    let review = b.review_backup(&a).unwrap();
+    assert_eq!((review.summary.unlinked, review.summary.groups), (1, 132));
+    let profile = review.import(Default::default(), |_, _| Ok(())).unwrap();
+    b.select_on_restart(&profile).unwrap();
+    let next = Backend::open_selected(&home).unwrap();
+    let db = next.database();
+    assert!(db.credential_get("Removed by sync").unwrap().is_none());
+    assert!(db.credential_get("App").unwrap().is_none());
+    assert!(db
+        .credential_get("Jump")
+        .unwrap()
+        .unwrap()
+        .key_path
+        .is_none());
+    assert!(db.credential_get("Jump").unwrap().unwrap().credential == PASSWORD);
+    assert!(db.recording_list(None).unwrap().is_empty());
+    assert_eq!(db.group_list().unwrap().len(), 132);
+}
+
+#[test]
+fn full_backup_does_not_turn_an_encrypted_blank_key_into_a_path_login() {
+    let tmp = tempfile::tempdir().unwrap();
+    let a = tmp.path().canonicalize().unwrap().join("Backup");
+    full_source(&a);
+    let b = Backend::open_selected(&tmp.path().join("GPUI")).unwrap();
+    let old = open_legacy(&a.join("Desktop/vibeshell.db"), &a.join("Project"));
+    old.credential_save(
+        "App",
+        "key_with_passphrase",
+        "   ",
+        None,
+        Some("/never/read"),
+    )
+    .unwrap();
+    drop(old);
+    let review = b.review_backup(&a).unwrap();
+    let selected = super::BackupOptions {
+        name_only_logins: true,
+        key_paths: true,
+        ..Default::default()
+    };
+    assert!(review.import(selected, |_, _| Ok(())).is_err());
+    assert_eq!(b.startup_profiles().unwrap().len(), 1);
+}
+
+#[test]
+fn full_backup_rejects_changed_damaged_or_aliased_sources_without_publication() {
+    let tmp = tempfile::tempdir().unwrap();
+    let a = tmp.path().canonicalize().unwrap().join("Backup");
+    let home = tmp.path().join("GPUI");
+    full_source(&a);
+    let b = Backend::open_selected(&home).unwrap();
+    let review = b.review_backup(&a).unwrap();
+    fs::write(a.join("Desktop/vibeshell.db-wal"), "not closed").unwrap();
+    assert!(review.import(Default::default(), |_, _| Ok(())).is_err());
+    assert!(b.review_backup(&a).is_err());
+    fs::remove_file(a.join("Desktop/vibeshell.db-wal")).unwrap();
+    let key = a.join("Project/ssh_credentials.key");
+    fs::write(&key, "00".repeat(32)).unwrap();
+    let review = b.review_backup(&a).unwrap();
+    assert!(review.import(Default::default(), |_, _| Ok(())).is_err());
+    assert_eq!(fs::read_dir(home.join("profiles")).unwrap().count(), 0);
+    let trust = a.join("Desktop/ssh_fingerprints.json");
+    fs::write(&trust, b"broken").unwrap();
+    assert!(b.review_backup(&a).is_err());
+    fs::write(&trust, b"{}").unwrap();
+    fs::hard_link(&trust, tmp.path().join("alias")).unwrap();
+    assert!(b.review_backup(&a).is_err());
+    assert_eq!(b.startup_profiles().unwrap().len(), 1);
+    fs::write(home.join("active-profile"), "../backup").unwrap();
+    assert!(Backend::open_selected(&home).is_err());
+    b.select_on_restart(&b.startup_profiles().unwrap()[0])
+        .unwrap();
+    assert!(Backend::open_selected(&home)
+        .unwrap()
+        .profiles()
+        .unwrap()
+        .is_empty());
+}

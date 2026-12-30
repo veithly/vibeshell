@@ -16,7 +16,7 @@ mod platform;
 #[path = "pdf_worker/windows.rs"]
 mod platform;
 
-pub(super) const INPUT_LIMIT: usize = 8 * 1024 * 1024;
+pub(super) const INPUT_LIMIT: usize = super::preview::INPUT_LIMIT;
 const MAX_PAGES: u32 = 512;
 const EDGE: u32 = 1280;
 pub(super) const PAGE_BUDGET: usize = (EDGE * EDGE * 4) as usize;
@@ -72,7 +72,7 @@ fn renderer_child() {
 
 pub(super) fn render(bytes: &[u8], index: u32) -> Result<(u32, RgbaImage), &'static str> {
     if bytes.len() > INPUT_LIMIT {
-        return Err("PDF preview is limited to 8 MiB.");
+        return Err("PDF preview is limited to 64 MiB.");
     }
     if !bytes.starts_with(b"%PDF-") || !(1..=MAX_PAGES).contains(&index) {
         return Err(INVALID);

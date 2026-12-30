@@ -2,6 +2,12 @@
 //! Database::new_at here: even opening that store normally runs migrations and
 //! accesses the original device key. There is deliberately no "discover" path.
 mod cli_preview;
+pub mod direct;
+mod full;
+mod selection;
+pub use full::{BackupOptions, BackupReview, BackupSummary};
+pub(crate) use selection::selected_dir;
+pub use selection::StartupProfile;
 mod groups;
 pub use groups::GroupImport;
 #[cfg(test)]
@@ -24,13 +30,7 @@ pub enum Login {
     Teleport,
 }
 
-#[derive(Clone)]
-pub struct Endpoint {
-    pub name: String,
-    pub host: String,
-    pub username: String,
-    pub port: u16,
-}
+pub use crate::storage::database::ImportEndpoint as Endpoint;
 
 /// Snapshot of exactly the non-secret fields the user will review.
 /// No legacy IDs, file paths, commands, trust decisions or credentials.

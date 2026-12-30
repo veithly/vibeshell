@@ -1,6 +1,7 @@
 //! Explicit recovery only. Never reconnect, read the old path, or write a
 //! source document because of metadata recovered from a local draft.
 use super::{Workspace, draft};
+use crate::i18n::tr;
 use crate::{Dialog, button, theme::Palette};
 use gpui::{Context, Div, Window, div, prelude::*, px};
 
@@ -254,31 +255,31 @@ impl Workspace {
             div()
                 .flex_1()
                 .text_size(px(16.))
-                .child("Encrypted drafts · this device"),
+                .child(tr(cx, "Encrypted drafts · this device")),
         );
         if !shelf.busy && shelf.count > 1 {
             let i = shelf.index;
             let n = shelf.count;
             row = row
-                .child(button("Previous", p, false).on_click(
+                .child(button(cx, "Previous", p, false).on_click(
                     cx.listener(move |s, _, w, cx| s.show_drafts((i + n - 1) % n, w, cx)),
                 ))
                 .child(format!("{} / {n}", i + 1))
                 .child(
-                    button("Next", p, false).on_click(
+                    button(cx, "Next", p, false).on_click(
                         cx.listener(move |s, _, w, cx| s.show_drafts((i + 1) % n, w, cx)),
                     ),
                 );
         }
         view = view.child(
             row.child(
-                button("Close", p, false)
+                button(cx, "Close", p, false)
                     .debug_selector(|| "close-drafts".into())
                     .on_click(cx.listener(|s, _, w, cx| s.dismiss(w, cx))),
             ),
         );
         if shelf.busy {
-            return view.child("Working…");
+            return view.child(tr(cx, "Working…"));
         }
         let Some(item) = &shelf.item else {
             return view.child(if shelf.count == 0 {
@@ -292,15 +293,15 @@ impl Workspace {
         let actions = div().flex().flex_none().gap_2().flex_wrap();
         let actions = if shelf.confirm {
             actions
-                .child("Delete this draft permanently?")
+                .child(tr(cx, "Delete this draft permanently?"))
                 .child(
-                    button("Cancel", p, false).on_click(cx.listener(|s, _, _, cx| {
+                    button(cx, "Cancel", p, false).on_click(cx.listener(|s, _, _, cx| {
                         s.documents.shelf.confirm = false;
                         cx.notify();
                     })),
                 )
                 .child(
-                    button("Confirm deletion", p, false)
+                    button(cx, "Confirm deletion", p, false)
                         .text_color(p.red)
                         .debug_selector(|| "confirm-draft-delete".into())
                         .on_click(cx.listener(|s, _, w, cx| s.delete_draft(w, cx))),
@@ -308,17 +309,17 @@ impl Workspace {
         } else {
             actions
                 .child(
-                    button("Restore into selected tab", p, true)
+                    button(cx, "Restore into selected tab", p, true)
                         .debug_selector(|| "apply-draft".into())
                         .on_click(cx.listener(|s, _, w, cx| s.apply_draft(w, cx))),
                 )
                 .child(
-                    button("Save a copy…", p, false)
+                    button(cx, "Save a copy…", p, false)
                         .debug_selector(|| "export-draft".into())
                         .on_click(cx.listener(|s, _, _, cx| s.export_draft(cx))),
                 )
                 .child(
-                    button("Delete draft", p, false)
+                    button(cx, "Delete draft", p, false)
                         .debug_selector(|| "delete-draft".into())
                         .on_click(cx.listener(|s, _, _, cx| {
                             s.documents.shelf.confirm = true;
@@ -327,9 +328,9 @@ impl Workspace {
                 )
         };
         view.child(div().flex_none().overflow_hidden().child(item.draft.title()))
-            .child(div().flex_none().text_color(p.fg_dark).child("Select the unchanged original before restoring. This does not save the file or reconnect."))
+            .child(div().flex_none().text_color(p.fg_dark).child(tr(cx, "Select the unchanged original before restoring. This does not save the file or reconnect.")))
             .child(div().id("draft-text").flex_1().min_h_0().overflow_y_scroll().bg(p.bg_dark).rounded_md().p_2().child(sample))
-            .when(more,|v|v.child("Preview limited to the first 8,192 characters."))
+            .when(more,|v|v.child(tr(cx, "Preview limited to the first 8,192 characters.")))
             .child(actions)
     }
 }

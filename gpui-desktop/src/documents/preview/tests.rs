@@ -78,7 +78,7 @@ fn bounded_bytes_reject_wrong_formats_and_excessive_payloads() {
 #[test]
 fn decoded_static_image_is_bgra_and_charged_to_batch() {
     let loaded = from_bytes(Path::new("demo.PNG"), png()).unwrap();
-    assert!(loaded.preview.is_binary() && !loaded.preview.has_editor());
+    assert!(loaded.preview.read_only() && !loaded.preview.has_editor());
     assert_eq!(loaded.preview.memory(), 24);
     let Preview::Raster(view) = loaded.preview else {
         panic!()
@@ -87,7 +87,7 @@ fn decoded_static_image_is_bgra_and_charged_to_batch() {
     let tmp = tempfile::tempdir().unwrap();
     let path = tmp.path().join("test.png");
     std::fs::write(&path, png()).unwrap();
-    let batch = super::super::io::load(vec![path], vec![], 32 * 1024 * 1024 - 20);
+    let batch = super::super::io::load(vec![path], vec![], super::super::io::BATCH_LIMIT - 20);
     assert!(batch.files.is_empty() && batch.error.is_some());
 }
 
@@ -415,7 +415,7 @@ fn capture_fit_rotation_keeps_both_halves_visible() {
         .open_window(size(px(800.), px(600.)), move |window, cx| {
             cx.new(|cx| {
                 let mut w = Workspace::new(Err("No backend".into()), None, Ok(None), window, cx);
-                w.load_documents(Some(vec![picture]), window, cx);
+                w.queue_local_paths([picture], window, cx);
                 w
             })
         })

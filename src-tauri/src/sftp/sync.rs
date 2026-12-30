@@ -322,7 +322,7 @@ impl DirectoryTransferMode {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct UploadIgnoreConfig {
     pub excluded_paths: Vec<String>,
@@ -440,8 +440,31 @@ pub fn effective_directory_transfer_options(
     respect_gitignore: Option<bool>,
     delete_extra: bool,
 ) -> DirectoryTransferOptions {
-    let mut config = load_upload_ignore_config().unwrap_or_else(|_| default_upload_ignore_config());
+    directory_options_for(None, request_excludes, respect_gitignore, delete_extra)
+}
 
+pub(crate) fn directory_options_for(
+    profile: Option<&Path>,
+    request_excludes: Option<Vec<String>>,
+    respect_gitignore: Option<bool>,
+    delete_extra: bool,
+) -> DirectoryTransferOptions {
+    let config = if profile.is_some() {
+        default_upload_ignore_config()
+    } else {
+        load_upload_ignore_config().unwrap_or_else(|_| default_upload_ignore_config())
+    };
+
+    directory_options_from(config, request_excludes, respect_gitignore, delete_extra)
+}
+
+// The native desktop supplies its own profile's rules, never Tauri's config path.
+pub(crate) fn directory_options_from(
+    mut config: UploadIgnoreConfig,
+    request_excludes: Option<Vec<String>>,
+    respect_gitignore: Option<bool>,
+    delete_extra: bool,
+) -> DirectoryTransferOptions {
     if let Ok(env_excludes) = std::env::var("VIBESHELL_SFTP_EXCLUDES") {
         config
             .excluded_paths
@@ -549,11 +572,29 @@ pub async fn transfer_directory_to_sftp(
     mode: DirectoryTransferMode,
     options: &DirectoryTransferOptions,
 ) -> Result<DirectoryTransferSummary, String> {
+    transfer_directory_for(None, sftp, local_root, remote_root, mode, options).await
+}
+
+pub(crate) async fn transfer_directory_for(
+    profile: Option<&Path>,
+    sftp: &SftpSession,
+    local_root: &Path,
+    remote_root: &str,
+    mode: DirectoryTransferMode,
+    options: &DirectoryTransferOptions,
+) -> Result<DirectoryTransferSummary, String> {
     // The ignore-aware walk can traverse huge trees; keep it off async workers.
-    let walk_root = local_root.to_path_buf();
+    let walk_root = super::checked_upload(profile, local_root, true)?;
     let walk_options = options.clone();
+    let scope = profile.map(Path::to_owned);
     let plan = tokio::task::spawn_blocking(move || {
-        build_directory_transfer_plan(&walk_root, &walk_options)
+        let plan = build_directory_transfer_plan(&walk_root, &walk_options)?;
+        if let Some(root) = scope.as_deref() {
+            for file in &plan.files {
+                super::checked_upload(Some(root), &file.local_path, false)?;
+            }
+        }
+        Ok::<_, String>(plan)
     })
     .await
     .map_err(|e| format!("Directory planning task failed: {}", e))??;
@@ -571,6 +612,9 @@ pub async fn transfer_directory_to_sftp(
     }
 
     for file in &plan.files {
+        if let Some(root) = profile {
+            super::checked_upload(Some(root), &file.local_path, false)?;
+        }
         let remote_path = join_remote_relative(&remote_root, &file.relative_path);
         if mode == DirectoryTransferMode::Sync
             && remote_file_matches(sftp, &remote_path, file).await
@@ -695,7 +739,7 @@ pub fn join_remote_relative(base: &str, relative: &str) -> String {
         })
 }
 
-fn upload_exclude_matcher(
+pub(crate) fn upload_exclude_matcher(
     root: &Path,
     options: &DirectoryTransferOptions,
 ) -> Result<Override, String> {
@@ -797,7 +841,7 @@ fn upload_ignore_config_path() -> Result<PathBuf, String> {
     Ok(dirs.config_dir().join("sftp-upload-ignore.json"))
 }
 
-fn normalize_excludes(excludes: Vec<String>) -> Vec<String> {
+pub(crate) fn normalize_excludes(excludes: Vec<String>) -> Vec<String> {
     let mut seen = BTreeSet::new();
     excludes
         .into_iter()

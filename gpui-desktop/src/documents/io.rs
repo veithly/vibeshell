@@ -10,9 +10,11 @@ use std::{
 };
 use tempfile::NamedTempFile;
 
-const TEXT_LIMIT: usize = 4 * 1024 * 1024;
+use vibeshell_native_core::EDIT_LIMIT as TEXT_LIMIT;
 pub(super) const MAX_TABS: usize = 128;
-pub(super) const BATCH_LIMIT: usize = 32 * 1024 * 1024;
+// A 64 MiB PDF and a rendered page must fit. Also charge failed decode
+// attempts separately: a batch of invalid files should not read gigabytes.
+pub(super) const BATCH_LIMIT: usize = 96 * 1024 * 1024;
 const LARGE: &str = "Text exceeds the 4 MiB editor limit.";
 const INVALID: &str = "Only UTF-8 text without NUL bytes can be edited.";
 const CONFLICT: &str =
@@ -56,21 +58,42 @@ pub(super) fn utf8(bytes: Vec<u8>) -> Result<String, String> {
 }
 
 pub(super) struct Batch {
-    pub(super) files: Vec<(PathBuf, Option<Loaded>)>,
+    // Keep the submission index: skipped inputs leave gaps and a canonical
+    // path may not match the spelling used by the picker.
+    pub(super) files: Vec<(PathBuf, Option<Loaded>, usize)>,
     pub(super) error: Option<String>,
 }
 
 // Prefer an existing editor even when the file on disk has since changed.
 // Read one bounded batch off the UI thread rather than spawning a job per file.
-pub(super) fn load(paths: Vec<PathBuf>, mut open: Vec<PathBuf>, used: usize) -> Batch {
+#[cfg(test)]
+pub(super) fn load(paths: Vec<PathBuf>, open: Vec<PathBuf>, used: usize) -> Batch {
+    read_batch(paths, open, used, false, false)
+}
+
+pub(super) fn reopen(paths: Vec<PathBuf>) -> Batch {
+    read_batch(paths, Vec::new(), 0, true, false)
+}
+
+pub(super) fn read_batch(
+    paths: Vec<PathBuf>,
+    mut open: Vec<PathBuf>,
+    used: usize,
+    restoring: bool,
+    zh: bool,
+) -> Batch {
     let mut files = Vec::new();
     let mut skipped = paths.len().saturating_sub(MAX_TABS);
     let mut bytes = used;
+    let mut remaining_input = BATCH_LIMIT;
     let mut error = None;
     #[cfg(any(target_os = "macos", all(windows, feature = "windows-pdf")))]
     let mut pdf_attempts = 0;
-    for requested in paths.into_iter().take(MAX_TABS) {
+    for (index, requested) in paths.into_iter().take(MAX_TABS).enumerate() {
         let result = canonical(&requested).and_then(|path| {
+            if restoring && requested != path {
+                return Err("The saved path now resolves to a different file.".into());
+            }
             let requested_kind = FileKind::for_path(&requested);
             let kind = FileKind::for_path(&path);
             if kind == FileKind::Unsupported || requested_kind == FileKind::Unsupported {
@@ -81,13 +104,13 @@ pub(super) fn load(paths: Vec<PathBuf>, mut open: Vec<PathBuf>, used: usize) -> 
                 return Err("The selected preview resolves to a text file.".into());
             }
             if open.contains(&path) {
-                files.push((path, None));
+                files.push((path, None, index));
                 return Ok(());
             }
             if open.len() >= MAX_TABS || bytes >= BATCH_LIMIT {
-                return Err("Close some documents first (128 tabs, 32 MiB total).".into());
+                return Err("Close some documents first (128 tabs, 96 MiB total).".into());
             }
-            let limit = preview::INPUT_LIMIT;
+            let limit = kind.preview_kind().limit();
             #[cfg(any(target_os = "macos", all(windows, feature = "windows-pdf")))]
             let limit = if kind == FileKind::Pdf {
                 // Limit worker starts even for batches of malformed inputs.
@@ -102,15 +125,56 @@ pub(super) fn load(paths: Vec<PathBuf>, mut open: Vec<PathBuf>, used: usize) -> 
             } else {
                 limit
             };
-            let loaded = preview::from_bytes(&path, read_bytes(&path, limit)?)?;
+            let len = path.metadata().map_err(|e| e.to_string())?.len();
+            #[cfg(target_os = "macos")]
+            if kind == FileKind::Movie && len > vibeshell_native_core::MovieFile::LIMIT {
+                return Err(if zh { "MP4 不能超过 64 MiB。" } else { "MP4 exceeds 64 MiB." }.into());
+            }
+            let prefix = kind == FileKind::Text && len > limit as u64;
+            if !prefix && len > limit as u64 {
+                return Err("Document exceeds the size limit.".into());
+            }
+            let expected = len.min(limit as u64) as usize;
+            remaining_input = remaining_input
+                .checked_sub(expected)
+                .ok_or("Open fewer files at once (96 MiB per batch).")?;
+            #[cfg(target_os = "macos")]
+            if kind == FileKind::Movie {
+                if bytes + preview::movie::BUDGET > BATCH_LIMIT {
+                    return Err(if zh { "请先关闭部分文件，为视频腾出空间。" } else { "Close some files to make room for a video." }.into());
+                }
+                let file = vibeshell_native_core::MovieFile::local(&path, len).map_err(|_| {
+                    if zh { "无法读取完整的 MP4 文件。请检查格式和磁盘空间，最多可同时打开四个视频。" }
+                    else { "Cannot stage this MP4. Check the file and disk space. Open at most four videos." }
+                })?;
+                bytes += preview::movie::BUDGET;
+                open.push(path.clone());
+                files.push((path, Some(preview::movie::Movie::loaded(file)), index));
+                return Ok(());
+            }
+            let loaded = if prefix {
+                let file = File::open(&path).map_err(|e| e.to_string())?;
+                let mut data = vec![0; limit + 1];
+                file.take(limit as u64 + 1)
+                    .read_exact(&mut data)
+                    .map_err(|_| "File changed during preview.")?;
+                data.truncate(limit);
+                preview::text_prefix(data)?
+            } else {
+                let bytes = read_bytes(&path, expected)?;
+                if bytes.len() != expected {
+                    return Err("Document changed while opening.".into());
+                }
+                preview::from_bytes(&path, bytes)?
+            };
             let size = loaded.text.len() + loaded.preview.memory();
             if bytes + size > BATCH_LIMIT {
-                return Err("Close some documents first (32 MiB total).".into());
+                return Err("Close some documents first (96 MiB total).".into());
             }
 
             bytes += size;
             open.push(path.clone());
-            files.push((path, Some(loaded)));
+            files.push((path, Some(loaded), index));
             Ok(())
         });
         if let Err(message) = result {
@@ -121,10 +185,17 @@ pub(super) fn load(paths: Vec<PathBuf>, mut open: Vec<PathBuf>, used: usize) -> 
     Batch {
         files,
         error: (skipped > 0).then(|| {
-            format!(
-                "{skipped} skipped. {}",
-                error.unwrap_or_else(|| "Select at most 128 files.".into())
-            )
+            if zh {
+                format!(
+                    "已跳过 {skipped} 个文件。{}",
+                    error.unwrap_or_else(|| "最多选择 128 个文件。".into())
+                )
+            } else {
+                format!(
+                    "{skipped} skipped. {}",
+                    error.unwrap_or_else(|| "Select at most 128 files.".into())
+                )
+            }
         }),
     }
 }
@@ -173,7 +244,7 @@ mod tests {
     fn reject_invalid_files_without_lossy_or_partial_reads() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("raw");
-        for bad in [vec![0xff], vec![0], vec![b'a'; TEXT_LIMIT + 1]] {
+        for bad in [vec![0xff], vec![0], vec![0; TEXT_LIMIT + 1]] {
             fs::write(&path, &bad).unwrap();
             let batch = load(vec![path.clone()], vec![], 0);
             assert!(batch.files.is_empty());
@@ -185,9 +256,26 @@ mod tests {
     }
 
     #[test]
+    fn oversize_markdown_opens_only_a_read_only_utf8_prefix() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("large.md");
+        let mut data = vec![b'x'; TEXT_LIMIT - 1];
+        data.extend_from_slice("中文".as_bytes());
+        fs::write(&path, &data).unwrap();
+        let batch = load(vec![path.clone()], vec![], 0);
+        let loaded = batch.files[0].1.as_ref().unwrap();
+        assert!(loaded.preview.read_only() && loaded.preview.has_editor());
+        assert_eq!(loaded.text.len(), TEXT_LIMIT - 1);
+        assert!(save(&path, &loaded.text, "change").is_err());
+        assert!(fs::read(&path).unwrap() == data);
+        assert_eq!(FileKind::Zip.preview_kind().limit(), 32 * 1024 * 1024);
+        assert_eq!(FileKind::Raster.preview_kind().limit(), 64 * 1024 * 1024);
+    }
+
+    #[test]
     fn binary_routes_preflight_unsupported_and_preserve_svg_source() {
         let dir = tempfile::tempdir().unwrap();
-        let video = dir.path().join("large.Mp4");
+        let video = dir.path().join("large.Mkv");
         File::create(&video)
             .unwrap()
             .set_len(preview::INPUT_LIMIT as u64 + 1)
@@ -225,6 +313,37 @@ mod tests {
         let used = BATCH_LIMIT - PAGE_BUDGET - FIXTURE.len();
         assert_eq!(load(vec![path.clone()], vec![], used).files.len(), 1);
         assert!(load(vec![path], vec![], used + 1).files.is_empty());
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn movie_limits_do_not_change_text_or_binary_admission() {
+        use super::preview::movie::BUDGET;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("large.Mp4");
+        File::create(&path)
+            .unwrap()
+            .set_len(vibeshell_native_core::MovieFile::LIMIT + 1)
+            .unwrap();
+        let batch = load(vec![path.clone()], vec![], 0);
+        assert!(batch.files.is_empty() && batch.error.unwrap().contains("MP4 exceeds 64 MiB"));
+        fs::write(&path, b"#EXTM3U\n").unwrap();
+        assert!(load(vec![path.clone()], vec![], 0).files.is_empty());
+        fs::write(&path, b"\0\0\0\x10ftypisom\0\0\0\0").unwrap();
+        assert!(
+            load(vec![path.clone()], vec![], BATCH_LIMIT - BUDGET + 1)
+                .files
+                .is_empty()
+        );
+        let batch = load(vec![path], vec![], BATCH_LIMIT - BUDGET);
+        let loaded = batch.files[0].1.as_ref().unwrap();
+        assert!(
+            loaded.text.is_empty() && loaded.preview.read_only() && !loaded.preview.has_editor()
+        );
+        assert_eq!(loaded.preview.memory(), BUDGET);
+        assert_eq!(FileKind::Text.preview_kind().limit(), 4 << 20);
+        assert_eq!(FileKind::Raster.preview_kind().limit(), 64 << 20);
+        assert_eq!(FileKind::Zip.preview_kind().limit(), 32 << 20);
     }
 
     #[test]

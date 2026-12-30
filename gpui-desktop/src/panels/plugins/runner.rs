@@ -1,6 +1,7 @@
 use super::{
     Panels, PluginEntry, PluginRecord, Plugins, Prompt, button, chip, field, input, row, stack,
 };
+use crate::i18n::tr;
 use crate::theme::Palette;
 use gpui::{ClipboardItem, Context, Div, FontWeight, Window, div, prelude::*, px};
 use serde_json::Value;
@@ -13,6 +14,11 @@ use vibeshell_native_core::{
 impl Plugins {
     pub(super) fn prepare(&self, cx: &Context<Panels>) -> Result<PluginReview, String> {
         let target = self.target.as_ref().ok_or("Session disconnected.")?;
+        if let Some(profile) = &self.restored_profile {
+            self.host()?
+                .check_plugin_route(profile)
+                .map_err(|_| tr(cx, "The original SSH route changed."))?;
+        }
         let record = self.record().ok_or("Choose a plugin.")?;
         let mut inputs = BTreeMap::new();
         let id = match &record.manifest.entry {
@@ -25,7 +31,12 @@ impl Plugins {
                     let text = value.read(cx).value().to_string();
                     if text.trim().is_empty() {
                         if definition.required {
-                            return Err(format!("{} is required.", definition.label));
+                            return Err(crate::i18n::localized!(
+                                cx,
+                                "{} is required.",
+                                "请填写 {}。",
+                                definition.label
+                            ));
                         }
                         continue;
                     }
@@ -90,7 +101,9 @@ impl Panels {
         // changed installations and revoked grants before dispatch, in
         // addition to the backend's final check on the actual transport.
         if !s.prepare(cx).is_ok_and(|current| {
-            current.command() == review.command() && current.guarded() == review.guarded()
+            current.lifetime() == review.lifetime()
+                && current.command() == review.command()
+                && current.guarded() == review.guarded()
         }) {
             s.cancel_review();
             s.snapshot = None;
@@ -113,7 +126,11 @@ impl Panels {
         let generation = s.generation;
         s.busy = Some("Running the reviewed action…");
         s.notice = None;
-        s.result = None;
+        // Stop can arrive between dispatch and completion. Keep the last
+        // metrics frame and its matching copy buffer until a new one arrives.
+        if s.monitor.is_none() {
+            s.result = None;
+        }
         cx.spawn(async move |this, cx| {
             let result = loop {
                 match rx.try_recv() {
@@ -169,11 +186,13 @@ impl Panels {
                 PluginInputKind::Select => spec.options.clone(),
                 _ => {
                     if !spec.placeholder.is_empty() {
-                        form = form.child(
-                            div()
-                                .text_color(p.fg_dark)
-                                .child(format!("Example: {}", spec.placeholder)),
-                        );
+                        form =
+                            form.child(div().text_color(p.fg_dark).child(crate::i18n::localized!(
+                                cx,
+                                "Example: {}",
+                                "示例：{}",
+                                spec.placeholder
+                            )));
                     }
                     form = form.child(
                         row()
@@ -190,7 +209,7 @@ impl Panels {
             for (i, value) in options.into_iter().enumerate() {
                 let active = editor.read(cx).value().as_ref() == value.as_str();
                 let label = if value.is_empty() {
-                    "Default".into()
+                    tr(cx, "Default").into()
                 } else {
                     value.clone()
                 };
@@ -230,18 +249,21 @@ impl Panels {
                     .child(button(cx, p, "‹ Actions", |this, _, _| {
                         let selected = this.plugins.selected;
                         this.plugins.select(selected);
+                        this.plugins.advanced = this.plugins.session_dock;
                     }))
-                    .child(r.manifest.name.clone()),
+                    .child(
+                        crate::i18n::plugin_name(cx, &r.manifest.id, &r.manifest.name).to_owned(),
+                    ),
             )
             .child(
                 div().font_weight(FontWeight::SEMIBOLD).child(
                     action
                         .map(|a| a.name.clone())
-                        .unwrap_or_else(|| "Performance snapshot".into()),
+                        .unwrap_or_else(|| tr(cx, "Performance snapshot").into()),
                 ),
             );
         if s.target.is_none() {
-            return pane.child("Session disconnected.");
+            return pane.child(tr(cx, "Session disconnected."));
         }
         if let Some(Prompt::Review(review)) = &s.prompt {
             let description = if review.guarded() {
@@ -254,13 +276,15 @@ impl Panels {
             if let Some(delay) = s.monitor_delay()
                 && !review.guarded()
             {
-                pane = pane.child(format!(
+                pane = pane.child(crate::i18n::localized!(
+                    cx,
                     "Optional: repeat this read every {} seconds while visible, until stopped.",
+                    "可选：在此页面可见时每 {} 秒读取一次，直到手动停止。",
                     delay.as_secs()
                 ));
             }
             return pane
-                .child(div().text_color(p.orange).child(description))
+                .child(div().text_color(p.orange).child(tr(cx, description)))
                 .child(
                     div()
                         .p(px(10.))
@@ -268,9 +292,10 @@ impl Panels {
                         .bg(p.bg_dark)
                         .child(visible_command(review.command())),
                 )
-                .child(
+                .child(tr(
+                    cx,
                     "Commands are recorded in activity history. Never include passwords or tokens.",
-                )
+                ))
                 .child(
                     row()
                         .child(button(cx, p, "Cancel", |this, _, _| {
@@ -291,14 +316,16 @@ impl Panels {
                         }),
                 );
         }
-        if super::performance::is_status_reader(r) {
+        if !s.standalone && !s.session_dock && super::performance::is_status_reader(r) {
             pane = pane.child(
                 row().child(button(cx, p, "Dock below terminal", |this, _, _| {
                     this.plugins.dock.attached = true
                 })),
             );
         }
-        if let Some(bar) = s.dashboard.controls(r, index, p, cx) {
+        if (!s.session_dock || s.result.is_some())
+            && let Some(bar) = s.dashboard.controls(r, index, p, cx)
+        {
             pane = pane.child(bar);
         }
         if let Some(action) = action {
@@ -319,37 +346,40 @@ impl Panels {
         if let Some(result) = &s.result {
             pane = pane.child(
                 row()
-                    .child(format!(
-                        "{} ms{}",
-                        result.duration_ms,
-                        if result.truncated {
-                            " · truncated"
-                        } else {
-                            ""
-                        }
-                    ))
+                    .child(format!("{} ms", result.duration_ms))
                     .child(button(cx, p, "Copy output", |this, _, cx| {
                         if let Some(r) = &this.plugins.result {
                             cx.write_to_clipboard(ClipboardItem::new_string(r.output.clone()));
                         }
                     })),
             );
+            if result.truncated {
+                pane = pane.child(
+                    div()
+                        .debug_selector(|| "plugin-truncation".into())
+                        .text_color(p.orange)
+                        .child(tr(
+                            cx,
+                            "Output truncated. Copy output includes only the part received.",
+                        )),
+                );
+            }
             let data = &result.output;
             if let Some(snapshot) = &s.snapshot {
-                pane = pane.child(snapshot.render(p, false));
-            } else if let Some(dashboard) = s.dashboard.render(p, cx) {
+                pane = pane.child(snapshot.render(cx, p, false));
+            } else if let Some(dashboard) = s.dashboard.render(result.truncated, p, cx) {
                 pane = pane.child(dashboard);
             } else if let Some(action) = action.filter(|a| a.output.kind == PluginOutputKind::Table)
             {
-                pane = pane.child(table(action, data, p));
+                pane = pane.child(table(cx, action, data, result.truncated, p));
             } else {
                 let text = if data.is_empty() {
-                    "Completed without output.".into()
+                    tr(cx, "Completed without output.").into()
                 } else {
                     data.chars().take(16000).collect::<String>()
                 };
-                if text.len() < data.len() {
-                    pane = pane.child("Preview limited. Copy output for the full result.");
+                if text.len() < data.len() && !result.truncated {
+                    pane = pane.child(tr(cx, "Preview limited. Copy output for the full result."));
                 }
                 pane = pane.child(div().p(px(8.)).rounded_md().bg(p.bg_dark).child(text));
             }
@@ -374,7 +404,7 @@ fn visible_command(command: &str) -> String {
     display
 }
 
-fn table(action: &PluginAction, data: &str, p: Palette) -> Div {
+fn table(cx: &gpui::App, action: &PluginAction, data: &str, truncated: bool, p: Palette) -> Div {
     let columns = &action.output.columns;
     let cells = |row: usize, values: Vec<String>| {
         let mut line = div().flex().flex_none().gap(px(10.));
@@ -398,7 +428,14 @@ fn table(action: &PluginAction, data: &str, p: Palette) -> Div {
     );
     for (i, line) in data.lines().filter(|s| !s.trim().is_empty()).enumerate() {
         if i >= 100 {
-            rows = rows.child("Showing 100 rows. Copy output for the rest.");
+            rows = rows.child(tr(
+                cx,
+                if truncated {
+                    "Showing the first 100 rows."
+                } else {
+                    "Showing 100 rows. Copy output for the rest."
+                },
+            ));
             break;
         }
         rows = rows.child(cells(

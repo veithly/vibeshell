@@ -1,5 +1,6 @@
 //! Per-session, explicitly enabled, one-request-at-a-time reviews.
 use super::{Panels, button, row};
+use crate::i18n::tr;
 use crate::theme::Palette;
 use gpui::{Context, Div, FocusHandle, Task, Window, div, prelude::*, px};
 use std::time::Duration;
@@ -56,7 +57,7 @@ impl Agent {
             self.stop();
             return;
         }
-        if approved && self.reviewed.as_deref() != Some(id) {
+        if approved && (!window.is_window_active() || self.reviewed.as_deref() != Some(id)) {
             return;
         }
         self.reviewed = None;
@@ -84,6 +85,12 @@ impl Panels {
             ..Default::default()
         };
         self.agent.refresh(None);
+    }
+
+    pub(crate) fn reset_agent_review(&mut self, cx: &mut Context<Self>) {
+        if self.agent.reviewed.take().is_some() {
+            cx.notify();
+        }
     }
 
     pub fn stop_agent(&mut self) {
@@ -166,7 +173,7 @@ impl Panels {
             .flex_col()
             .gap(px(10.));
         let Some((_, id)) = &state.target else {
-            return div().child("SSH session closed.");
+            return div().child(tr(cx, "SSH session closed."));
         };
         let mut content = div()
             .flex_none()
@@ -198,7 +205,7 @@ impl Panels {
                     })
                 } else {
                     button(cx, p, "I reviewed this text", move |this, window, _| {
-                        if this.agent.visible_in(window) {
+                        if window.is_window_active() && this.agent.visible_in(window) {
                             this.agent.reviewed = Some(review.id.clone());
                         }
                     })
@@ -277,7 +284,7 @@ impl Panels {
         }
         content = content.child(history);
         if state.history.is_empty() {
-            content = content.child("No session reviews on this page.");
+            content = content.child(tr(cx, "No session reviews on this page."));
         }
         for item in &state.history {
             content = content.child(div().text_size(px(12.)).child(item.clone()));
@@ -333,12 +340,14 @@ mod tests {
         cx.simulate_resize(size(px(1200.), px(800.)));
         cx.update(|window, cx| {
             workspace.update(cx, |w, cx| {
+                window.activate_window();
                 // Suppress autosave, not foreground eligibility or docking.
                 w.restore = Some(crate::snapshot::Snapshot {
                     theme: "paper-white".into(),
                     tabs: vec![],
                     active: None,
                     groups: vec![],
+                    detached: vec![],
                 });
                 w.launch(
                     fixture.profile.name.clone(),
@@ -357,6 +366,7 @@ mod tests {
         let fixture = SshFixture::new();
         let (workspace, cx) = agent_workspace(cx, &fixture);
         click(cx, "trust-and-connect");
+        crate::ui_tests::wait_for_ssh(cx);
         fixture
             .backend
             .database()
@@ -368,6 +378,7 @@ mod tests {
                 true,
             )
             .unwrap();
+        crate::ui_tests::open_workspace_tools(cx);
         click(cx, "toolbar-Agent review");
         let panel = cx.read_entity(&workspace, |w, cx| {
             w.current().unwrap().read(cx).panels.clone()
@@ -390,6 +401,7 @@ mod tests {
         cx.read_entity(&panel, |p, _| current_only(p));
         click(cx, "Show whole profile");
         click(cx, "Close");
+        crate::ui_tests::open_workspace_tools(cx);
         click(cx, "toolbar-Agent review");
         cx.read_entity(&panel, |p, _| current_only(p));
         assert_eq!(fixture.auth.load(Ordering::SeqCst), 1);
@@ -399,8 +411,13 @@ mod tests {
     fn agent_toolbar_grants_only_the_visible_pending_request(cx: &mut TestAppContext) {
         let fixture = SshFixture::new();
         let (workspace, cx) = agent_workspace(cx, &fixture);
+        crate::ui_tests::open_workspace_tools(cx);
         assert!(cx.debug_bounds("toolbar-Agent review").is_none());
+        cx.simulate_keystrokes("escape");
+        cx.run_until_parked();
         click(cx, "trust-and-connect");
+        crate::ui_tests::wait_for_ssh(cx);
+        crate::ui_tests::open_workspace_tools(cx);
         click(cx, "toolbar-Agent review");
         assert!(cx.debug_bounds("Share once").is_none());
         assert!(cx.debug_bounds("Stop link").is_none());
@@ -413,6 +430,10 @@ mod tests {
         });
         let denied = fixture.request_test_excerpt(id.clone());
         click(cx, "I reviewed this text");
+        cx.deactivate_window();
+        cx.update(|w, _| w.activate_window());
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("Share once").is_none());
         click(cx, "Deny read");
         assert!(!denied.join().unwrap());
         let allowed = fixture.request_test_excerpt(id.clone());
@@ -431,6 +452,7 @@ mod tests {
         click(cx, "Close");
         assert!(!revoked.join().unwrap());
         assert!(!fixture.request_test_excerpt(id).join().unwrap());
+        crate::ui_tests::open_workspace_tools(cx);
         click(cx, "toolbar-Agent review");
         assert!(cx.debug_bounds("Enable read requests").is_some());
         cx.read_entity(&panel, |p, _| {
@@ -450,7 +472,11 @@ mod tests {
         cx: &mut VisualTestContext,
         fixture: &SshFixture,
     ) -> (Entity<Panels>, String, std::thread::JoinHandle<bool>) {
+        cx.update(|w, _| w.activate_window());
+        cx.run_until_parked();
+        assert!(cx.update(|w, _| w.is_window_active()));
         if cx.debug_bounds("Enable read requests").is_none() {
+            crate::ui_tests::open_workspace_tools(cx);
             click(cx, "toolbar-Agent review");
         }
         click(cx, "Enable read requests");
@@ -482,8 +508,10 @@ mod tests {
         let fixture = SshFixture::new();
         let (workspace, cx) = agent_workspace(cx, &fixture);
         click(cx, "trust-and-connect");
+        crate::ui_tests::wait_for_ssh(cx);
 
         let modal = pending_read(&workspace, cx, &fixture);
+        crate::ui_tests::open_more(cx);
         click(cx, "toolbar-Settings");
         refused(cx, &fixture, modal);
         cx.simulate_keystrokes("escape");
@@ -535,6 +563,7 @@ mod tests {
         let tearout = pending_read(&workspace, cx, &fixture);
         let main = cx.update(|w, _| w.window_handle());
         let original = cx.read_entity(&workspace, |w, _| w.current().unwrap().entity_id());
+        crate::ui_tests::open_workspace_tools(cx);
         click(cx, "toolbar-Open in a separate window");
         let receiver = cx.windows().into_iter().find(|w| *w != main).unwrap();
         let mut detached = VisualTestContext::from_window(receiver, cx);

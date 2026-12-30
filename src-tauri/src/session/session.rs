@@ -1,7 +1,10 @@
 use anyhow::Result;
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
-use std::sync::Arc;
+use std::sync::{
+    atomic::{AtomicUsize, Ordering},
+    Arc,
+};
 use std::time::{Duration, Instant};
 use tokio::sync::{broadcast, mpsc, Mutex, RwLock};
 use uuid::Uuid;
@@ -18,7 +21,7 @@ pub enum SessionState {
     Error,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct SessionInfo {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub container: Option<super::container::ContainerContext>,
@@ -44,14 +47,22 @@ pub struct DocumentEndpoint {
     pub teleport_proxy: Option<String>,
 }
 
+/// An MCP connection cannot decrement another client's attachment count.
+/// A gateway owns at most one lease per session. Dropping the router releases
+/// its leases without keeping the SSH transport or runtime alive.
+pub(crate) struct AgentLease(Arc<AtomicUsize>);
+
+impl Drop for AgentLease {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
 pub struct Session {
     pub(crate) document_endpoint: Option<DocumentEndpoint>,
-    // GPUI pins the exact reviewed direct/jump route once authenticated.
-    #[allow(
-        dead_code,
-        reason = "Only GPUI reads this shared field to reconcile SFTP saves"
-    )]
-    pub(crate) document_route_revision: std::sync::OnceLock<[u8; 32]>,
+    // Immutable revision of the resolved server and jump used at connect
+    // time. Not part of the public SessionInfo or the CLI wire protocol.
+    pub(crate) document_route_revision: Option<[u8; 32]>,
     pub container: Option<super::container::ContainerContext>,
     teleport_target: Mutex<Option<crate::teleport::TeleportTarget>>,
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
@@ -81,6 +92,7 @@ pub struct Session {
 
     // Track connected clients
     client_count: Arc<RwLock<usize>>,
+    agent_leases: Arc<AtomicUsize>,
 
     // Last observed activity (attach/input/output/resize/exec).
     last_activity: Arc<RwLock<Instant>>,
@@ -95,7 +107,7 @@ impl Session {
     ) -> Self {
         Self {
             document_endpoint: None,
-            document_route_revision: std::sync::OnceLock::new(),
+            document_route_revision: None,
             container: None,
             teleport_target: Mutex::new(None),
             #[cfg(not(any(target_os = "android", target_os = "ios")))]
@@ -112,16 +124,27 @@ impl Session {
             output_replay: Arc::new(Mutex::new(OutputReplayBuffer::default())),
             output_forwarder_started: Arc::new(Mutex::new(false)),
             client_count: Arc::new(RwLock::new(0)),
+            agent_leases: Arc::default(),
             last_activity: Arc::new(RwLock::new(Instant::now())),
         }
     }
 
+    pub(crate) fn route_revision(
+        server: &crate::storage::Server,
+        jump: Option<&crate::storage::Server>,
+    ) -> Result<[u8; 32]> {
+        use sha2::{Digest, Sha256};
+        Ok(Sha256::digest(serde_json::to_vec(&(server, jump))?).into())
+    }
+
     pub(super) fn for_profile(
         server: &crate::storage::Server,
+        route_revision: [u8; 32],
         input_tx: mpsc::Sender<Vec<u8>>,
         output_tx: broadcast::Sender<Vec<u8>>,
     ) -> Self {
         let mut session = Self::new(server.id.clone(), server.name.clone(), input_tx, output_tx);
+        session.document_route_revision = Some(route_revision);
         if !server.id.is_empty()
             && !server.host.is_empty()
             && !server.username.is_empty()
@@ -240,7 +263,7 @@ impl Session {
             server_name: self.server_name.clone(),
             state: self.get_state().await,
             created_at: self.created_at,
-            clients: *self.client_count.read().await,
+            clients: self.client_count().await,
         }
     }
 
@@ -264,7 +287,24 @@ impl Session {
         (replay.snapshot(), self.subscribe())
     }
 
+    /// After Lagged(n), Tokio has advanced the receiver past n chunks. The
+    /// unread tail may have grown again while the IPC socket was blocked.
+    /// Sample it under the publishing lock so only the gap is copied, never
+    /// the pre-attach history or bytes the receiver will still deliver.
+    pub(crate) async fn recover_output_gap(
+        &self,
+        receiver: &broadcast::Receiver<Vec<u8>>,
+        missed: u64,
+    ) -> Option<Vec<u8>> {
+        let replay = self.output_replay.lock().await;
+        replay.gap_before(receiver.len(), usize::try_from(missed).ok()?)
+    }
+
     pub async fn publish_output(&self, data: Vec<u8>) {
+        // Keep a one-to-one correspondence between replay and broadcast chunks.
+        if data.is_empty() {
+            return;
+        }
         {
             let mut replay = self.output_replay.lock().await;
             replay.push(&data);
@@ -306,8 +346,13 @@ impl Session {
         self.mark_activity().await;
     }
 
+    pub(crate) fn agent_lease(&self) -> AgentLease {
+        self.agent_leases.fetch_add(1, Ordering::Relaxed);
+        AgentLease(self.agent_leases.clone())
+    }
+
     pub async fn client_count(&self) -> usize {
-        *self.client_count.read().await
+        *self.client_count.read().await + self.agent_leases.load(Ordering::Relaxed)
     }
 
     /// Send data to the SSH shell
@@ -402,6 +447,15 @@ impl Session {
         command: &str,
         stdin: Option<&str>,
     ) -> Result<String> {
+        self.exec_command_checked(command, stdin, &|| Ok(())).await
+    }
+
+    pub(crate) async fn exec_command_checked(
+        &self,
+        command: &str,
+        stdin: Option<&str>,
+        before_submit: &(dyn Fn() -> Result<()> + Sync),
+    ) -> Result<String> {
         let wrapped = self
             .container
             .as_ref()
@@ -414,6 +468,7 @@ impl Session {
             );
         }
         if let Some(target) = self.teleport_target().await {
+            before_submit()?;
             let result = target
                 .exec(command, stdin, Duration::from_secs(60), 8 * 1024 * 1024)
                 .await?;
@@ -435,7 +490,10 @@ impl Session {
                 .ok_or_else(|| anyhow::anyhow!("SSH client not connected"))?
         };
 
-        match client.exec_command_with_stdin(command, stdin).await {
+        match client
+            .exec_command_checked(command, stdin, before_submit)
+            .await
+        {
             Ok(output) => {
                 self.mark_activity().await;
                 Ok(output)
@@ -518,6 +576,36 @@ impl Session {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn lag_replays_only_missing_chunks_even_if_the_receiver_lags_again() {
+        use broadcast::error::RecvError::Lagged;
+        let (input, _) = mpsc::channel(1);
+        let (output, _) = broadcast::channel(2);
+        let session = Session::new("server".into(), "fixture".into(), input, output);
+        session.publish_output(b"before attach".to_vec()).await;
+        let mut live = session.subscribe();
+        for n in 0..5 {
+            session.publish_output(vec![n]).await;
+        }
+        assert_eq!(live.recv().await, Err(Lagged(3)));
+        session.publish_output(Vec::new()).await;
+        session.publish_output(vec![5]).await;
+        assert_eq!(
+            session.recover_output_gap(&live, 3).await,
+            Some(vec![0, 1, 2])
+        );
+        assert_eq!(live.recv().await, Err(Lagged(1)));
+        assert_eq!(session.recover_output_gap(&live, 1).await, Some(vec![3]));
+        assert_eq!(live.recv().await.unwrap(), [4]);
+        assert_eq!(live.recv().await.unwrap(), [5]);
+
+        for _ in 0..3 {
+            session.publish_output(vec![0; 32 * 1024]).await;
+        }
+        assert_eq!(live.recv().await, Err(Lagged(1)));
+        assert!(session.recover_output_gap(&live, 1).await.is_none());
+    }
 
     #[test]
     fn replay_output_preserves_initial_chunks_for_late_subscribers() {

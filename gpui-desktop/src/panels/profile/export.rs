@@ -1,6 +1,7 @@
 //! A reviewed, single-profile file. Never consult unsaved form fields or
 //! credentials, follow provider config, start a network operation, or overwrite.
 use super::*;
+use crate::i18n::tr;
 use directories::UserDirs;
 use gpui::Stateful;
 use vibeshell_native_core::profile_import::{Login, ProfileExport};
@@ -120,7 +121,7 @@ pub(super) fn view(form: &ProfileForm, p: Palette, cx: &Context<Panels>) -> Stat
         .gap(px(10.))
         .p(px(16.));
     if form.export.writing {
-        return pane.child("Saving your profile file…");
+        return pane.child(tr(cx, "Saving your profile file…"));
     }
     let Some(review) = &form.export.review else {
         return pane;
@@ -128,7 +129,7 @@ pub(super) fn view(form: &ProfileForm, p: Palette, cx: &Context<Panels>) -> Stat
     let draft = review.draft();
     let target = &draft.target;
     let mut pane = pane
-        .child("Export a copy of the saved profile")
+        .child(tr(cx, "Export a copy of the saved profile"))
         .child(target.name.clone())
         .child(format!(
             "{} @ {} · port {}",
@@ -150,7 +151,7 @@ pub(super) fn view(form: &ProfileForm, p: Palette, cx: &Context<Panels>) -> Stat
         pane.child(div().text_color(p.red).child(error))
     })
     .when(form.export.choosing, |pane| {
-        pane.child("Waiting for the save dialog…")
+        pane.child(tr(cx, "Waiting for the save dialog…"))
     })
     .when(!form.export.choosing, |pane| {
         pane.child(

@@ -1,6 +1,7 @@
 //! Explicit read → review → save workflow. Each change of selection creates
 //! a brand-new form, so an earlier password or key can never follow the user.
 use super::*;
+use crate::i18n::tr;
 use gpui::Stateful;
 use vibeshell_native_core::profile_import::{Endpoint, ImportList, Login, ProfileDraft};
 
@@ -20,7 +21,7 @@ pub(super) struct Queue {
     saved: usize,
 }
 
-fn address(target: &Endpoint) -> String {
+pub(super) fn address(target: &Endpoint) -> String {
     if target.host.contains(':') {
         format!("{}@[{}]:{}", target.username, target.host, target.port)
     } else {
@@ -117,6 +118,9 @@ impl Panels {
             form.host = field("Host", &t.host, false, window, cx);
             form.port = field("Port", &t.port.to_string(), false, window, cx);
             form.user = field("Username", &t.username, false, window, cx);
+            if let Some(proxy) = &draft.proxy {
+                form.proxy = field("Teleport proxy", proxy, false, window, cx);
+            }
             form.auth = match draft.login {
                 Login::Password => Authentication::Password,
                 Login::Key => Authentication::Key,
@@ -212,26 +216,25 @@ impl Queue {
                 "Skipped malformed profiles or unsupported jump routes. The original database is unchanged.",
             ),
             Source::Cli => (
-                "Profile JSON",
+                tr(cx, "Profile JSON"),
                 "Check the route. CLI previews can omit proxy details. Do not save if a jump is required.",
                 "Skipped unsupported endpoints, including all jump routes. No automatic direct fallback.",
             ),
         };
         let mut pane = pane
-            .child(row().flex_none().child(format!(
-                "{label} · {} saved · {count} remaining · {} skipped", self.saved, self.list.skipped
+            .child(row().flex_none().child(crate::i18n::localized!(cx, "{label} · {} saved · {count} remaining · {} skipped","{label} · 已保存 {} 个 · 剩余 {count} 个 · 已跳过 {} 个", self.saved, self.list.skipped
             )).child(button(cx, p, "Done", |this, _, cx| this.close(cx))))
             .child(div().flex_none().text_color(p.fg_dark).child(format!(
-                "Review one server at a time. No passwords, keys, trust, commands or agent forwarding are copied. {advice}"
+                "{} {}",tr(cx,"Review one server at a time. No passwords, keys, trust, commands or agent forwarding are copied."),tr(cx, advice)
             )));
         if self.list.skipped > 0 {
-            pane = pane.child(div().flex_none().text_color(p.red).child(skipped));
+            pane = pane.child(div().flex_none().text_color(p.red).child(tr(cx, skipped)));
         }
         if count == 0 {
             return pane.child(if self.saved == 0 {
-                "No supported profiles found."
+                tr(cx, "No supported profiles found.")
             } else {
-                "Finished. Choose Done to return to SSH."
+                tr(cx, "Finished. Choose Done to return to SSH.")
             });
         }
         if count > PAGE {
@@ -312,12 +315,12 @@ impl Queue {
                             this.review_import(None, window, cx)
                         }))
                     })
-                    .child("Verify the destination before saving."),
+                    .child(tr(cx, "Verify the destination before saving.")),
             )
             .child(div().flex_none().child(address(&draft.target)));
         if matches!(self.source, Source::Cli) && draft.login != Login::Teleport {
             pane = pane.child(div().flex_none().text_color(p.red).child(
-                "Direct SSH only. If this endpoint needs a proxy or jump, go back and configure it manually."
+                tr(cx, "Direct SSH only. If this endpoint needs a proxy or jump, go back and configure it manually.")
             ));
         }
         if let Some(jump) = &draft.jump {
@@ -340,12 +343,12 @@ impl Queue {
                     .child(format!("Tags: {}", draft.tags.join(" · "))),
             );
         }
-        pane = pane.child(item("Save as", &form.name, p));
+        pane = pane.child(item(cx, "Save as", &form.name, p));
         pane = form.auth_fields(pane, p, cx);
         pane.child(div().flex_none().text_size(px(12.)).text_color(p.fg_dark)
-             .child("New credentials are encrypted locally. No connection, automatic commands, forwarding or host-key trust."))
+             .child(tr(cx, "New credentials are encrypted locally. No connection, automatic commands, forwarding or host-key trust.")))
             .when_some(form.error.clone(),|pane,err|pane.child(div().flex_none().text_color(p.red).child(err)))
-            .when(form.saving,|pane|pane.child("Saving…"))
+            .when(form.saving,|pane|pane.child(tr(cx, "Saving…")))
             .when(!form.saving,|pane|pane.child(row().flex_none().child(
                 button(cx,p,"Save imported server",|this,window,cx|this.save_import(window,cx)).bg(p.accent).text_color(p.on_accent))))
     }

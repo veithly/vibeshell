@@ -3,7 +3,7 @@
 use anyhow::{bail, ensure, Result};
 use serde::{Deserialize, Serialize};
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct ContainerContext {
     pub parent_session_id: String,
     pub container_id: String,
@@ -95,6 +95,13 @@ impl ContainerContext {
             inspect.id.len() == 64 && inspect.id.bytes().all(|c| c.is_ascii_hexdigit()),
             "Docker did not return a full immutable container ID"
         );
+        if request.container.len() == 64 && request.container.bytes().all(|b| b.is_ascii_hexdigit())
+        {
+            ensure!(
+                inspect.id.eq_ignore_ascii_case(&request.container),
+                "Container identity changed; refresh Docker inventory"
+            );
+        }
         if !inspect.running {
             bail!("Container is stopped; VibeShell will not start it automatically");
         }

@@ -77,6 +77,13 @@ pub struct RiskDecision {
 
 const MAX_TRACKED_COMMAND_BYTES: usize = 64 * 1024;
 
+/// Commands displayed for insertion must be printable, single-line text.
+pub fn printable_command(text: &str) -> bool {
+    text.len() <= 4096 && !text.trim().is_empty() && !text.chars().any(|ch| {
+        ch.is_control() || matches!(ch, '\u{061c}' | '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{2069}' | '\u{feff}')
+    })
+}
+
 /// Tracks text entered by the agent across multiple `session_send_input`
 /// calls. This closes the safety gap where an agent types a dangerous command
 /// first and submits Enter in a later call.
@@ -92,6 +99,9 @@ pub struct TrackedAgentCommand {
 struct TrackedInput {
     buffer: String,
     is_verifiable: bool,
+    // A suggestion may only extend a line typed entirely by the user. A
+    // different edit (even one restoring the same bytes) gets a new stamp.
+    keyboard_revision: Option<u64>,
 }
 
 impl Default for TrackedInput {
@@ -99,6 +109,7 @@ impl Default for TrackedInput {
         Self {
             buffer: String::new(),
             is_verifiable: true,
+            keyboard_revision: None,
         }
     }
 }
@@ -119,20 +130,28 @@ pub struct AgentInputCheckpoint {
 /// freeze unrelated terminals.
 #[derive(Default)]
 pub struct SharedAgentInputTracker {
-    tracker: AsyncMutex<AgentInputTracker>,
+    // Only protects in-memory edits, never held across await. This allows a
+    // dropped request to restore the checkpoint before releasing its lane.
+    tracker: StdMutex<AgentInputTracker>,
     session_locks: StdMutex<HashMap<String, Arc<AsyncMutex<()>>>>,
 }
 
 impl SharedAgentInputTracker {
-    pub async fn lock_session(&self, session_id: &str) -> OwnedMutexGuard<()> {
-        let session_lock = self
-            .session_locks
+    fn input_lock(&self, session_id: &str) -> Arc<AsyncMutex<()>> {
+        self.session_locks
             .lock()
             .expect("session input lock map poisoned")
             .entry(session_id.to_string())
             .or_insert_with(|| Arc::new(AsyncMutex::new(())))
-            .clone();
-        session_lock.lock_owned().await
+            .clone()
+    }
+
+    pub async fn lock_session(&self, session_id: &str) -> OwnedMutexGuard<()> {
+        self.input_lock(session_id).lock_owned().await
+    }
+
+    pub fn try_lock_session(&self, session_id: &str) -> Option<OwnedMutexGuard<()>> {
+        self.input_lock(session_id).try_lock_owned().ok()
     }
 
     /// An IPC submission waiting behind a human decision must not execute as
@@ -167,7 +186,7 @@ impl SharedAgentInputTracker {
         append_enter: bool,
         sensitive: bool,
     ) -> (AgentInputCheckpoint, Vec<TrackedAgentCommand>, bool) {
-        let mut tracker = self.tracker.lock().await;
+        let mut tracker = self.tracker.lock().expect("input tracker poisoned");
         let checkpoint = tracker.checkpoint(session_id);
         if sensitive {
             tracker.sensitive_sessions.insert(session_id.to_string());
@@ -180,8 +199,85 @@ impl SharedAgentInputTracker {
         (checkpoint, commands, redact)
     }
 
+    /// Compare against an already visible line, never return the input buffer
+    /// (it may contain a secret typed into an echo-disabled process).
+    pub(crate) fn keyboard_revision(&self, id: &str, visible: &str) -> Option<u64> {
+        let tracker = self.tracker.lock().expect("input tracker poisoned");
+        let input = tracker.buffers.get(id)?;
+        if !input.is_verifiable
+            || tracker.sensitive_sessions.contains(id)
+            || visible.is_empty()
+            || input.buffer != visible
+        {
+            return None;
+        }
+        input.keyboard_revision
+    }
+
+    pub(crate) fn observe_keyboard(
+        &self,
+        id: &str,
+        data: &[u8],
+    ) -> (AgentInputCheckpoint, Vec<TrackedAgentCommand>, bool) {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static NEXT: AtomicU64 = AtomicU64::new(1);
+        let mut tracker = self.tracker.lock().expect("input tracker poisoned");
+        let before = tracker.checkpoint(id);
+        let text = String::from_utf8_lossy(data);
+        let commands = tracker.observe(id, &text, &[], false);
+        if let Some(current) = tracker.buffers.get_mut(id) {
+            if !before.sensitive
+                && before
+                    .input
+                    .as_ref()
+                    .is_none_or(|line| line.keyboard_revision.is_some())
+                && current.is_verifiable
+                && matches!(text, std::borrow::Cow::Borrowed(_))
+            {
+                current.keyboard_revision = Some(NEXT.fetch_add(1, Ordering::Relaxed));
+            }
+        } else {
+            tracker.sensitive_sessions.remove(id);
+        }
+        let sensitive = before.sensitive;
+        (before, commands, sensitive)
+    }
+
     pub async fn restore(&self, checkpoint: AgentInputCheckpoint) {
-        self.tracker.lock().await.restore(checkpoint);
+        self.tracker
+            .lock()
+            .expect("input tracker poisoned")
+            .restore(checkpoint);
+    }
+
+    pub(crate) fn pending(&self, checkpoint: AgentInputCheckpoint) -> PendingInput<'_> {
+        PendingInput {
+            owner: self,
+            checkpoint: Some(checkpoint),
+        }
+    }
+}
+
+/// Dropping an HTTP request during approval must not make an unsent Enter
+/// erase the guard's knowledge of a partial command already in the shell.
+pub(crate) struct PendingInput<'a> {
+    owner: &'a SharedAgentInputTracker,
+    checkpoint: Option<AgentInputCheckpoint>,
+}
+impl PendingInput<'_> {
+    pub(crate) fn commit(mut self) {
+        self.checkpoint = None;
+    }
+}
+impl Drop for PendingInput<'_> {
+    fn drop(&mut self) {
+        if let Some(checkpoint) = self.checkpoint.take() {
+            self.owner
+                .tracker
+                .lock()
+                .expect("input tracker poisoned")
+                .restore(checkpoint);
+        }
     }
 }
 
@@ -217,6 +313,7 @@ impl AgentInputTracker {
     ) -> Vec<TrackedAgentCommand> {
         let mut executed = Vec::new();
         let input = self.buffers.entry(session_id.to_string()).or_default();
+        input.keyboard_revision = None;
 
         for ch in data.chars() {
             match ch {
@@ -746,6 +843,30 @@ mod tests {
             assert_eq!(s1[0].command, "rm -rf /tmp/a");
             assert!(s2.is_empty());
         });
+    }
+
+    #[tokio::test]
+    async fn completion_stamps_are_private_to_verifiable_unmixed_keyboard_edits() {
+        let shared = SharedAgentInputTracker::default();
+        shared.observe_keyboard("s", b"gi");
+        let rev = shared.keyboard_revision("s", "gi").unwrap();
+        assert!(shared.keyboard_revision("s", "g").is_none());
+        shared.observe_keyboard("s", b"t\x7f");
+        assert_ne!(rev, shared.keyboard_revision("s", "gi").unwrap());
+        shared.checkpoint_and_observe("s", "t", &[], false).await;
+        shared.observe_keyboard("s", b" c");
+        assert!(shared.keyboard_revision("s", "git c").is_none());
+        shared.observe_keyboard("s", b"\r");
+        shared.observe_keyboard("s", b"gi\t");
+        assert!(shared.keyboard_revision("s", "gi").is_none());
+        shared.observe_keyboard("s", b"\r");
+        shared
+            .checkpoint_and_observe_sensitive("s", "gi", &[], false, true)
+            .await;
+        assert!(shared.keyboard_revision("s", "gi").is_none());
+        assert!(shared.observe_keyboard("s", b"\r").2);
+        shared.observe_keyboard("s", b"gi");
+        assert!(shared.keyboard_revision("s", "gi").is_some());
     }
 
     #[tokio::test]

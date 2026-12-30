@@ -123,8 +123,7 @@ impl AgentApprovalManager {
         }
     }
 
-    #[cfg(test)]
-    fn with_timeout(emit: Arc<dyn Fn(ApprovalEvent) + Send + Sync>, timeout: Duration) -> Self {
+    pub fn with_timeout(emit: Arc<dyn Fn(ApprovalEvent) + Send + Sync>, timeout: Duration) -> Self {
         Self {
             timeout: Some(timeout),
             ..Self::new(emit)
@@ -148,7 +147,7 @@ impl AgentApprovalManager {
     }
 
     // Graceful gateway shutdown must not wait on a dialog that has gone away.
-    pub(super) fn close(&self) {
+    pub(crate) fn close(&self) {
         self.closed.send_replace(true);
     }
 

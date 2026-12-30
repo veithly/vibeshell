@@ -1,10 +1,15 @@
-//! Explicit, bounded SFTP folder copies. Never merge into an existing tree.
+//! Bounded SFTP folder copies. Only sync merges, without replacing existing entries.
 //! A folder is not a transaction: completed files remain if one item fails.
 //! Never recursively delete a path on the user's behalf, even on cancellation.
 use super::*;
 use crate::sftp::helpers::join_remote_child;
+use crate::sftp::UploadIgnoreConfig;
+use std::collections::{HashSet, VecDeque};
 use std::{path::PathBuf, sync::Mutex};
 use tokio::fs;
+
+mod rules;
+pub(in crate::files) mod updates;
 
 const MAX_ENTRIES: usize = 10_000;
 const MAX_DEPTH: usize = 32;
@@ -26,25 +31,8 @@ struct Item {
 // every platform, not just when the download happens to run on Windows.
 fn leaf(name: &str) -> Result<()> {
     validate_remote_entry_name(name).map_err(anyhow::Error::msg)?;
-    let stem = name
-        .split('.')
-        .next()
-        .unwrap_or_default()
-        .trim()
-        .to_ascii_uppercase();
-    let device = matches!(
-        stem.as_str(),
-        "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$"
-    ) || ["LPT", "COM"].iter().any(|p| {
-        stem.strip_prefix(p)
-            .is_some_and(|n| n.chars().count() == 1 && n.chars().all(char::is_numeric))
-    });
     ensure!(
-        name.len() <= 255
-            && !device
-            && !name.ends_with(['.', ' '])
-            && !name.contains(['\\', ':', '<', '>', '"', '|', '?', '*'])
-            && !name.chars().any(char::is_control),
+        name.len() <= 255 && crate::sftp::portable_leaf(name),
         "Non-portable folder entry"
     );
     Ok(())
@@ -93,6 +81,29 @@ async fn remote_kind(sftp: &SftpSession, path: &str) -> Result<Kind> {
     })
 }
 
+// Both sync modes accept exactly the listed folder or one direct child.
+fn sync_target(current: Option<&str>, remote: &str) -> Result<()> {
+    ensure!(
+        remote.starts_with('/')
+            && remote.len() <= 4096
+            && !remote.chars().any(char::is_control)
+            && (remote == "/"
+                || !remote[1..]
+                    .split('/')
+                    .any(|part| matches!(part, "" | "." | ".."))),
+        "Invalid remote destination"
+    );
+    if current != Some(remote) {
+        let (parent, name) = remote.rsplit_once('/').unwrap();
+        validate_remote_entry_name(name).map_err(anyhow::Error::msg)?;
+        ensure!(
+            current.map(|p| p.trim_end_matches('/')) == Some(parent),
+            "Directory changed; select the folder again"
+        );
+    }
+    Ok(())
+}
+
 impl Transfer {
     pub(in crate::files) async fn folder(
         &self,
@@ -100,8 +111,9 @@ impl Transfer {
         local: &Path,
         remote: &str,
         cwd: &Mutex<Option<String>>,
-        upload: bool,
+        rules: Option<UploadIgnoreConfig>,
     ) -> Result<()> {
+        let upload = rules.is_some();
         self.check()?;
         let (base, name) = remote
             .rsplit_once('/')
@@ -141,6 +153,9 @@ impl Transfer {
                 Err(e) => return Err(e.into()),
             }
         }
+        let mut filter = rules
+            .map(|config| rules::Filter::new(&root, config))
+            .transpose()?;
         let mut plan = vec![Item {
             local: root,
             remote: remote.into(),
@@ -162,40 +177,32 @@ impl Transfer {
                 continue;
             }
             let depth = item.depth + 1;
-            let mut names = std::collections::BTreeSet::new();
-            let mut add = |name: String| -> Result<()> {
-                self.check()?;
-                leaf(&name)?;
-                ensure!(
-                    depth <= MAX_DEPTH && names.len() + plan.len() < MAX_ENTRIES,
-                    "Folder exceeds the entry or depth limit"
-                );
-                ensure!(names.insert(name), "Duplicate directory entry");
-                Ok(())
-            };
             let dir = item.local.clone();
             let path = item.remote.clone();
-            if upload {
-                ensure!(
-                    local_kind(&dir).await? == Kind::Folder,
-                    "Local folder changed"
-                );
-                let mut read = fs::read_dir(&dir).await?;
-                while let Some(child) = read.next_entry().await? {
-                    add(child
-                        .file_name()
-                        .into_string()
-                        .map_err(|_| anyhow!("Non-UTF-8 entry name"))?)?;
-                }
+            let names = if let Some(filter) = &mut filter {
+                filter.entries(self, &dir, plan.len()).await?
             } else {
                 ensure!(
                     remote_kind(sftp, &path).await? == Kind::Folder,
                     "Remote folder changed"
                 );
+                let mut names = std::collections::BTreeSet::new();
                 for child in sftp.read_dir(&path).await? {
-                    add(child.file_name())?;
+                    self.check()?;
+                    let name = child.file_name();
+                    leaf(&name)?;
+                    ensure!(
+                        names.len() + plan.len() < MAX_ENTRIES,
+                        "Folder exceeds the entry limit"
+                    );
+                    ensure!(names.insert(name), "Duplicate directory entry");
                 }
-            }
+                names
+            };
+            ensure!(
+                depth <= MAX_DEPTH || names.is_empty(),
+                "Folder exceeds the depth limit"
+            );
             for name in names {
                 self.check()?;
                 let local = dir.join(&name);
@@ -236,6 +243,151 @@ impl Transfer {
         self.publish()
             .context("All items were already copied when stopped")?;
         Ok(())
+    }
+
+    /// Merge a local folder into an existing remote folder. This is deliberately
+    /// separate from `folder`: sync never creates the destination root, never
+    /// replaces an existing entry, and never deletes remote-only entries.
+    pub(in crate::files) async fn sync(
+        &self,
+        sftp: &SftpSession,
+        local: &Path,
+        remote: &str,
+        cwd: &Mutex<Option<String>>,
+        config: UploadIgnoreConfig,
+    ) -> Result<crate::files::SftpResponse> {
+        self.check()?;
+        ensure!(
+            remote.starts_with('/') && !remote.contains('\0'),
+            "Invalid remote destination"
+        );
+        let current = cwd
+            .lock()
+            .map_err(|_| anyhow!("SFTP directory unavailable"))?
+            .clone();
+        sync_target(current.as_deref(), remote)?;
+        ensure!(local.is_absolute(), "Select an absolute local folder");
+        ensure!(local_kind(local).await? == Kind::Folder, "Select a folder");
+        ensure!(
+            remote_kind(sftp, remote).await? == Kind::Folder,
+            "Select a folder"
+        );
+
+        let mut filter = rules::Filter::new(local, config)?;
+        let mut actions = Vec::new();
+        // A missing parent and all its descendants are planned locally.
+        // Only probe existing remote directories until preflight is complete.
+        let mut queue = VecDeque::from([(local.to_owned(), remote.to_owned(), 0usize, true)]);
+        let mut skipped = 0usize;
+        let mut conflicts = Vec::new();
+        let mut total = 0u64;
+        let mut seen = 1usize;
+
+        while let Some((local_dir, remote_dir, depth, exists)) = queue.pop_front() {
+            self.check()?;
+            if exists {
+                ensure!(
+                    remote_kind(sftp, &remote_dir).await? == Kind::Folder,
+                    "Remote folder changed"
+                );
+            }
+            let names = filter.entries(self, &local_dir, seen).await?;
+            ensure!(
+                depth < MAX_DEPTH || names.is_empty(),
+                "Folder exceeds the depth limit"
+            );
+            seen += names.len();
+            for name in names {
+                self.check()?;
+                let local_path = local_dir.join(&name);
+                let remote_path = join_remote_child(&remote_dir, &name);
+                ensure!(
+                    remote_path.len() <= 4096 && local_path.as_os_str().len() <= 4096,
+                    "Folder path too long"
+                );
+                let local_kind = local_kind(&local_path).await?;
+                let remote_kind = if exists {
+                    remote_kind_or_missing(sftp, &remote_path).await?
+                } else {
+                    None
+                };
+                match (local_kind, remote_kind) {
+                    (Kind::Folder, Some(Kind::File(_))) | (Kind::File(_), Some(Kind::Folder)) => {
+                        conflicts.push(remote_path);
+                        continue;
+                    }
+                    (Kind::File(_), Some(Kind::File(_))) => {
+                        skipped += 1;
+                        continue;
+                    }
+                    (Kind::Folder, _) => {
+                        queue.push_back((
+                            local_path.clone(),
+                            remote_path.clone(),
+                            depth + 1,
+                            remote_kind.is_some(),
+                        ));
+                    }
+                    (Kind::File(size), None) => {
+                        total = total
+                            .checked_add(size)
+                            .ok_or_else(|| anyhow!("Folder size overflow"))?;
+                    }
+                }
+                if remote_kind.is_none() {
+                    actions.push(Item {
+                        local: local_path,
+                        remote: remote_path,
+                        kind: local_kind,
+                        depth: depth + 1,
+                    });
+                }
+            }
+        }
+
+        self.0.total.store(total, Ordering::Release);
+        let mut blocked = HashSet::new();
+        for item in actions {
+            self.check()?;
+            let parent = item.remote.rsplit_once('/').unwrap().0;
+            if blocked.contains(parent) {
+                if item.kind == Kind::Folder {
+                    blocked.insert(item.remote);
+                }
+                continue;
+            }
+            // Another client may have populated the destination meanwhile.
+            // Recheck each parent in copy_item, including mkdir, and never clobber.
+            let existing = match remote_kind_or_missing(sftp, &item.remote).await? {
+                Some(kind) => kind,
+                None => match self.copy_item(sftp, true, &item).await {
+                    Ok(()) => continue,
+                    Err(error) => {
+                        self.check()?;
+                        let Some(kind) = remote_kind_or_missing(sftp, &item.remote).await? else {
+                            return Err(error);
+                        };
+                        // An upload with an uncertain rename is not a successful skip.
+                        if matches!(item.kind, Kind::File(_)) {
+                            conflicts.push(item.remote);
+                            continue;
+                        }
+                        kind
+                    }
+                },
+            };
+            match (item.kind, existing) {
+                (Kind::Folder, Kind::Folder) => (),
+                (Kind::File(_), Kind::File(_)) => skipped += 1,
+                (Kind::Folder, Kind::File(_)) => {
+                    blocked.insert(item.remote.clone());
+                    conflicts.push(item.remote);
+                }
+                (Kind::File(_), Kind::Folder) => conflicts.push(item.remote),
+            }
+        }
+        self.publish()?;
+        Ok(crate::files::SftpResponse::FolderReport { skipped, conflicts })
     }
 
     async fn copy_item(&self, sftp: &SftpSession, upload: bool, item: &Item) -> Result<()> {
@@ -294,6 +446,20 @@ impl Transfer {
             .fetch_add(file.progress().0, Ordering::Release);
         *active = None;
         result
+    }
+}
+
+fn is_missing(error: &anyhow::Error) -> bool {
+    error.downcast_ref::<russh_sftp::client::error::Error>().is_some_and(|error| {
+        matches!(error, russh_sftp::client::error::Error::Status(status) if status.status_code == russh_sftp::protocol::StatusCode::NoSuchFile)
+    })
+}
+
+async fn remote_kind_or_missing(sftp: &SftpSession, path: &str) -> Result<Option<Kind>> {
+    match remote_kind(sftp, path).await {
+        Ok(kind) => Ok(Some(kind)),
+        Err(error) if is_missing(&error) => Ok(None),
+        Err(error) => Err(error),
     }
 }
 

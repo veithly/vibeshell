@@ -74,6 +74,7 @@ fn pair() -> Result<(Stream, Stream)> {
     #[cfg(windows)]
     {
         use interprocess::local_socket::traits::Listener as _;
+        use interprocess::local_socket::ListenerOptions;
         let name =
             format!("vibeshell-test-{}", uuid::Uuid::new_v4()).to_ns_name::<GenericNamespaced>()?;
         let listener = ListenerOptions::new()
@@ -169,6 +170,48 @@ fn desktop_restart_reopens_saved_pty_with_prompt_and_working_input() -> Result<(
 }
 
 #[test]
+fn desktop_busy_input_is_not_queued_across_revocation() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let db = Arc::new(Database::new_isolated_at(
+        temp.path().canonicalize()?.join("desktop.db"),
+    )?);
+    let rt = tokio::runtime::Runtime::new()?;
+    let (trust, written) = loopback_shell(&temp, &db, &rt)?;
+    let manager = Arc::new(SessionManager::new(db.clone()));
+    manager.set_fingerprint_store(trust);
+    let (session, _) = rt.block_on(manager.open_saved("fixture"))?;
+    let access = profile_listener::Access::default();
+    let send = || {
+        IpcServer::handle_message(
+            IpcMessage::SendInput {
+                session_id: session.id.clone(),
+                data: b"queued".to_vec(),
+            },
+            true,
+            db.clone(),
+            manager.clone(),
+            Default::default(),
+            rt.handle(),
+            Some(&access),
+            &|_| panic!("unexpected approval"),
+        )
+    };
+    let lane = manager
+        .agent_input_tracker
+        .try_lock_session(&session.id)
+        .unwrap();
+    assert!(matches!(send(), IpcMessage::Error {message} if message.contains("busy")));
+    access.close();
+    drop(lane);
+    // Simulate an already parsed request reaching dispatch after revocation.
+    assert!(matches!(send(), IpcMessage::Error {message} if message.contains("stopped")));
+    rt.block_on(session.write_to_ssh(b"live"))?;
+    assert_eq!(written.recv_timeout(TEST_WAIT)?, b"live");
+    rt.block_on(manager.kill_all())?;
+    Ok(())
+}
+
+#[test]
 fn cli_approval_on_both_owners_never_writes_before_review_or_duplicates_a_session() -> Result<()> {
     let temp = tempfile::tempdir()?;
     let db = Arc::new(Database::new_at(temp.path().join("cli.db"))?);
@@ -187,7 +230,15 @@ fn cli_approval_on_both_owners_never_writes_before_review_or_duplicates_a_sessio
         let manager = manager.clone();
         let handle = rt.handle().clone();
         std::thread::spawn(move || {
-            let _ = IpcServer::handle_connection(peer, db, manager, Default::default(), handle, ui);
+            let _ = IpcServer::handle_connection(
+                Arc::new(peer),
+                db,
+                manager,
+                Default::default(),
+                handle,
+                ui,
+                None,
+            );
         });
         writeln!(
             client,

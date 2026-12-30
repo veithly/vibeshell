@@ -41,3 +41,17 @@ pub fn palette(name: &str) -> Palette {
         orange,
     }
 }
+
+// src/styles.css system controls and the neutral interface ink in useThemeSync.
+// These are independent of syntax and ANSI accents.
+pub const TRAFFIC_LIGHTS: [u32; 3] = [0xff5f57, 0xfebc2e, 0x28c840];
+
+impl Palette {
+    pub fn is_light(self) -> bool {
+        self.bg.r > self.fg.r
+    }
+
+    pub fn ink(self) -> Rgba {
+        rgb(if self.is_light() { 0x181818 } else { 0xf5f5f5 })
+    }
+}

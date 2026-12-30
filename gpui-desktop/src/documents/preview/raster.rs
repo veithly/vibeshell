@@ -2,6 +2,7 @@ use super::{
     Context, Div, PageId, Palette, Preview, Window, Workspace, button, div, px,
     raster_animation as animation,
 };
+use crate::i18n::tr;
 use gpui::{Corners, ObjectFit, RenderImage, Task, canvas, prelude::*};
 use image::{DynamicImage, Frame, ImageDecoder, ImageFormat, ImageReader, Limits, RgbaImage};
 use std::{io::Cursor, sync::Arc};
@@ -18,7 +19,7 @@ pub(in crate::documents) struct Raster {
     // None fits the viewport. Explicit scales apply to the preview, not the file.
     zoom: Option<u8>,
     pub(super) frame: usize,
-    playing: Option<Task<()>>,
+    pub(super) playing: Option<Task<()>>,
     pub(super) animation_limited: bool,
 }
 
@@ -199,7 +200,7 @@ impl Raster {
             .pb_2();
         if !cx.reduce_motion() {
             row = row.child(
-                button(label, p, self.playing.is_some())
+                button(cx, label, p, self.playing.is_some())
                     .debug_selector(|| "raster-playback".into())
                     .on_click(cx.listener(move |s, _, w, cx| Self::toggle(s, id, w, cx))),
             );
@@ -208,7 +209,7 @@ impl Raster {
                 div()
                     .text_sm()
                     .text_color(p.fg_dark)
-                    .child("Reduced motion · manual frames"),
+                    .child(tr(cx, "Reduced motion · manual frames")),
             );
         }
         for (name, advance, selector) in [
@@ -216,7 +217,7 @@ impl Raster {
             ("Next frame", true, "raster-next"),
         ] {
             row = row.child(
-                button(name, p, false)
+                button(cx, name, p, false)
                     .debug_selector(move || selector.into())
                     .on_click(cx.listener(move |s, _, _, cx| {
                         if let Some(raster) = Self::get(s, id) {
@@ -266,7 +267,7 @@ impl Raster {
             ("Rotate", "raster-rotate"),
         ] {
             bar = bar.child(
-                button(name, p, name == "Fit" && self.zoom.is_none())
+                button(cx, name, p, name == "Fit" && self.zoom.is_none())
                     .debug_selector(move || selector.into())
                     .on_click(cx.listener(move |s, _, w, cx| {
                         if let Some(doc) = s.documents.tabs.iter_mut().find(|d| d.id == id)

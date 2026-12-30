@@ -15,6 +15,8 @@ use crate::storage::models::{Recording, SyncStatus};
 use crate::storage::Database;
 
 struct LoggerHandle {
+    // Kept through the final database update, including while stop drains.
+    _capture_lock: Option<std::fs::File>,
     recording_id: String,
     session_id: String,
     /// Signaling this sender tells the writer task to flush and exit cleanly
@@ -54,8 +56,49 @@ impl SessionLogger {
 
     /// Start recording a session's terminal output
     pub async fn start_recording(&self, session: Arc<Session>, server_id: &str) -> Result<String> {
-        let session_id = session.id.clone();
+        self.start(session, server_id, false).await
+    }
 
+    /// Native profiles can safely discard interrupted logs after a crash.
+    /// Older writers do not take locks, so give this format a distinct suffix.
+    pub async fn start_locked_recording(
+        &self,
+        session: Arc<Session>,
+        server_id: &str,
+    ) -> Result<String> {
+        self.start(session, server_id, true).await
+    }
+
+    async fn start(
+        &self,
+        session: Arc<Session>,
+        server_id: &str,
+        lock_capture: bool,
+    ) -> Result<String> {
+        anyhow::ensure!(session.server_id == server_id, "Recording profile changed.");
+        self.capture(session.id.clone(), server_id, lock_capture, || {
+            session.subscribe()
+        })
+        .await
+    }
+
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    pub(crate) async fn start_locked_local_recording(
+        &self,
+        session: &crate::local_shell::LocalShellSession,
+        server_id: &str,
+    ) -> Result<String> {
+        self.capture(session.id.clone(), server_id, true, || session.subscribe())
+            .await
+    }
+
+    async fn capture(
+        &self,
+        session_id: String,
+        server_id: &str,
+        lock_capture: bool,
+        subscribe: impl FnOnce() -> tokio::sync::broadcast::Receiver<Vec<u8>>,
+    ) -> Result<String> {
         // Reserve the session until opening the file and installing the writer
         // have both completed. A simultaneous start/stop must not race setup.
         let mut loggers = self.active_loggers.write().await;
@@ -64,7 +107,6 @@ impl SessionLogger {
             "Session {} is already being recorded",
             session_id
         );
-        anyhow::ensure!(session.server_id == server_id, "Recording profile changed.");
         anyhow::ensure!(Uuid::parse_str(&session_id).is_ok(), "Invalid session ID.");
         tokio::fs::create_dir_all(&self.log_dir).await?;
         anyhow::ensure!(
@@ -89,7 +131,8 @@ impl SessionLogger {
         let now = Utc::now();
         // Stopping and restarting in one second must not overwrite a previous log.
         let recording_id = Uuid::new_v4().to_string();
-        let filename = format!("{}_{recording_id}.log", now.format("%Y-%m-%d_%H-%M-%S"));
+        let suffix = if lock_capture { ".capture.log" } else { ".log" };
+        let filename = format!("{}_{recording_id}{suffix}", now.format("%Y-%m-%d_%H-%M-%S"));
         let file_path = session_dir.join(&filename);
         let file_path_str = file_path
             .to_str()
@@ -100,6 +143,24 @@ impl SessionLogger {
         #[cfg(unix)]
         options.mode(0o600);
         let file = options.open(&file_path).await?;
+        let (file, capture_lock) = if lock_capture {
+            let writer = file.into_std().await;
+            let guard = match writer
+                .try_lock()
+                .map_err(std::io::Error::from)
+                .and_then(|_| writer.try_clone())
+            {
+                Ok(guard) => guard,
+                Err(error) => {
+                    drop(writer);
+                    let _ = tokio::fs::remove_file(&file_path).await;
+                    return Err(error.into());
+                }
+            };
+            (tokio::fs::File::from_std(writer), Some(guard))
+        } else {
+            (file, None)
+        };
 
         // Only report a recording after its private output file exists.
         let mut recording = Recording {
@@ -119,7 +180,7 @@ impl SessionLogger {
         }
 
         // Subscribe to session output
-        let mut receiver = session.subscribe();
+        let mut receiver = subscribe();
 
         // Spawn the logging task
         let rec_id = recording_id.clone();
@@ -185,6 +246,7 @@ impl SessionLogger {
         loggers.insert(
             recording_id.clone(),
             LoggerHandle {
+                _capture_lock: capture_lock,
                 recording_id: recording_id.clone(),
                 session_id,
                 shutdown: shutdown_tx,

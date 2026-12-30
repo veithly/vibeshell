@@ -91,6 +91,9 @@ fn transfer_failures_never_publish_partial_files_or_replace_a_competitor() {
 
     let short = "/short-download/short";
     request(upload(short)).unwrap();
+    assert!(request(SftpCommand::Read(short.into()))
+        .unwrap_err()
+        .contains("Incomplete or changed"));
     let dest = root.path().join("download");
     fs::create_dir(&dest).unwrap();
     assert!(request(SftpCommand::Download {

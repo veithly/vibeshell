@@ -10,6 +10,9 @@ use vibeshell_core::ipc::{IpcClient, IpcEndpointStatus};
 const STARTUP_TIMEOUT: Duration = Duration::from_secs(5);
 
 pub fn run_foreground() -> Result<()> {
+    if crate::GPUI_PROFILE.get().is_some() {
+        bail!("GPUI owns this service. Enable CLI & MCP in the desktop instead.");
+    }
     run_foreground_with(|| {
         let database =
             Arc::new(vibeshell_core::Database::new().context("Failed to open database")?);
@@ -120,6 +123,16 @@ fn wait_for_reachable(log_len_before_spawn: Option<u64>) -> Result<()> {
 }
 
 pub fn print_status() {
+    if crate::GPUI_PROFILE.get().is_some() {
+        println!(
+            "GPUI desktop: {}",
+            match IpcClient::endpoint_status() {
+                IpcEndpointStatus::Reachable => "CLI access enabled",
+                _ => "unavailable. Open the matching profile and enable CLI & MCP.",
+            }
+        );
+        return;
+    }
     match IpcClient::endpoint_status() {
         IpcEndpointStatus::Reachable => println!("VibeShell daemon is running."),
         IpcEndpointStatus::Occupied => {
@@ -130,6 +143,12 @@ pub fn print_status() {
 }
 
 pub fn ensure_running() -> Result<()> {
+    if crate::GPUI_PROFILE.get().is_some() {
+        if IpcClient::endpoint_status() != IpcEndpointStatus::Reachable {
+            bail!("GPUI is unavailable. Open the matching profile and enable CLI & MCP. No daemon was started.");
+        }
+        return Ok(());
+    }
     match IpcClient::endpoint_status() {
         IpcEndpointStatus::Reachable => return Ok(()),
         IpcEndpointStatus::Occupied => return wait_for_reachable(None),

@@ -1,6 +1,7 @@
 //! WAV inspection from bounded, approved bytes. Keep extrema, not the audio
 //! payload. Unknown RIFF chunks are inert and never opened as paths or URLs.
 use super::{Context, Div, PageId, Palette, Preview, Workspace, button, div, px};
+use crate::i18n::tr;
 use gpui::{Bounds, CursorStyle, MouseButton, Pixels, canvas, fill, point, prelude::*, size};
 use std::{cell::Cell, rc::Rc, sync::Arc};
 
@@ -292,13 +293,13 @@ impl Wave {
             .flex_wrap()
             .flex_none()
             .child(
-                button("Start", p, false).on_click(cx.listener(move |s, _, _, cx| {
+                button(cx, "Start", p, false).on_click(cx.listener(move |s, _, _, cx| {
                     Self::seek(s, id, 0.);
                     cx.notify();
                 })),
             )
             .child(
-                button("End", p, false).on_click(cx.listener(move |s, _, _, cx| {
+                button(cx, "End", p, false).on_click(cx.listener(move |s, _, _, cx| {
                     Self::seek(s, id, 1.);
                     cx.notify();
                 })),
@@ -314,12 +315,12 @@ impl Wave {
             .overflow_y_scroll()
             .p_3()
             .flex().flex_col().gap_2()
-            .child(div().font_weight(gpui::FontWeight::SEMIBOLD).child("WAV waveform"))
+            .child(div().font_weight(gpui::FontWeight::SEMIBOLD).child(tr(cx, "WAV waveform")))
             .child(div().text_color(p.fg_dark).child(metadata))
             .child(waveform)
             .child(controls)
             .child(div().text_sm().text_color(p.fg_dark).child(
-                "Peak range across all channels. Click to inspect time. Waveform only; playback is unavailable.",
+                tr(cx, "Peak range across all channels. Click to inspect time. Waveform only; playback is unavailable."),
             )))
     }
 }

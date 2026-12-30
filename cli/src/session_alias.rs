@@ -34,6 +34,9 @@ struct AliasData {
 // ---------------------------------------------------------------------------
 
 fn store_path() -> PathBuf {
+    if let Some(root) = crate::GPUI_PROFILE.get() {
+        return root.join("cli-sessions.json");
+    }
     // Allow override for testing
     if let Ok(override_path) = std::env::var("VIBESHELL_SESSION_STORE") {
         return PathBuf::from(override_path);

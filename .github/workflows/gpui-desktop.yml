@@ -59,6 +59,8 @@ jobs:
         run: cargo check --manifest-path gpui-desktop/Cargo.toml --locked --workspace --all-targets
       - name: Test the native workspace including loopback SSH
         run: cargo test --manifest-path gpui-desktop/Cargo.toml --locked --workspace
+      - name: Exercise desktop CLI and authenticated MCP against loopback SSH
+        run: cargo test --locked -p vshell --test gpui_owner
       - name: Link the desktop binary
         run: cargo build --manifest-path gpui-desktop/Cargo.toml --locked --bin vibeshell-gpui
       - name: Synthetic GPUI event and hit-test fixtures
@@ -76,6 +78,10 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
+      - name: Verify the GPUI release manifest and signed cache on loopback
+        run: cargo test --locked --manifest-path gpui-desktop/Cargo.toml -p vibeshell-native-core --lib updater::tests::signed_gpui_release_reaches_cache_only_after_verification -- --ignored --exact
+      - name: Test desktop and CLI package layout
+        run: python -B -m unittest discover -s scripts/tests -p test_gpui_package.py
       - name: Verify local preview archives and exercise the unpacked client on X11
         timeout-minutes: 8
-        run: python scripts/package-gpui.py --debug ${{ runner.os == 'Linux' && '--smoke-x11' || '' }}
+        run: python scripts/package-gpui.py --debug --with-cli --test-cli-owner --with-session ${{ runner.os == 'Linux' && '--smoke-x11' || '' }}

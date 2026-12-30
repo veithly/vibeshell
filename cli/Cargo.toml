@@ -3,13 +3,18 @@ name = "vshell"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+default-run = "vibeshell"
+
+[[bin]]
+name = "vibeshell-gpui-cli"
+path = "src/gpui.rs"
 
 [[bin]]
 name = "vibeshell"
 path = "src/main.rs"
 
 [dependencies]
-vibeshell-core = { path = "../src-tauri", package = "vibeshell-desktop" }
+vibeshell-core = { path = "../gpui-desktop/native-core", package = "vibeshell-native-core" }
 clap = { version = "4", features = ["derive"] }
 crossterm = "0.28"
 serde.workspace = true
@@ -17,3 +22,6 @@ serde_json = "1"
 tokio.workspace = true
 anyhow.workspace = true
 interprocess = "2"
+
+[dev-dependencies]
+vibeshell-core = { path = "../gpui-desktop/native-core", package = "vibeshell-native-core", features = ["loopback-fixture"] }

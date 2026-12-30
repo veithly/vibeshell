@@ -4,9 +4,9 @@
 //! third-party tools, and private keys are referenced by path so VibeShell can
 //! read them locally when a connection is established.
 
-mod openssh;
-mod putty;
-mod tabby;
+pub(crate) mod openssh;
+pub(crate) mod putty;
+pub(crate) mod tabby;
 
 use std::collections::{HashMap, HashSet};
 use std::fmt;

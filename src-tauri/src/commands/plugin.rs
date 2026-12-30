@@ -194,8 +194,8 @@ pub fn plugin_update_settings(
         ));
     }
 
-    let existing = db
-        .plugin_installation_get(&request.plugin_id)
+    let (existing, lifetime) = db
+        .plugin_state(&request.plugin_id)
         .map_err(|error| error.to_string())?
         .ok_or_else(|| format!("Plugin is not installed: {}", request.plugin_id))?;
 
@@ -203,7 +203,7 @@ pub fn plugin_update_settings(
         .map_err(|error| error.to_string())?;
     let mut updated = existing;
     updated.settings_json = settings_json;
-    record_from_installation(&updated)
+    record_from_installation(&updated, lifetime)
 }
 
 #[tauri::command]

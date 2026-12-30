@@ -38,6 +38,10 @@ pub fn list_tools() -> Result<()> {
 
     println!("{:-<60}", "");
     println!();
+    if crate::GPUI_PROFILE.get().is_some() {
+        println!("Skill status refers to the legacy client. Use the desktop’s CLI & MCP panel for GPUI access.");
+        return Ok(());
+    }
     println!("Use 'vibeshell install <tool-id>' to install VibeShell skill.");
     println!("Use 'vibeshell install all' to install to all detected tools.");
 
